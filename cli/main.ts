@@ -14,16 +14,24 @@
  * or absent. On first execution, the compiled bridge:
  * 1. Resolves its own executable path and locates `cli/`.
  * 2. Finds `bun` across known install locations and PATH.
- * 3. Runs `bun scripts/compile.ts --output <self> --stderr` to atomically
- *    compile, smoke-test, and replace itself with the real Bun binary (keeping
- *    stdout completely clean for completion callers).
+ * 3. Runs `bun scripts/compile.ts --output <self relative to cli/> --stderr`
+ *    (never its own absolute path, which Deno's node:child_process shim
+ *    mangles) to atomically compile, smoke-test, and replace itself with the
+ *    real Bun binary (keeping stdout completely clean for completion callers).
  * 4. Re-executes the new Bun binary with the original arguments, propagating
  *    stdio, signals, and exit code.
  */
 
 import { spawn, spawnSync } from "node:child_process";
 import { accessSync, constants, existsSync, realpathSync, statSync } from "node:fs";
-import { basename, delimiter, dirname, join } from "node:path";
+import {
+	basename,
+	delimiter,
+	dirname,
+	isAbsolute,
+	join,
+	relative,
+} from "node:path";
 import process from "node:process";
 
 const LOOP_GUARD_ENV = "DOT_CLI_MIGRATION_IN_PROGRESS";
@@ -73,14 +81,96 @@ function locateCliDir(selfPath: string): string | null {
 	return null;
 }
 
-function findBunBinary(): string | null {
+/**
+ * Oldest Bun that can read the repo's `lockfileVersion: 2` lockfile (Bun 1.4
+ * introduced it). Kept in sync with MINIMUM_BUN_VERSION in lib/config.ts; this
+ * bridge stays node:-only and standalone because Deno compiles it.
+ */
+const MINIMUM_BUN_VERSION = "1.4.0";
+const BUN_VERSION_PROBE_TIMEOUT_MS = 2000;
+
+interface BunCandidate {
+	path: string;
+	version: string;
+}
+
+interface BunSearchResult {
+	binary: string | null;
+	tooOld: BunCandidate[];
+}
+
+function parseBunVersion(
+	output: string,
+): [number, number, number] | null {
+	const match = /^v?(\d+)\.(\d+)\.(\d+)(?:[-+][0-9A-Za-z.-]+)?$/.exec(
+		output.trim(),
+	);
+	if (!match) return null;
+	return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+function supportsBunLockfile(version: string): boolean {
+	const parsed = parseBunVersion(version);
+	const minimum = parseBunVersion(MINIMUM_BUN_VERSION);
+	if (!parsed || !minimum) return false;
+
+	const [major, minor, patch] = parsed;
+	const [minMajor, minMinor, minPatch] = minimum;
+	if (major !== minMajor) return major > minMajor;
+	if (minor !== minMinor) return minor > minMinor;
+	return patch >= minPatch;
+}
+
+/** Run `<candidate> --version` with a timeout; null when it cannot answer. */
+function probeBunVersion(candidate: string): Promise<string | null> {
+	return new Promise((done) => {
+		let output = "";
+		let settled = false;
+
+		const child = spawn(candidate, ["--version"], {
+			stdio: ["ignore", "pipe", "ignore"],
+			detached: true,
+		});
+
+		const finish = (version: string | null) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			done(version);
+		};
+
+		const timer = setTimeout(() => {
+			// Kill the whole process group so wrapper scripts cannot keep the
+			// probe alive through children.
+			try {
+				if (child.pid !== undefined) process.kill(-child.pid, "SIGKILL");
+			} catch {
+				try {
+					child.kill("SIGKILL");
+				} catch {
+					// The probe already exited.
+				}
+			}
+			finish(null);
+		}, BUN_VERSION_PROBE_TIMEOUT_MS);
+
+		child.stdout?.on("data", (chunk) => {
+			output += String(chunk);
+		});
+		child.on("error", () => finish(null));
+		child.on("close", (code) => {
+			const version = output.trim().split("\n")[0]?.trim() ?? "";
+			finish(code === 0 && version.length > 0 ? version : null);
+		});
+	});
+}
+
+async function findBunBinary(): Promise<BunSearchResult> {
 	const home = process.env.HOME ?? "";
 	const user = process.env.USER ?? "";
 	const bunInstall = process.env.BUN_INSTALL ?? "";
 
 	const candidates = [
-		bunInstall ? join(bunInstall, "bin", "bun") : "",
-		home ? join(home, ".bun", "bin", "bun") : "",
 		home ? join(home, ".nix-profile", "bin", "bun") : "",
 		user ? `/etc/profiles/per-user/${user}/bin/bun` : "",
 		home
@@ -98,24 +188,41 @@ function findBunBinary(): string | null {
 			: "",
 		"/run/current-system/sw/bin/bun",
 		"/nix/var/nix/profiles/default/bin/bun",
+		bunInstall ? join(bunInstall, "bin", "bun") : "",
+		home ? join(home, ".bun", "bin", "bun") : "",
 		"/opt/homebrew/bin/bun",
 		"/usr/local/bin/bun",
+		...(process.env.PATH ?? "")
+			.split(delimiter)
+			.filter(Boolean)
+			.map((dir) => join(dir, "bun")),
 	].filter((candidate) => candidate.length > 0);
 
-	for (const candidate of candidates) {
-		if (isExecutableFile(candidate)) return candidate;
+	const tooOld: BunCandidate[] = [];
+	for (const candidate of new Set(candidates)) {
+		if (!isExecutableFile(candidate)) continue;
+
+		const version = await probeBunVersion(candidate);
+		if (!version) continue;
+		if (supportsBunLockfile(version)) return { binary: candidate, tooOld };
+		tooOld.push({ path: candidate, version });
 	}
 
-	const pathEntries = (process.env.PATH ?? "").split(delimiter).filter(Boolean);
-	for (const dir of pathEntries) {
-		const candidate = join(dir, "bun");
-		if (isExecutableFile(candidate)) return candidate;
-	}
-
-	return null;
+	return { binary: null, tooOld };
 }
 
-function main(): void {
+function describeBunSearch(result: BunSearchResult): string {
+	const stale = result.tooOld.length > 0
+		? `; too old: ${
+			result.tooOld
+				.map(({ path, version }) => `${path} (${version})`)
+				.join(", ")
+		}`
+		: "";
+	return `no Bun >= ${MINIMUM_BUN_VERSION} found${stale}. Install Bun ${MINIMUM_BUN_VERSION}+ (or run \`dot rebuild\`) and re-run.`;
+}
+
+async function main(): Promise<void> {
 	if (process.env[LOOP_GUARD_ENV] === "1") {
 		fail(
 			"Migration bridge re-entered after compilation; aborting to avoid an infinite loop.",
@@ -136,10 +243,23 @@ function main(): void {
 		);
 	}
 
-	const bunBin = findBunBinary();
-	if (!bunBin) {
+	const bunSearch = await findBunBinary();
+	if (!bunSearch.binary) {
+		fail(describeBunSearch(bunSearch));
+	}
+	const bunBin = bunSearch.binary;
+
+	// Deno's node:child_process shim treats a spawn as a `node` invocation when
+	// one of its arguments is the running Deno executable's own path, and
+	// rewrites `--stderr` to `--v8-flags=--stderr`, which compile.ts rejects.
+	// A relative path can never equal that absolute path, so address the binary
+	// relative to the symlink-free cli directory; compile.ts resolves
+	// `--output` against its own cliDir, so the target stays identical.
+	const cliRealDir = realpathSync(cliDir);
+	const compileOutput = relative(cliRealDir, selfPath);
+	if (compileOutput.length === 0 || isAbsolute(compileOutput)) {
 		fail(
-			"bun not found; the dot CLI has moved from Deno to Bun. Install Bun (or run `dot rebuild` after Nix installs bun) and re-run.",
+			`Cannot address ${selfPath} relative to ${cliRealDir}. Run \`cd ${cliRealDir} && bun run compile\` instead.`,
 		);
 	}
 
@@ -150,7 +270,7 @@ function main(): void {
 	const compileScript = join(cliDir, "scripts", "compile.ts");
 	const compile = spawnSync(
 		bunBin,
-		[compileScript, "--output", selfPath, "--stderr"],
+		[compileScript, "--output", compileOutput, "--stderr"],
 		{
 			cwd: cliDir,
 			env: process.env,
@@ -200,4 +320,4 @@ function main(): void {
 	});
 }
 
-main();
+await main();
