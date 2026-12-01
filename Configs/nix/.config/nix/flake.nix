@@ -83,6 +83,67 @@
           }) supportedSystems
         );
 
+      # bun 1.4.5 (released 2026-11-19) is not in nixpkgs yet: both
+      # nixpkgs-unstable and master still ship 1.4.4, so a flake update cannot
+      # reach it. Pin the official release archives ahead of nixpkgs here.
+      #
+      # The version gate keeps nixpkgs authoritative: once nixpkgs ships bun
+      # 1.4.5 or newer this overlay does nothing, and it can be deleted along
+      # with its `sharedOverlays` entry.
+      #
+      # Hashes come from `nix store prefetch-file --json <url>` and match the
+      # release's SHASUMS256.txt. x64 uses the `baseline` archives, the same
+      # variant nixpkgs selects for x86_64-linux.
+      bunOverlay =
+        _final: prev:
+        let
+          version = "1.4.5";
+          sources = {
+            "aarch64-darwin" = prev.fetchurl {
+              url = "https://github.com/oven-sh/bun/releases/download/bun-v${version}/bun-darwin-aarch64.zip";
+              hash = "sha256-tda8LhPK8U5XyJZh6J79Bz/xYWW0G/5DiCYWQQYJzRA=";
+            };
+            "x86_64-darwin" = prev.fetchurl {
+              url = "https://github.com/oven-sh/bun/releases/download/bun-v${version}/bun-darwin-x64-baseline.zip";
+              hash = "sha256-+wEhc5p+gOdRG2v+TSEWQitIuhigE6yt7wxCU0jpWJE=";
+            };
+            "aarch64-linux" = prev.fetchurl {
+              url = "https://github.com/oven-sh/bun/releases/download/bun-v${version}/bun-linux-aarch64.zip";
+              hash = "sha256-GGVqO/DqVkH1eWrkITt1JVV5pwoP3tLzN5M3hVaM34Q=";
+            };
+            "x86_64-linux" = prev.fetchurl {
+              url = "https://github.com/oven-sh/bun/releases/download/bun-v${version}/bun-linux-x64-baseline.zip";
+              hash = "sha256-3LI6GKHC//EtV7zvaW27tC62f94p9DgW7LWVRZokxGM=";
+            };
+          };
+        in
+        {
+          # The gate belongs in the value, not in `optionalAttrs`: an overlay
+          # must not force `prev` while deciding which attributes it defines,
+          # or the package-set fixpoint recurses.
+          bun =
+            if prev.lib.versionOlder prev.bun.version version then
+              prev.bun.overrideAttrs (old: {
+                inherit version;
+                src =
+                  sources.${prev.stdenv.hostPlatform.system}
+                    or (throw "Unsupported system: ${prev.stdenv.hostPlatform.system}");
+                # nixpkgs derives `meta.platforms` and its update script from
+                # `passthru.sources`, so keep it in sync with `src`.
+                passthru = (old.passthru or { }) // {
+                  inherit sources;
+                };
+                # nixpkgs only pins the unpacked directory for aarch64-darwin;
+                # the x86_64-darwin archive needs the same treatment.
+                sourceRoot = prev.lib.attrByPath [ prev.stdenv.hostPlatform.system ] null {
+                  aarch64-darwin = "bun-darwin-aarch64";
+                  x86_64-darwin = "bun-darwin-x64-baseline";
+                };
+              })
+            else
+              prev.bun;
+        };
+
       # Helper function to create configurations for a specific user.
       # Darwin-specific package workarounds are applied as an overlay so every
       # consumer (including setup bootstrap and CI) benefits.
@@ -274,6 +335,15 @@
         in
         prev.lib.foldl' disable prev names;
 
+      # Every package set this flake builds shares one overlay list so a new
+      # overlay reaches the darwin configs, the standalone home-manager
+      # configs, `packages`, and `formatter` without being repeated.
+      sharedOverlays = [
+        bunOverlay
+        darwinWorkaroundsOverlay
+        disableChecksOverlay
+      ];
+
       # Homebrew's sudo availability check (utils/sudo.sh) probes sudo by
       # running `sudo --reset-timestamp` and `sudo -n -k -l`, which wipes the
       # cached credentials before every privileged cask operation. `brew
@@ -351,10 +421,7 @@
             # Integrate home-manager directly with nix-darwin
             home-manager.darwinModules.home-manager
             {
-              nixpkgs.overlays = [
-                darwinWorkaroundsOverlay
-                disableChecksOverlay
-              ];
+              nixpkgs.overlays = sharedOverlays;
               home-manager.useGlobalPkgs = true;
               home-manager.useUserPackages = true;
               home-manager.extraSpecialArgs = {
@@ -394,10 +461,7 @@
           pkgs = import nixpkgs {
             inherit system;
             config.allowUnfree = true;
-            overlays = [
-              darwinWorkaroundsOverlay
-              disableChecksOverlay
-            ];
+            overlays = sharedOverlays;
           };
           # Automatically determine home directory based on system
           finalHomeDirectory =
@@ -528,10 +592,7 @@
           pkgs = import nixpkgs {
             inherit system;
             config.allowUnfree = true;
-            overlays = [
-              darwinWorkaroundsOverlay
-              disableChecksOverlay
-            ];
+            overlays = sharedOverlays;
           };
         in
         {
@@ -564,10 +625,7 @@
           pkgs = import nixpkgs {
             inherit system;
             config.allowUnfree = true;
-            overlays = [
-              darwinWorkaroundsOverlay
-              disableChecksOverlay
-            ];
+            overlays = sharedOverlays;
           };
         in
         pkgs.nixfmt
