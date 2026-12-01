@@ -9,6 +9,7 @@ import { compileDotCli } from "../lib/compile.ts";
 import {
 	compiledDotCliBinary,
 	ensureDotCliLinks,
+	formatBunResolutionError,
 	printError,
 	printHeader,
 	printInfo,
@@ -50,8 +51,8 @@ export async function installDotfilesCli(opts: InstallDotfilesCliOptions = {}) {
 	printInfo("Compiling dotfiles binary from current source tree");
 
 	const bun = await resolveBunBinary();
-	if (!bun) {
-		printError("bun not found; cannot compile the dotfiles CLI");
+	if (!bun.binary) {
+		printError(formatBunResolutionError(bun));
 		printInfo(
 			"Install Bun (it is part of the home packages) or re-run with its bin directory on PATH.",
 		);
@@ -60,7 +61,7 @@ export async function installDotfilesCli(opts: InstallDotfilesCliOptions = {}) {
 
 	try {
 		await compileDotCli({
-			bunBin: bun,
+			bunBin: bun.binary.path,
 			cliDir,
 			outputPath: repoBinary,
 		});

@@ -321,9 +321,10 @@ install_dot_cli() {
     # Compile the CLI from source atomically via cli/scripts/compile.ts. Prefer
     # a bun already on PATH; on fresh machines bun is not installed until the
     # first rebuild, so fall back to running bun from nix (nix is installed by
-    # the first setup phase). If neither is available, skip gracefully - the
-    # nushell vendor-autoload refresh regenerates completions after the first
-    # rebuild.
+    # the first setup phase). A stale bun on PATH must not stop setup either:
+    # compile.ts may reject it, and the nix bun can still build. If neither is
+    # available, skip gracefully - the nushell vendor-autoload refresh
+    # regenerates completions after the first rebuild.
     local compile_ok=false
     if command_exists bun; then
         if (cd "$cli_dir" && bun scripts/compile.ts --output "$repo_binary"); then
@@ -331,8 +332,12 @@ install_dot_cli() {
         else
             print_warning "dot CLI compile failed with bun"
         fi
-    elif command_exists nix; then
-        print_info "bun not found; compiling with bun from nix"
+    fi
+
+    if [ "$compile_ok" != true ] && command_exists nix; then
+        if ! command_exists bun; then
+            print_info "bun not found; compiling with bun from nix"
+        fi
         # Realise bun via run_nix (which uses sudo on non-systemd Linux), then
         # run the realised bun binary as the invoking user so cli/node_modules
         # and the compiled binary stay user-owned.
@@ -358,7 +363,7 @@ install_dot_cli() {
         else
             print_warning "dot CLI compile failed: could not realise bun from nix"
         fi
-    else
+    elif [ "$compile_ok" != true ] && ! command_exists bun; then
         print_info "Neither bun nor nix available; skipping dot CLI compile"
     fi
 

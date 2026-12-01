@@ -16,7 +16,7 @@ import {
 	symlink,
 	unlink,
 } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { ensureDir, exists, isNotFoundError } from "./fs.ts";
 
 /** Current dotfiles CLI version. */
@@ -516,13 +516,52 @@ export async function findExecutable(name: string): Promise<string | null> {
 }
 
 /**
+ * Oldest Bun that can install dependencies from this repo's `cli/bun.lock`.
+ *
+ * The lockfile is `"lockfileVersion": 2`, which Bun 1.4.0 introduced (Bun 1.4
+ * writes v2 and still reads v0/v1; see the Bun 1.4 release notes). Older
+ * releases fail `bun install --frozen-lockfile` with "Unknown lockfile
+ * version". 1.4.4, which nixpkgs may supply, is accepted.
+ */
+export const MINIMUM_BUN_VERSION = "1.4.0";
+
+/**
+ * Parse a `bun --version` string such as "1.4.5" or "1.4.5-canary.1" into
+ * numeric components. Returns null for output that is not a version.
+ */
+export function parseBunVersion(
+	output: string,
+): [number, number, number] | null {
+	const match = /^v?(\d+)\.(\d+)\.(\d+)(?:[-+][0-9A-Za-z.-]+)?$/.exec(
+		output.trim(),
+	);
+	if (!match) return null;
+	return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+/** Whether `version` is new enough to read the repo's lockfile. */
+export function supportsBunLockfile(version: string): boolean {
+	const parsed = parseBunVersion(version);
+	const minimum = parseBunVersion(MINIMUM_BUN_VERSION);
+	if (!parsed || !minimum) return false;
+
+	const [major, minor, patch] = parsed;
+	const [minMajor, minMinor, minPatch] = minimum;
+	if (major !== minMajor) return major > minMajor;
+	if (minor !== minMinor) return minor > minMinor;
+	return patch >= minPatch;
+}
+
+/**
  * Candidate locations for the Bun binary that compiles this CLI.
  *
  * `dot` is itself compiled, so it cannot rely solely on PATH lookup in places
  * like non-login SSH sessions or nix-darwin (where user packages live under
- * `/etc/profiles/per-user`). Listing the known install roots keeps
- * `dot self install` and the post-rebuild recompile working without a login
- * shell.
+ * `/etc/profiles/per-user`). Nix-managed installs come first: a manually
+ * installed `~/.bun` or `$BUN_INSTALL` can be older than the lockfile format
+ * and must never shadow the Bun Nix provides. The home-based Nix profile is
+ * first so a caller can isolate resolution by pointing HOME at a temp
+ * directory. PATH is only consulted by `resolveBunBinary`, last.
  */
 export function bunCandidatePaths(
 	home: string,
@@ -530,8 +569,6 @@ export function bunCandidatePaths(
 	bunInstall?: string,
 ): string[] {
 	return [
-		bunInstall ? `${bunInstall}/bin/bun` : "",
-		home ? `${home}/.bun/bin/bun` : "",
 		home ? `${home}/.nix-profile/bin/bun` : "",
 		user ? `/etc/profiles/per-user/${user}/bin/bun` : "",
 		home
@@ -539,28 +576,119 @@ export function bunCandidatePaths(
 			: "",
 		"/run/current-system/sw/bin/bun",
 		"/nix/var/nix/profiles/default/bin/bun",
+		bunInstall ? `${bunInstall}/bin/bun` : "",
+		home ? `${home}/.bun/bin/bun` : "",
 		"/opt/homebrew/bin/bun",
 		"/usr/local/bin/bun",
 	].filter((path) => path.length > 0);
 }
 
-/** Locate the Bun binary used to compile the CLI, or null when absent. */
-export async function resolveBunBinary(): Promise<string | null> {
-	const candidates = bunCandidatePaths(
-		process.env.HOME ?? "",
-		process.env.USER ?? "",
-		process.env.BUN_INSTALL,
-	);
+/** A Bun executable and the version it reported. */
+export interface BunBinary {
+	path: string;
+	version: string;
+}
 
-	for (const candidate of candidates) {
+/** Result of searching for a Bun new enough to compile the CLI. */
+export interface BunResolution {
+	/** Usable Bun, or null when every candidate was missing, broken, or old. */
+	binary: BunBinary | null;
+	/** Executables that answered `--version` with a version below the minimum. */
+	tooOld: BunBinary[];
+}
+
+const BUN_VERSION_PROBE_TIMEOUT_MS = 2000;
+
+/** Run `<candidate> --version` with a timeout; null when it cannot answer. */
+async function probeBunVersion(path: string): Promise<string | null> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	try {
+		const proc = Bun.spawn([path, "--version"], {
+			env: { ...process.env },
+			stdin: "ignore",
+			stdout: "pipe",
+			stderr: "ignore",
+			detached: true,
+		});
+		const outputPromise = new Response(proc.stdout).text();
+		timer = setTimeout(() => {
+			// Kill the whole process group: a wrapper script may have children
+			// that keep the stdout pipe open after the shell itself dies.
+			try {
+				process.kill(-proc.pid, "SIGKILL");
+			} catch {
+				try {
+					proc.kill("SIGKILL");
+				} catch {
+					// The probe already exited.
+				}
+			}
+		}, BUN_VERSION_PROBE_TIMEOUT_MS);
+
+		const code = await proc.exited;
+		const output = await outputPromise;
+		if (code !== 0) return null;
+		return output.trim().split("\n")[0]?.trim() || null;
+	} catch {
+		return null;
+	} finally {
+		if (timer) clearTimeout(timer);
+	}
+}
+
+/**
+ * Locate a Bun new enough to compile the CLI.
+ *
+ * Every known location and every PATH entry is probed with `--version`;
+ * candidates that are missing, cannot run, or predate the lockfile format are
+ * skipped instead of being handed to `bun install --frozen-lockfile`. Pass
+ * `candidates` to resolve against an explicit list (used by tests).
+ */
+export async function resolveBunBinary(
+	candidates?: string[],
+): Promise<BunResolution> {
+	const search = candidates ?? [
+		...bunCandidatePaths(
+			process.env.HOME ?? "",
+			process.env.USER ?? "",
+			process.env.BUN_INSTALL,
+		),
+		...(process.env.PATH ?? "")
+			.split(delimiter)
+			.filter(Boolean)
+			.map((dir) => join(dir, "bun")),
+	];
+
+	const tooOld: BunBinary[] = [];
+	for (const candidate of new Set(search)) {
 		try {
-			if ((await stat(candidate)).isFile()) return candidate;
+			if (!(await stat(candidate)).isFile()) continue;
 		} catch {
 			// Not installed here; try the next known location.
+			continue;
 		}
+
+		const version = await probeBunVersion(candidate);
+		if (!version) continue;
+		if (supportsBunLockfile(version)) {
+			return { binary: { path: candidate, version }, tooOld };
+		}
+		tooOld.push({ path: candidate, version });
 	}
 
-	return await findExecutable("bun");
+	return { binary: null, tooOld };
+}
+
+/** Explain a failed Bun search, naming the minimum and every stale version. */
+export function formatBunResolutionError(resolution: BunResolution): string {
+	const stale = resolution.tooOld.length > 0
+		? `; too old: ${
+			resolution.tooOld
+				.map(({ path, version }) => `${path} (${version})`)
+				.join(", ")
+		}`
+		: "";
+	return `no Bun >= ${MINIMUM_BUN_VERSION} found${stale}. Install Bun ${MINIMUM_BUN_VERSION}+ and re-run.`;
 }
 
 /** Check if a command is available on PATH. */
