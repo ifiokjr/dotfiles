@@ -17,9 +17,17 @@
  *   file above.
  */
 
-import { exists } from "@std/fs";
-import { dirname, join, relative } from "@std/path";
-import { parse as parseToml, stringify as stringifyToml } from "@std/toml";
+import {
+	lstat,
+	mkdir,
+	readFile,
+	stat,
+	symlink,
+	unlink,
+	writeFile,
+} from "node:fs/promises";
+import { dirname, join, relative } from "node:path";
+import { exists } from "./fs.ts";
 import {
 	type ManagedSkillSource,
 	manifestSkillNames,
@@ -167,7 +175,7 @@ export async function readSkillSelections(
 	let parsed: unknown;
 
 	try {
-		parsed = parseToml(await Deno.readTextFile(configPath));
+		parsed = Bun.TOML.parse(await readFile(configPath, "utf8"));
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
 		throw new Error(
@@ -210,9 +218,10 @@ export function validateDisabledCollections(
 
 /** Render the intent file, including its explanatory header. */
 export function renderSkillSelections(config: SkillSelectionConfig): string {
-	const body = stringifyToml({
-		disabled_collections: [...config.disabledCollections],
-	});
+	const items = config.disabledCollections.map((id) => JSON.stringify(id)).join(
+		", ",
+	);
+	const body = `disabled_collections = [${items}]\n`;
 
 	return `# Managed skill collections that stay out of the agent skill directories.
 #
@@ -296,13 +305,14 @@ export async function writeSkillSelections(
 	const intentPath = join(dotfilesDir, SKILL_SELECTIONS_RELATIVE);
 	const listPath = join(dotfilesDir, DISABLED_SKILLS_LIST_RELATIVE);
 
-	await Deno.mkdir(dirname(intentPath), { recursive: true });
-	await Deno.mkdir(dirname(listPath), { recursive: true });
+	await mkdir(dirname(intentPath), { recursive: true });
+	await mkdir(dirname(listPath), { recursive: true });
 
-	await Deno.writeTextFile(intentPath, renderSkillSelections(config));
-	await Deno.writeTextFile(
+	await writeFile(intentPath, renderSkillSelections(config), "utf8");
+	await writeFile(
 		listPath,
 		renderDisabledSkillsList(disabledSkills),
+		"utf8",
 	);
 	await reconcileCompatibilityLinks(dotfilesDir, config);
 }
@@ -336,7 +346,7 @@ async function reconcileCompatibilityLinks(
 				const isLink = await isSymlink(linkPath);
 
 				if (disabled.has(name)) {
-					if (isLink) await Deno.remove(linkPath);
+					if (isLink) await unlink(linkPath);
 					continue;
 				}
 
@@ -345,8 +355,8 @@ async function reconcileCompatibilityLinks(
 				// Absent or a real path: create only when nothing is there.
 				if (await pathExists(linkPath)) continue;
 
-				await Deno.mkdir(dirname(linkPath), { recursive: true });
-				await Deno.symlink(
+				await mkdir(dirname(linkPath), { recursive: true });
+				await symlink(
 					relative(dirname(linkPath), activeSkillPath(dotfilesDir, name)),
 					linkPath,
 				);
@@ -368,7 +378,7 @@ function activeSkillPath(dotfilesDir: string, skillName: string): string {
 
 async function isSymlink(path: string): Promise<boolean> {
 	try {
-		return (await Deno.lstat(path)).isSymlink;
+		return (await lstat(path)).isSymbolicLink();
 	} catch {
 		return false;
 	}
@@ -376,7 +386,7 @@ async function isSymlink(path: string): Promise<boolean> {
 
 async function pathExists(path: string): Promise<boolean> {
 	try {
-		await Deno.stat(path);
+		await stat(path);
 		return true;
 	} catch {
 		return false;

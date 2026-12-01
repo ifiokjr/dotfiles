@@ -5,8 +5,22 @@
  * ~/Developer/.dotfiles. This mirrors the logic in the bash setup script.
  */
 
-import { ensureDir, exists } from "@std/fs";
-import { dirname, join } from "@std/path";
+import {
+	lstat,
+	readdir,
+	readFile,
+	readlink,
+	realpath,
+	rmdir,
+	stat,
+	symlink,
+	unlink,
+} from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { ensureDir, exists, isNotFoundError } from "./fs.ts";
+
+/** Current dotfiles CLI version. */
+export const VERSION = "0.1.0";
 
 /**
  * Well-known default location for the dotfiles repo. Evaluated lazily (HOME
@@ -14,19 +28,19 @@ import { dirname, join } from "@std/path";
  * directory.
  */
 export function defaultDotfilesDir(): string {
-	return join(Deno.env.get("HOME") ?? "~", "Developer/.dotfiles");
+	return join(process.env.HOME ?? "~", "Developer/.dotfiles");
 }
 
 /** Detect the current platform. */
 export type Platform = "macos" | "linux" | "windows" | "bsd";
 
 export function detectPlatform(): Platform {
-	switch (Deno.build.os) {
+	switch (process.platform) {
 		case "darwin":
 			return "macos";
 		case "linux":
 			return "linux";
-		case "windows":
+		case "win32":
 			return "windows";
 		default:
 			return "bsd";
@@ -35,13 +49,13 @@ export function detectPlatform(): Platform {
 
 /** Detect CPU architecture in Nix format. */
 export function detectArch(): string {
-	switch (Deno.build.arch) {
-		case "aarch64":
+	switch (process.arch) {
+		case "arm64":
 			return "aarch64";
-		case "x86_64":
+		case "x64":
 			return "x86_64";
 		default:
-			return Deno.build.arch;
+			return process.arch;
 	}
 }
 
@@ -53,7 +67,7 @@ export function nixSystem(): string {
 /** Resolve the dotfiles repository directory. */
 export async function resolveDotfilesDir(): Promise<string> {
 	// 1. DOTFILES_DIR env var (highest priority — explicit user intent)
-	const envDir = Deno.env.get("DOTFILES_DIR");
+	const envDir = process.env.DOTFILES_DIR;
 	if (envDir && await exists(envDir, { isDirectory: true })) {
 		return envDir;
 	}
@@ -77,7 +91,7 @@ export async function resolveDotfilesDir(): Promise<string> {
 	// 4. Walk up from cwd looking for a marker — last resort, used by the
 	//    bootstrap flow that runs `setup` from inside a fresh clone before
 	//    anything is deployed.
-	let dir = Deno.cwd();
+	let dir = process.cwd();
 	for (let i = 0; i < 20; i++) {
 		if (
 			await exists(join(dir, "Configs"), { isDirectory: true }) &&
@@ -99,14 +113,14 @@ export async function resolveDotfilesDir(): Promise<string> {
 export async function resolveNixConfigDir(
 	dotfilesDir: string,
 ): Promise<string> {
-	const home = Deno.env.get("HOME") ?? "~";
+	const home = process.env.HOME ?? "~";
 	const linkPath = join(home, ".config/nix");
 
 	// If it's a symlink, resolve it
 	try {
-		const stat = await Deno.lstat(linkPath);
-		if (stat.isSymlink) {
-			return await Deno.realPath(linkPath);
+		const info = await lstat(linkPath);
+		if (info.isSymbolicLink()) {
+			return await realpath(linkPath);
 		}
 	} catch {
 		// Doesn't exist — fall through
@@ -115,9 +129,9 @@ export async function resolveNixConfigDir(
 	// Check if flake.nix exists and is a symlink to the repo
 	const flakeNix = join(linkPath, "flake.nix");
 	try {
-		const flakeStat = await Deno.lstat(flakeNix);
-		if (flakeStat.isSymlink) {
-			const resolved = await Deno.realPath(flakeNix);
+		const flakeStat = await lstat(flakeNix);
+		if (flakeStat.isSymbolicLink()) {
+			const resolved = await realpath(flakeNix);
 			return dirname(resolved);
 		}
 	} catch {
@@ -150,7 +164,7 @@ export function machineConfigPath(nixConfigDir: string): string {
 export async function resolveMachineConfigPath(
 	nixConfigDir: string,
 ): Promise<string> {
-	const home = Deno.env.get("HOME") ?? "~";
+	const home = process.env.HOME ?? "~";
 
 	if (await exists(join(nixConfigDir, "machine.nix"), { isFile: true })) {
 		return join(nixConfigDir, "machine.nix");
@@ -170,21 +184,21 @@ export async function resolveMachineConfigPath(
  * resolveDotfilesDir).
  */
 export async function resolveDeployedDotfilesDir(): Promise<string | null> {
-	const home = Deno.env.get("HOME") ?? "~";
+	const home = process.env.HOME ?? "~";
 	const linkPath = join(home, ".config/nix");
 
 	const nixDirs: string[] = [];
 	try {
 		const flakeNix = join(linkPath, "flake.nix");
-		if ((await Deno.lstat(flakeNix)).isSymlink) {
-			nixDirs.push(dirname(await Deno.realPath(flakeNix)));
+		if ((await lstat(flakeNix)).isSymbolicLink()) {
+			nixDirs.push(dirname(await realpath(flakeNix)));
 		}
 	} catch {
 		// flake.nix is not a symlink — fall through
 	}
 	try {
-		if ((await Deno.lstat(linkPath)).isSymlink) {
-			nixDirs.push(await Deno.realPath(linkPath));
+		if ((await lstat(linkPath)).isSymbolicLink()) {
+			nixDirs.push(await realpath(linkPath));
 		}
 	} catch {
 		// ~/.config/nix does not exist — fall through
@@ -218,7 +232,7 @@ export async function resolveDeployedDotfilesDir(): Promise<string | null> {
  * checkout at ~/Developer/.dotfiles) are reported as conflicts.
  */
 export function resolveTuckrDir(): string {
-	const home = Deno.env.get("HOME") ?? "~";
+	const home = process.env.HOME ?? "~";
 	switch (detectPlatform()) {
 		case "macos":
 			return join(home, "Library/Application Support/dotfiles");
@@ -273,7 +287,7 @@ export interface DotCliLinks {
  */
 export async function ensureDotCliLinks(
 	binary: string,
-	binDir = join(Deno.env.get("HOME") ?? "~", ".local/bin"),
+	binDir = join(process.env.HOME ?? "~", ".local/bin"),
 ): Promise<DotCliLinks> {
 	const dotfilesLink = join(binDir, "dotfiles");
 	const dotLink = join(binDir, "dot");
@@ -298,18 +312,22 @@ async function ensureSymlink(
 	target: string,
 ): Promise<boolean> {
 	try {
-		const stat = await Deno.lstat(linkPath);
-		if (stat.isSymlink && (await Deno.readLink(linkPath)) === target) {
+		const info = await lstat(linkPath);
+		if (info.isSymbolicLink() && (await readlink(linkPath)) === target) {
 			return false;
 		}
 
-		await Deno.remove(linkPath);
+		if (info.isDirectory()) {
+			await rmdir(linkPath);
+		} else {
+			await unlink(linkPath);
+		}
 	} catch (error) {
-		if (!(error instanceof Deno.errors.NotFound)) throw error;
+		if (!isNotFoundError(error)) throw error;
 	}
 
 	await ensureDir(dirname(linkPath));
-	await Deno.symlink(target, linkPath);
+	await symlink(target, linkPath);
 	return true;
 }
 
@@ -393,8 +411,8 @@ export async function discoverGroups(dotfilesDir: string): Promise<string[]> {
 	const groups: string[] = [];
 
 	try {
-		for await (const entry of Deno.readDir(configsDir)) {
-			if (entry.isDirectory) {
+		for (const entry of await readdir(configsDir, { withFileTypes: true })) {
+			if (entry.isDirectory()) {
 				groups.push(entry.name);
 			}
 		}
@@ -422,7 +440,7 @@ export async function loadGroupMetadata(
 		};
 	}
 
-	const content = await Deno.readTextFile(metadataPath);
+	const content = await readFile(metadataPath, "utf8");
 	const parsed = parseSimpleToml(content);
 
 	return {
@@ -491,75 +509,86 @@ function parseStringArray(value: unknown): string[] {
 
 /** Find an executable on PATH. */
 export async function findExecutable(name: string): Promise<string | null> {
-	try {
-		const cmd = new Deno.Command("which", { args: [name] });
-		const { stdout } = await cmd.output();
-		const path = new TextDecoder().decode(stdout).trim();
-		return path.length > 0 ? path : null;
-	} catch {
-		return null;
-	}
+	if (!name) return null;
+	return await Promise.resolve(
+		Bun.which(name, { PATH: process.env.PATH }) ?? null,
+	);
 }
 
 /**
- * Candidate locations for the Deno binary that compiles this CLI.
+ * Candidate locations for the Bun binary that compiles this CLI.
  *
- * `dot` is itself compiled, so it cannot use Deno's own APIs to find Deno.
- * Mandatory PATH lookup is unreliable in the places this runs: a non-login SSH
- * session does not read the user's shell profile, and nix-darwin puts user
- * packages under /etc/profiles/per-user instead of any of Nix's stable
- * symlinks. Listing the known install roots keeps `dot self install` and the
- * post-rebuild recompile working without a login shell.
+ * `dot` is itself compiled, so it cannot rely solely on PATH lookup in places
+ * like non-login SSH sessions or nix-darwin (where user packages live under
+ * `/etc/profiles/per-user`). Listing the known install roots keeps
+ * `dot self install` and the post-rebuild recompile working without a login
+ * shell.
  */
-export function denoCandidatePaths(
+export function bunCandidatePaths(
 	home: string,
 	user: string,
-	denoInstall?: string,
+	bunInstall?: string,
 ): string[] {
 	return [
-		denoInstall ? `${denoInstall}/bin/deno` : "",
-		`${home}/.deno/bin/deno`,
-		`${home}/.nix-profile/bin/deno`,
-		user ? `/etc/profiles/per-user/${user}/bin/deno` : "",
-		`${home}/.local/state/nix/profiles/home-manager/home-path/bin/deno`,
-		"/run/current-system/sw/bin/deno",
-		"/nix/var/nix/profiles/default/bin/deno",
-		"/opt/homebrew/bin/deno",
-		"/usr/local/bin/deno",
+		bunInstall ? `${bunInstall}/bin/bun` : "",
+		home ? `${home}/.bun/bin/bun` : "",
+		home ? `${home}/.nix-profile/bin/bun` : "",
+		user ? `/etc/profiles/per-user/${user}/bin/bun` : "",
+		home
+			? `${home}/.local/state/nix/profiles/home-manager/home-path/bin/bun`
+			: "",
+		"/run/current-system/sw/bin/bun",
+		"/nix/var/nix/profiles/default/bin/bun",
+		"/opt/homebrew/bin/bun",
+		"/usr/local/bin/bun",
 	].filter((path) => path.length > 0);
 }
 
-/** Locate the Deno binary used to compile the CLI, or null when absent. */
-export async function resolveDenoBinary(): Promise<string | null> {
-	const candidates = denoCandidatePaths(
-		Deno.env.get("HOME") ?? "",
-		Deno.env.get("USER") ?? "",
-		Deno.env.get("DENO_INSTALL"),
+/** Locate the Bun binary used to compile the CLI, or null when absent. */
+export async function resolveBunBinary(): Promise<string | null> {
+	const candidates = bunCandidatePaths(
+		process.env.HOME ?? "",
+		process.env.USER ?? "",
+		process.env.BUN_INSTALL,
 	);
 
 	for (const candidate of candidates) {
 		try {
-			if ((await Deno.stat(candidate)).isFile) return candidate;
+			if ((await stat(candidate)).isFile()) return candidate;
 		} catch {
 			// Not installed here; try the next known location.
 		}
 	}
 
-	return await findExecutable("deno");
+	return await findExecutable("bun");
 }
 
 /** Check if a command is available on PATH. */
 export async function commandExists(name: string): Promise<boolean> {
 	try {
-		const cmd = new Deno.Command(name, {
-			args: ["--version"],
-			stderr: "null",
-			stdout: "null",
+		const proc = Bun.spawn([name, "--version"], {
+			env: { ...process.env },
+			stdin: "ignore",
+			stdout: "ignore",
+			stderr: "ignore",
 		});
-		const status = await cmd.output();
-		return status.success;
+		const code = await proc.exited;
+		return code === 0;
 	} catch {
 		return false;
+	}
+}
+
+type StdioOption = "inherit" | "piped" | "null";
+
+function mapStdio(value: StdioOption | undefined): "inherit" | "pipe" | "ignore" {
+	switch (value) {
+		case "piped":
+			return "pipe";
+		case "null":
+			return "ignore";
+		default:
+			return "inherit";
 	}
 }
 
@@ -569,24 +598,33 @@ export async function runCommand(
 	options?: {
 		cwd?: string;
 		env?: Record<string, string>;
-		stdout?: "inherit" | "piped" | "null";
-		stderr?: "inherit" | "piped" | "null";
+		stdin?: StdioOption;
+		stdout?: StdioOption;
+		stderr?: StdioOption;
 	},
 ): Promise<{ code: number; stdout?: string; success: boolean }> {
-	const [command, ...args] = cmd;
-	const p = new Deno.Command(command, {
-		args,
+	const proc = Bun.spawn(cmd, {
 		cwd: options?.cwd,
-		env: options?.env ? { ...Deno.env.toObject(), ...options.env } : undefined,
-		stdout: options?.stdout ?? "inherit",
-		stderr: options?.stderr ?? "inherit",
+		env: options?.env ? { ...process.env, ...options.env } : { ...process.env },
+		stdin: mapStdio(options?.stdin),
+		stdout: mapStdio(options?.stdout),
+		stderr: mapStdio(options?.stderr),
 	});
 
-	const status = await p.output();
-	const stdout = options?.stdout === "piped"
-		? new TextDecoder().decode(status.stdout)
-		: undefined;
-	return { code: status.code, stdout, success: status.success };
+	const stdoutPromise = options?.stdout === "piped" && proc.stdout
+		? new Response(proc.stdout).text()
+		: Promise.resolve(undefined);
+	const stderrPromise = options?.stderr === "piped" && proc.stderr
+		? new Response(proc.stderr).text()
+		: Promise.resolve(undefined);
+
+	const [code, stdout] = await Promise.all([
+		proc.exited,
+		stdoutPromise,
+		stderrPromise,
+	]);
+
+	return { code, stdout, success: code === 0 };
 }
 
 /**
@@ -597,13 +635,18 @@ export async function runCommand(
  * Returns the bare name when resolution fails so callers degrade gracefully.
  */
 export async function resolveCommandPath(name: string): Promise<string> {
-	const result = await new Deno.Command("bash", {
-		args: ["-lc", `command -v ${name}`],
-		stdout: "piped",
-		stderr: "null",
-	}).output();
-	if (!result.success) return name;
-	const path = new TextDecoder().decode(result.stdout).trim();
+	const proc = Bun.spawn(["bash", "-lc", `command -v ${name}`], {
+		env: { ...process.env },
+		stdin: "ignore",
+		stdout: "pipe",
+		stderr: "ignore",
+	});
+	const [code, rawStdout] = await Promise.all([
+		proc.exited,
+		new Response(proc.stdout).text(),
+	]);
+	if (code !== 0) return name;
+	const path = rawStdout.trim();
 	return path.split("\n")[0] || name;
 }
 

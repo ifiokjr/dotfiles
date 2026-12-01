@@ -2,13 +2,14 @@
  * `dotfiles version` — Print CLI version and repo info
  */
 
-import { Command } from "@cliffy/command";
+import { Command } from "@jsr/cliffy__command";
 import {
 	detectArch,
 	detectPlatform,
 	resolveDotfilesDir,
+	runCommand,
+	VERSION,
 } from "../lib/config.ts";
-import { VERSION } from "../main.ts";
 
 export const versionCommand = new Command()
 	.description("Print CLI version and environment info")
@@ -24,26 +25,28 @@ export const versionCommand = new Command()
 
 				// Try to get git info
 				try {
-					const { stdout } = await new Deno.Command("git", {
-						args: ["describe", "--tags", "--always", "--dirty"],
-						cwd: dotfilesDir,
-						stdout: "piped",
-						stderr: "null",
-					}).output();
-					console.log(`Git:      ${new TextDecoder().decode(stdout).trim()}`);
+					const { stdout } = await runCommand(
+						["git", "describe", "--tags", "--always", "--dirty"],
+						{
+							cwd: dotfilesDir,
+							stdin: "null",
+							stdout: "piped",
+							stderr: "null",
+						},
+					);
+					console.log(`Git:      ${(stdout ?? "").trim()}`);
 				} catch {
 					console.log("Git:      (not a git repo or git not available)");
 				}
 
 				// Try to check nix version
 				try {
-					const { stdout } = await new Deno.Command("nix", {
-						args: ["--version"],
+					const { stdout } = await runCommand(["nix", "--version"], {
+						stdin: "null",
 						stdout: "piped",
 						stderr: "null",
-					}).output();
-					const nixVersion = new TextDecoder().decode(stdout).split("\n")[0]
-						.trim();
+					});
+					const nixVersion = (stdout ?? "").split("\n")[0].trim();
 					console.log(`Nix:      ${nixVersion}`);
 				} catch {
 					console.log("Nix:      (not installed)");

@@ -14,9 +14,12 @@
  * and interactive rebuilds share one history.
  */
 
-import { ensureDir, exists } from "@std/fs";
-import { basename, dirname, fromFileUrl, join } from "@std/path";
+import { constants } from "node:fs";
+import { appendFile, open, rename, stat, writeFile } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { printError, printWarning, shellQuote } from "./config.ts";
+import { ensureDir } from "./fs.ts";
 
 /** Env marker set on the logged child so it does not re-wrap itself. */
 export const REBUILD_LOG_ENV = "DOT_REBUILD_LOG_ACTIVE";
@@ -32,7 +35,7 @@ export const REBUILD_LOG_MAX_BYTES = 10 * 1024 * 1024;
 export const REBUILD_LOG_KEEP_BYTES = 8 * 1024 * 1024;
 
 /** Absolute path of the rebuild log inside a home directory. */
-export function rebuildLogPath(home = Deno.env.get("HOME") ?? ""): string {
+export function rebuildLogPath(home = process.env.HOME ?? ""): string {
 	return join(home, ".local/state/dotfiles/rebuild.log");
 }
 
@@ -48,35 +51,42 @@ export async function trimRebuildLog(
 	maxBytes = REBUILD_LOG_MAX_BYTES,
 	keepBytes = REBUILD_LOG_KEEP_BYTES,
 ): Promise<boolean> {
-	const stat = await Deno.stat(logPath).catch(() => null);
-	if (!stat?.isFile || stat.size <= maxBytes) return false;
+	const info = await stat(logPath).catch(() => null);
+	if (!info?.isFile() || info.size <= maxBytes) return false;
 
-	const tail = await readTail(logPath, stat.size - keepBytes);
+	const tail = await readTail(logPath, info.size - keepBytes);
 	const newline = tail.indexOf(0x0a);
 	const kept = newline === -1 ? new Uint8Array(0) : tail.subarray(newline + 1);
 
 	// Rewrite through a temp file so a crash mid-trim leaves the previous log
 	// intact instead of a half-written one.
 	const tempPath = `${logPath}.${crypto.randomUUID()}.tmp`;
-	await Deno.writeFile(tempPath, kept, { mode: 0o600 });
-	await Deno.rename(tempPath, logPath);
+	await writeFile(tempPath, kept, { mode: 0o600 });
+	await rename(tempPath, logPath);
 	return true;
 }
 
 /** Read the log from `from` bytes to the end of the file. */
 async function readTail(logPath: string, from: number): Promise<Uint8Array> {
-	const file = await Deno.open(logPath, { read: true });
+	const handle = await open(logPath, "r");
 	try {
-		await file.seek(from, Deno.SeekMode.Start);
 		const chunks: Uint8Array[] = [];
 		let total = 0;
+		let position = Math.max(0, from);
+
 		// Reads may return fewer bytes than requested, so loop until EOF.
 		while (true) {
 			const buffer = new Uint8Array(64 * 1024);
-			const read = await file.read(buffer);
-			if (read === null) break;
-			chunks.push(buffer.subarray(0, read));
-			total += read;
+			const { bytesRead } = await handle.read(
+				buffer,
+				0,
+				buffer.length,
+				position,
+			);
+			if (bytesRead === 0) break;
+			chunks.push(buffer.subarray(0, bytesRead));
+			total += bytesRead;
+			position += bytesRead;
 		}
 
 		const tail = new Uint8Array(total);
@@ -87,7 +97,7 @@ async function readTail(logPath: string, from: number): Promise<Uint8Array> {
 		}
 		return tail;
 	} finally {
-		file.close();
+		await handle.close();
 	}
 }
 
@@ -97,14 +107,10 @@ export async function writeRebuildLogHeader(
 	args: string[],
 ): Promise<void> {
 	const line =
-		`\n=== dot ${args.join(" ")} — ${new Date().toISOString()} (pid ${Deno.pid}) ===\n`;
+		`\n=== dot ${args.join(" ")} — ${new Date().toISOString()} (pid ${process.pid}) ===\n`;
 	// The leading newline keeps the header on its own line even when the
 	// previous run was killed mid-output.
-	await Deno.writeTextFile(logPath, line, {
-		append: true,
-		create: true,
-		mode: 0o600,
-	});
+	await appendFile(logPath, line, { encoding: "utf8", mode: 0o600 });
 }
 
 /** Append the footer line recording how one rebuild session ended. */
@@ -117,7 +123,14 @@ export async function writeRebuildLogFooter(
 		`\n=== exit ${code} — ${new Date().toISOString()} (${
 			formatDuration(Date.now() - startedAtMs)
 		}) ===\n`;
-	await Deno.writeTextFile(logPath, line, { append: true });
+	// Open without O_CREAT so a log moved away mid-run fails rather than
+	// creating an orphan footer-only file.
+	const handle = await open(logPath, constants.O_WRONLY | constants.O_APPEND);
+	try {
+		await handle.write(line, undefined, "utf8");
+	} finally {
+		await handle.close();
+	}
 }
 
 /** Format a duration as "42s", "3m 05s", or "1h 02m 03s". */
@@ -143,42 +156,41 @@ export interface RebuildExecSpec {
 	args: string[];
 }
 
+function isCompiledBunMain(mainModule: string): boolean {
+	const normalized = mainModule.startsWith("file://")
+		? fileURLToPath(mainModule)
+		: mainModule;
+	return normalized.startsWith("/$bunfs/") ||
+		normalized.includes("/~BUN/") ||
+		normalized.includes("\\~BUN\\");
+}
+
 /**
  * Resolve how to re-invoke this CLI with the same rebuild invocation.
  *
- * Compiled binaries (the installed `dotfiles`) re-exec themselves with the
- * same arguments. Source runs (`deno task run`/`dev`) re-invoke the Deno
- * interpreter on the entry module with full permissions, because the
- * original invocation's flags cannot be recovered from inside the process.
- * The interpreter is recognized by its binary name; the compiled CLI is
- * always named `dotfiles` (see the compile task in cli/deno.json).
+ * Compiled Bun binaries (the installed `dotfiles`) re-exec `process.execPath`
+ * directly with the original arguments; Bun reports a virtual `/$bunfs/...`
+ * main module path and sets `execPath` to the compiled executable. Source runs
+ * (`bun cli.ts` / `bun run dev`) re-invoke the `bun` interpreter on the entry
+ * module path so execution works from any cwd.
  */
-export async function rebuildExecSpec(
+export function rebuildExecSpec(
 	mainModule: string,
 	execPath: string,
 	args: string[],
-): Promise<RebuildExecSpec> {
-	if (basename(execPath) !== "deno") {
+): RebuildExecSpec {
+	const execName = basename(execPath).toLowerCase();
+	const isBunInterpreter = execName === "bun" || execName === "bun.exe";
+	if (!isBunInterpreter || isCompiledBunMain(mainModule)) {
 		return { command: execPath, args: [...args] };
 	}
 
 	const mainPath = mainModule.startsWith("file://")
-		? fromFileUrl(mainModule)
+		? fileURLToPath(mainModule)
 		: mainModule;
-	// Source runs can start from any cwd, so pin the config that carries the
-	// import map instead of relying on Deno's cwd-based discovery.
-	const configPath = join(dirname(mainPath), "deno.json");
 	return {
 		command: execPath,
-		args: [
-			"run",
-			"--allow-all",
-			...(await exists(configPath, { isFile: true }))
-				? ["--config", configPath]
-				: [],
-			mainPath,
-			...args,
-		],
+		args: [mainPath, ...args],
 	};
 }
 
@@ -227,18 +239,19 @@ export interface LoggedRebuildOptions {
 export async function runLoggedRebuild(
 	options: LoggedRebuildOptions = {},
 ): Promise<number | null> {
-	if (Deno.env.get(REBUILD_LOG_ENV)) return null;
+	if (process.env[REBUILD_LOG_ENV]) return null;
 
+	const userArgs = process.argv.slice(2);
 	const logPath = options.logPath ?? rebuildLogPath();
 	const exec = options.exec ??
-		await rebuildExecSpec(Deno.mainModule, Deno.execPath(), Deno.args);
+		rebuildExecSpec(Bun.main, process.execPath, userArgs);
 
 	try {
 		await ensureDir(dirname(logPath));
 		await trimRebuildLog(logPath);
 		await writeRebuildLogHeader(
 			logPath,
-			options.sessionArgs ?? [...Deno.args],
+			options.sessionArgs ?? [...userArgs],
 		);
 	} catch (error) {
 		printWarning(
@@ -284,40 +297,38 @@ async function spawnLogged(
 		return runInherit(exec);
 	}
 
-	const child = new Deno.Command("bash", {
-		args: ["-c", loggedRebuildPipeline(exec, logPath)],
-		env: { ...Deno.env.toObject(), [REBUILD_LOG_ENV]: "1" },
+	const child = Bun.spawn(["bash", "-c", loggedRebuildPipeline(exec, logPath)], {
+		env: { ...process.env, [REBUILD_LOG_ENV]: "1" },
 		stdin: "inherit",
 		stdout: "inherit",
 		stderr: "inherit",
-	}).spawn();
-	return (await child.status).code;
+	});
+	return await child.exited;
 }
 
 /** Run the rebuild with inherited stdio and the logged-child env marker. */
 async function runInherit(exec: RebuildExecSpec): Promise<number> {
-	const child = new Deno.Command(exec.command, {
-		args: exec.args,
-		env: { ...Deno.env.toObject(), [REBUILD_LOG_ENV]: "1" },
+	const child = Bun.spawn([exec.command, ...exec.args], {
+		env: { ...process.env, [REBUILD_LOG_ENV]: "1" },
 		stdin: "inherit",
 		stdout: "inherit",
 		stderr: "inherit",
-	}).spawn();
-	return (await child.status).code;
+	});
+	return await child.exited;
 }
 
 /**
- * Whether the process's stdout is the log file itself, detected by inode:
- * stat'ing /dev/stdout resolves the file fd 1 points at. `dev` is unreliable
- * here because Deno reports it through an f64 that mangles large values.
+ * Whether the process's stdout is the log file itself, detected by device and
+ * inode: stat'ing /dev/stdout resolves the file fd 1 points at.
  */
 export async function stdoutPointsAt(logPath: string): Promise<boolean> {
 	try {
 		const [stdout, log] = await Promise.all([
-			Deno.stat("/dev/stdout"),
-			Deno.stat(logPath),
+			stat("/dev/stdout"),
+			stat(logPath),
 		]);
-		return stdout.isFile && log.isFile && stdout.ino === log.ino;
+		return stdout.isFile() && log.isFile() && stdout.dev === log.dev &&
+			stdout.ino === log.ino;
 	} catch {
 		return false;
 	}

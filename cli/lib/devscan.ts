@@ -15,11 +15,13 @@
  *   points somewhere that deleting would be a surprise.
  */
 
+import type { Dirent } from "node:fs";
+import { lstat, readdir } from "node:fs/promises";
 import { runCommand } from "./config.ts";
 
 /** Default root scanned for projects and worktrees. */
 export function developerRoot(): string {
-	const home = Deno.env.get("HOME") ?? "/tmp";
+	const home = process.env.HOME ?? "/tmp";
 	return `${home}/Developer`;
 }
 
@@ -90,7 +92,7 @@ export async function duBytes(path: string): Promise<number | null> {
 /** Whether a path exists; verifies that a privileged removal really landed. */
 export async function pathExists(path: string): Promise<boolean> {
 	try {
-		await Deno.lstat(path);
+		await lstat(path);
 		return true;
 	} catch {
 		return false;
@@ -112,16 +114,16 @@ export async function scanArtifactTree(root: string): Promise<ArtifactScan> {
 
 	async function visit(dir: string): Promise<number | null> {
 		let newest: number | null = null;
-		let entries: AsyncIterable<Deno.DirEntry>;
+		let entries: Dirent[];
 		try {
-			entries = Deno.readDir(dir);
+			entries = await readdir(dir, { withFileTypes: true });
 		} catch {
 			// Unreadable (e.g. root-owned); treat as having no source activity.
 			return null;
 		}
-		for await (const entry of entries) {
-			if (entry.isSymlink) continue;
-			if (entry.isDirectory && isArtifactDirName(entry.name)) {
+		for (const entry of entries) {
+			if (entry.isSymbolicLink()) continue;
+			if (entry.isDirectory() && isArtifactDirName(entry.name)) {
 				hits.push({
 					path: `${dir}/${entry.name}`,
 					parent: dir,
@@ -129,15 +131,14 @@ export async function scanArtifactTree(root: string): Promise<ArtifactScan> {
 				});
 				continue;
 			}
-			if (entry.isDirectory && entry.name === ".git") continue;
+			if (entry.isDirectory() && entry.name === ".git") continue;
 			let mtime: number | null = null;
 			try {
-				mtime = (await Deno.lstat(`${dir}/${entry.name}`)).mtime?.getTime() ??
-					null;
+				mtime = (await lstat(`${dir}/${entry.name}`)).mtime.getTime();
 			} catch {
 				// Entry vanished mid-walk.
 			}
-			if (entry.isDirectory) {
+			if (entry.isDirectory()) {
 				const deepest = Math.max(
 					mtime ?? 0,
 					(await visit(`${dir}/${entry.name}`)) ?? 0,
@@ -259,20 +260,20 @@ async function findGitCheckouts(root: string): Promise<string[]> {
 	const checkouts: string[] = [];
 
 	async function visit(dir: string): Promise<void> {
-		let entries: AsyncIterable<Deno.DirEntry>;
+		let entries: Dirent[];
 		try {
-			entries = Deno.readDir(dir);
+			entries = await readdir(dir, { withFileTypes: true });
 		} catch {
 			return;
 		}
-		for await (const entry of entries) {
-			if (entry.isDirectory && isArtifactDirName(entry.name)) continue;
+		for (const entry of entries) {
+			if (entry.isDirectory() && isArtifactDirName(entry.name)) continue;
 			if (entry.name === ".git") {
 				// A `.git` file marks a linked worktree; a directory, a repo root.
 				checkouts.push(dir);
 				continue;
 			}
-			if (!entry.isDirectory || entry.isSymlink) continue;
+			if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
 			await visit(`${dir}/${entry.name}`);
 		}
 	}
@@ -320,7 +321,7 @@ export async function lastCommitMs(path: string): Promise<number | null> {
 	const seconds = success ? Number.parseInt((stdout ?? "").trim(), 10) : NaN;
 	if (Number.isFinite(seconds) && seconds > 0) return seconds * 1000;
 	try {
-		return (await Deno.lstat(path)).mtime?.getTime() ?? null;
+		return (await lstat(path)).mtime.getTime();
 	} catch {
 		return null;
 	}

@@ -1,27 +1,26 @@
-import { assertEquals } from "@std/assert";
+import { expect, test } from "bun:test";
 import { sanitizeHostname } from "../commands/rebuild.ts";
 
-Deno.test("sanitizeHostname keeps clean names unchanged", () => {
-	assertEquals(sanitizeHostname("mini01"), "mini01");
-	assertEquals(sanitizeHostname("mini03"), "mini03");
-	assertEquals(sanitizeHostname("bring-the-heat-yo"), "bring-the-heat-yo");
+test("sanitizeHostname keeps clean names unchanged", () => {
+	expect(sanitizeHostname("mini01")).toBe("mini01");
+	expect(sanitizeHostname("mini03")).toBe("mini03");
+	expect(sanitizeHostname("bring-the-heat-yo")).toBe("bring-the-heat-yo");
 });
 
-Deno.test("sanitizeHostname lowercases and replaces separators", () => {
-	assertEquals(sanitizeHostname("Mini 01"), "mini-01");
-	assertEquals(sanitizeHostname("Bring the Heat Yo"), "bring-the-heat-yo");
+test("sanitizeHostname lowercases and replaces separators", () => {
+	expect(sanitizeHostname("Mini 01")).toBe("mini-01");
+	expect(sanitizeHostname("Bring the Heat Yo")).toBe("bring-the-heat-yo");
 });
 
-Deno.test("sanitizeHostname strips Setup Assistant punctuation", () => {
-	assertEquals(sanitizeHostname("mini01’s Mac mini"), "mini01-s-mac-mini");
-	assertEquals(
-		sanitizeHostname("ifiokjr's MacBook Pro"),
+test("sanitizeHostname strips Setup Assistant punctuation", () => {
+	expect(sanitizeHostname("mini01’s Mac mini")).toBe("mini01-s-mac-mini");
+	expect(sanitizeHostname("ifiokjr's MacBook Pro")).toBe(
 		"ifiokjr-s-macbook-pro",
 	);
 });
 
-Deno.test("sanitizeHostname trims and collapses hyphens", () => {
-	assertEquals(sanitizeHostname("--mini--01--"), "mini-01");
-	assertEquals(sanitizeHostname("  192  "), "192");
-	assertEquals(sanitizeHostname("''"), "");
+test("sanitizeHostname trims and collapses hyphens", () => {
+	expect(sanitizeHostname("--mini--01--")).toBe("mini-01");
+	expect(sanitizeHostname("  192  ")).toBe("192");
+	expect(sanitizeHostname("''")).toBe("");
 });

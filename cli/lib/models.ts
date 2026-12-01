@@ -7,9 +7,9 @@
  * against T3 Code's provider cache snapshots (`~/.t3/caches/*.json`).
  */
 
-import { exists } from "@std/fs";
-import { join } from "@std/path";
-import { parse as parseToml } from "@std/toml";
+import { readdir, readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { exists } from "./fs.ts";
 
 /** Tracked routing manifest inside the dotfiles repo. */
 export const MODELS_CONFIG_RELATIVE =
@@ -233,7 +233,7 @@ function parseCandidateList(value: unknown, context: string): ModelCandidate[] {
 
 /** Parse and validate a `models.toml` document. */
 export function parseModelsToml(content: string): ModelsConfig {
-	const raw = parseToml(content);
+	const raw = Bun.TOML.parse(content);
 	if (!isRecord(raw)) {
 		throw new Error("Invalid models.toml: expected a top-level table");
 	}
@@ -327,7 +327,7 @@ export function mergeLocalModelsToml(
 	base: ModelsConfig,
 	localContent: string,
 ): ModelsConfig {
-	const raw = parseToml(localContent);
+	const raw = Bun.TOML.parse(localContent);
 	if (!isRecord(raw)) {
 		throw new Error("Invalid models.local.toml: expected a top-level table");
 	}
@@ -466,8 +466,8 @@ export async function readModelsConfig(
 	configPath: string;
 	localOverridePath: string | null;
 }> {
-	const resolvedHome = homeDir ?? Deno.env.get("HOME") ??
-		Deno.env.get("USERPROFILE") ?? "";
+	const resolvedHome = homeDir ?? process.env.HOME ??
+		process.env.USERPROFILE ?? "";
 	const repoPath = join(dotfilesDir, MODELS_CONFIG_RELATIVE);
 	const deployedPath = resolvedHome
 		? join(resolvedHome, DEPLOYED_MODELS_CONFIG_RELATIVE)
@@ -486,7 +486,7 @@ export async function readModelsConfig(
 		);
 	}
 
-	let config = parseModelsToml(await Deno.readTextFile(configPath));
+	let config = parseModelsToml(await readFile(configPath, "utf8"));
 	let localOverridePath: string | null = null;
 
 	if (resolvedHome) {
@@ -494,7 +494,7 @@ export async function readModelsConfig(
 		if (await exists(candidateLocal, { isFile: true })) {
 			config = mergeLocalModelsToml(
 				config,
-				await Deno.readTextFile(candidateLocal),
+				await readFile(candidateLocal, "utf8"),
 			);
 			localOverridePath = candidateLocal;
 		}
@@ -616,12 +616,12 @@ async function readSnapshotDirectory(
 		return snapshots;
 	}
 
-	for await (const entry of Deno.readDir(dir)) {
-		if (!entry.isFile || !entry.name.endsWith(".json")) continue;
+	for (const entry of await readdir(dir, { withFileTypes: true })) {
+		if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
 		const fallbackId = entry.name.slice(0, -".json".length);
 		const filePath = join(dir, entry.name);
 		try {
-			const parsed: unknown = JSON.parse(await Deno.readTextFile(filePath));
+			const parsed: unknown = JSON.parse(await readFile(filePath, "utf8"));
 			const snapshot = parseProviderCacheJson(
 				fallbackId,
 				parsed,

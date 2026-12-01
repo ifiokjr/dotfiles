@@ -7,7 +7,7 @@
  * and managing secrets.
  */
 
-import { Command } from "@cliffy/command";
+import { Command } from "@jsr/cliffy__command";
 import {
 	printError,
 	printSuccess,
@@ -27,7 +27,7 @@ export const envCommand = new Command()
 				const { code, success } = await runCommand([script], {
 					cwd: dotfilesDir,
 				});
-				if (!success) Deno.exit(code);
+				if (!success) process.exit(code);
 			}),
 	)
 	.command(
@@ -55,7 +55,7 @@ export const envCommand = new Command()
 						);
 						if (!success) {
 							printError(`Secret check failed (exit ${code})`);
-							Deno.exit(code);
+							process.exit(code);
 						}
 						printSuccess("All required secrets are available");
 					}),
@@ -93,7 +93,7 @@ export const envCommand = new Command()
 						const { code, success } = await runCommand(args, {
 							cwd: dotfilesDir,
 						});
-						if (!success) Deno.exit(code);
+						if (!success) process.exit(code);
 					}),
 			)
 			.command(
@@ -117,7 +117,7 @@ export const envCommand = new Command()
 							],
 							{ cwd: dotfilesDir },
 						);
-						if (!success) Deno.exit(code);
+						if (!success) process.exit(code);
 					}),
 			)
 			.command(
@@ -141,7 +141,7 @@ export const envCommand = new Command()
 							],
 							{ cwd: dotfilesDir },
 						);
-						if (!success) Deno.exit(code);
+						if (!success) process.exit(code);
 					}),
 			),
 	);

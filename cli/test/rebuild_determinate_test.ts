@@ -1,5 +1,7 @@
-import { assertEquals, assertRejects } from "@std/assert";
-import { dirname, join } from "@std/path";
+import { expect, test } from "bun:test";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import {
 	compareDeterminateVersions,
 	DETERMINATE_NIX_VERSION_PATH,
@@ -24,137 +26,124 @@ A new version of Determinate Nix is available. Please update Determinate Nix usi
 
     sudo determinate-nixd upgrade`;
 
-Deno.test("parseDeterminateVersions reads the client and latest versions", () => {
-	assertEquals(parseDeterminateVersions(VERSION_OUTPUT), {
+test("parseDeterminateVersions reads the client and latest versions", () => {
+	expect(parseDeterminateVersions(VERSION_OUTPUT)).toEqual({
 		current: "3.21.0",
 		latest: "3.22.3",
 	});
 });
 
-Deno.test("parseDeterminateVersions falls back to the daemon version", () => {
-	assertEquals(
+test("parseDeterminateVersions falls back to the daemon version", () => {
+	expect(
 		parseDeterminateVersions(
 			"Determinate Nixd daemon version: 3.21.0\nLatest version: 3.22.3",
 		),
-		{ current: "3.21.0", latest: "3.22.3" },
-	);
+	).toEqual({ current: "3.21.0", latest: "3.22.3" });
 });
 
-Deno.test("parseDeterminateVersions returns null without a latest version", () => {
-	assertEquals(
+test("parseDeterminateVersions returns null without a latest version", () => {
+	expect(
 		parseDeterminateVersions("Determinate Nixd client version: 3.21.0"),
-		null,
-	);
+	).toBeNull();
 });
 
-Deno.test("parseDeterminateVersions returns null for unrecognized output", () => {
-	assertEquals(parseDeterminateVersions(""), null);
-	assertEquals(parseDeterminateVersions("nix (Nix) 2.34.6"), null);
+test("parseDeterminateVersions returns null for unrecognized output", () => {
+	expect(parseDeterminateVersions("")).toBeNull();
+	expect(parseDeterminateVersions("nix (Nix) 2.34.6")).toBeNull();
 });
 
-Deno.test("compareDeterminateVersions orders semver-style versions", () => {
-	assertEquals(compareDeterminateVersions("3.21.0", "3.21.0"), 0);
-	assertEquals(compareDeterminateVersions("3.21.0", "3.22.3"), -1);
-	assertEquals(compareDeterminateVersions("3.22.3", "3.21.0"), 1);
-	assertEquals(compareDeterminateVersions("10.0.0", "9.9.9"), 1);
+test("compareDeterminateVersions orders semver-style versions", () => {
+	expect(compareDeterminateVersions("3.21.0", "3.21.0")).toBe(0);
+	expect(compareDeterminateVersions("3.21.0", "3.22.3")).toBe(-1);
+	expect(compareDeterminateVersions("3.22.3", "3.21.0")).toBe(1);
+	expect(compareDeterminateVersions("10.0.0", "9.9.9")).toBe(1);
 });
 
-Deno.test("compareDeterminateVersions handles missing segments", () => {
-	assertEquals(compareDeterminateVersions("3.21", "3.21.0"), 0);
-	assertEquals(compareDeterminateVersions("3.21", "3.21.1"), -1);
-	assertEquals(compareDeterminateVersions("4.0", "3.21.9"), 1);
+test("compareDeterminateVersions handles missing segments", () => {
+	expect(compareDeterminateVersions("3.21", "3.21.0")).toBe(0);
+	expect(compareDeterminateVersions("3.21", "3.21.1")).toBe(-1);
+	expect(compareDeterminateVersions("4.0", "3.21.9")).toBe(1);
 });
 
-Deno.test("parseDeterminateCurrentVersion reads up-to-date output", () => {
+test("parseDeterminateCurrentVersion reads up-to-date output", () => {
 	const upToDate = `Determinate Nixd daemon version: 3.24.1
 Determinate Nixd client version: 3.24.1
 
 You are running the latest version of Determinate Nix.`;
 
-	assertEquals(parseDeterminateCurrentVersion(upToDate), "3.24.1");
-	assertEquals(parseDeterminateVersions(upToDate), null);
-	assertEquals(parseDeterminateCurrentVersion("nix (Nix) 2.34.6"), null);
+	expect(parseDeterminateCurrentVersion(upToDate)).toBe("3.24.1");
+	expect(parseDeterminateVersions(upToDate)).toBeNull();
+	expect(parseDeterminateCurrentVersion("nix (Nix) 2.34.6")).toBeNull();
 });
 
-Deno.test("normalizeDeterminateVersion accepts dotted versions only", () => {
-	assertEquals(normalizeDeterminateVersion(" 3.24.1\n"), "3.24.1");
-	assertEquals(normalizeDeterminateVersion("v3.24.1"), "3.24.1");
-	assertEquals(normalizeDeterminateVersion("3"), "3");
-	assertEquals(normalizeDeterminateVersion(""), null);
-	assertEquals(normalizeDeterminateVersion("latest"), null);
-	assertEquals(normalizeDeterminateVersion("3.24.1; rm -rf /"), null);
+test("normalizeDeterminateVersion accepts dotted versions only", () => {
+	expect(normalizeDeterminateVersion(" 3.24.1\n")).toBe("3.24.1");
+	expect(normalizeDeterminateVersion("v3.24.1")).toBe("3.24.1");
+	expect(normalizeDeterminateVersion("3")).toBe("3");
+	expect(normalizeDeterminateVersion("")).toBeNull();
+	expect(normalizeDeterminateVersion("latest")).toBeNull();
+	expect(normalizeDeterminateVersion("3.24.1; rm -rf /")).toBeNull();
 });
 
 function installed(current: string, latest: string | null) {
 	return { current, latest };
 }
 
-Deno.test("determinateTargetVersion keeps the pin unless --update advances it", () => {
-	assertEquals(
+test("determinateTargetVersion keeps the pin unless --update advances it", () => {
+	expect(
 		determinateTargetVersion("3.24.1", installed("3.24.1", "3.25.0"), false),
-		"3.24.1",
-	);
-	assertEquals(
+	).toBe("3.24.1");
+	expect(
 		determinateTargetVersion("3.24.1", installed("3.24.1", "3.25.0"), true),
-		"3.25.0",
-	);
-	assertEquals(
+	).toBe("3.25.0");
+	expect(
 		determinateTargetVersion("3.24.1", installed("3.24.1", "3.24.1"), true),
-		"3.24.1",
-	);
-	assertEquals(
+	).toBe("3.24.1");
+	expect(
 		determinateTargetVersion("3.24.1", installed("3.24.1", "3.23.3"), true),
-		"3.24.1",
-	);
+	).toBe("3.24.1");
 	// Already newest: no "Latest version" line, so the installed version is the
 	// candidate and --update must not downgrade to the older pin.
-	assertEquals(
+	expect(
 		determinateTargetVersion("3.24.1", installed("3.25.0", null), true),
-		"3.25.0",
-	);
-	assertEquals(
+	).toBe("3.25.0");
+	expect(
 		determinateTargetVersion("3.24.1", installed("3.23.3", null), true),
-		"3.24.1",
-	);
-	assertEquals(
+	).toBe("3.24.1");
+	expect(
 		determinateTargetVersion("3.24.1", installed("3.24.1", "v3.25.0"), true),
-		"3.25.0",
-	);
-	assertEquals(
+	).toBe("3.25.0");
+	expect(
 		determinateTargetVersion(
 			"3.24.1",
 			installed("3.24.1", "not-a-version"),
 			true,
 		),
-		"3.24.1",
-	);
+	).toBe("3.24.1");
 });
 
-Deno.test("determinateNixVersionPath points at the tracked repo file", () => {
-	assertEquals(
-		determinateNixVersionPath("/repo"),
+test("determinateNixVersionPath points at the tracked repo file", () => {
+	expect(determinateNixVersionPath("/repo")).toBe(
 		join("/repo", DETERMINATE_NIX_VERSION_PATH),
 	);
 });
 
-Deno.test("readDeterminateNixPin handles missing, valid, and invalid pins", async () => {
-	const dir = await Deno.makeTempDir({ prefix: "determinate-pin-" });
+test("readDeterminateNixPin handles missing, valid, and invalid pins", async () => {
+	const dir = await mkdtemp(join(tmpdir(), "determinate-pin-"));
 	const pinPath = join(dir, DETERMINATE_NIX_VERSION_PATH);
 
 	try {
-		assertEquals(await readDeterminateNixPin(dir), null);
+		expect(await readDeterminateNixPin(dir)).toBeNull();
 
-		await Deno.mkdir(dirname(pinPath), { recursive: true });
-		await Deno.writeTextFile(pinPath, " v3.24.1 \n");
-		assertEquals(await readDeterminateNixPin(dir), "3.24.1");
+		await mkdir(dirname(pinPath), { recursive: true });
+		await writeFile(pinPath, " v3.24.1 \n", "utf8");
+		expect(await readDeterminateNixPin(dir)).toBe("3.24.1");
 
-		await Deno.writeTextFile(pinPath, "latest\n");
-		await assertRejects(
-			() => readDeterminateNixPin(dir),
-			Error,
+		await writeFile(pinPath, "latest\n", "utf8");
+		await expect(readDeterminateNixPin(dir)).rejects.toThrow(
 			"Invalid Determinate Nix version pin",
 		);
 	} finally {
-		await Deno.remove(dir, { recursive: true });
+		await rm(dir, { recursive: true, force: true });
 	}
 });

@@ -1,4 +1,8 @@
-import { assertEquals } from "@std/assert";
+import { expect, test } from "bun:test";
+import { readdirSync, utimesSync } from "node:fs";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { findStaleWorktrees, removeWorktree } from "../commands/worktrees.ts";
 import { runCommand } from "../lib/config.ts";
 import { discoverWorktrees, pathExists } from "../lib/devscan.ts";
@@ -26,7 +30,7 @@ async function git(
 }
 
 async function initRepo(dir: string, when: Date): Promise<void> {
-	await Deno.mkdir(dir, { recursive: true });
+	await mkdir(dir, { recursive: true });
 	await git(dir, ["init", "--initial-branch=main"]);
 	await commit(dir, "init", when);
 }
@@ -60,19 +64,19 @@ async function addWorktree(
 
 /** Simulate a checkout that has sat untouched since `old`. */
 function ageDirAndContents(path: string): void {
-	Deno.utimeSync(path, old, old);
-	for (const entry of Deno.readDirSync(path)) {
+	utimesSync(path, old, old);
+	for (const entry of readdirSync(path, { withFileTypes: true })) {
 		const child = `${path}/${entry.name}`;
-		Deno.utimeSync(child, old, old);
-		if (entry.isDirectory) ageDirAndContents(child);
+		utimesSync(child, old, old);
+		if (entry.isDirectory()) ageDirAndContents(child);
 	}
 }
 
-Deno.test("findStaleWorktrees partitions by commits, file changes, cwd, and liveness", async () => {
+test("findStaleWorktrees partitions by commits, file changes, cwd, and liveness", async () => {
 	// git reports canonical paths, so the temp root must match — on macOS
 	// /var/folders is a symlink to /private/var/folders.
-	const root = await Deno.realPath(
-		await Deno.makeTempDir({ prefix: "worktrees-plan-" }),
+	const root = await realpath(
+		await mkdtemp(join(tmpdir(), "worktrees-plan-")),
 	);
 	try {
 		const repo = `${root}/repo`;
@@ -86,16 +90,16 @@ Deno.test("findStaleWorktrees partitions by commits, file changes, cwd, and live
 		// Untouched for months, but it holds a fresh uncommitted edit.
 		await addWorktree(repo, `${root}/wt-edited`, "feat/edited", old);
 		ageDirAndContents(`${root}/wt-edited`);
-		await Deno.writeTextFile(`${root}/wt-edited/scratch.dart`, "// wip");
+		await writeFile(`${root}/wt-edited/scratch.dart`, "// wip", "utf8");
 
 		const discovered = await discoverWorktrees(root);
 
 		const fromOutside = await findStaleWorktrees(discovered, root, 30);
-		assertEquals(fromOutside.stale.map((wt) => wt.path), [`${root}/wt-old`]);
-		assertEquals(fromOutside.stale[0].branch, "feat/old");
-		assertEquals(fromOutside.stale[0].locked, false);
-		assertEquals(fromOutside.active, 3);
-		assertEquals(fromOutside.prunable, []);
+		expect(fromOutside.stale.map((wt) => wt.path)).toEqual([`${root}/wt-old`]);
+		expect(fromOutside.stale[0].branch).toBe("feat/old");
+		expect(fromOutside.stale[0].locked).toBe(false);
+		expect(fromOutside.active).toBe(3);
+		expect(fromOutside.prunable).toEqual([]);
 
 		// Standing inside the stale worktree must protect it.
 		const fromInside = await findStaleWorktrees(
@@ -103,23 +107,23 @@ Deno.test("findStaleWorktrees partitions by commits, file changes, cwd, and live
 			`${root}/wt-old`,
 			30,
 		);
-		assertEquals(fromInside.stale, []);
-		assertEquals(fromInside.active, 3);
+		expect(fromInside.stale).toEqual([]);
+		expect(fromInside.active).toBe(3);
 
 		// A worktree whose directory already vanished is prunable metadata,
 		// not a removal candidate.
-		await Deno.remove(`${root}/wt-old`, { recursive: true });
+		await rm(`${root}/wt-old`, { recursive: true, force: true });
 		const afterRm = await findStaleWorktrees(discovered, root, 30);
-		assertEquals(afterRm.stale, []);
-		assertEquals(afterRm.prunable, [repo]);
+		expect(afterRm.stale).toEqual([]);
+		expect(afterRm.prunable).toEqual([repo]);
 	} finally {
-		await Deno.remove(root, { recursive: true });
+		await rm(root, { recursive: true, force: true });
 	}
 });
 
-Deno.test("removeWorktree removes clean trees and forces dirty ones on demand", async () => {
-	const root = await Deno.realPath(
-		await Deno.makeTempDir({ prefix: "worktrees-rm-" }),
+test("removeWorktree removes clean trees and forces dirty ones on demand", async () => {
+	const root = await realpath(
+		await mkdtemp(join(tmpdir(), "worktrees-rm-")),
 	);
 	try {
 		const repo = `${root}/repo`;
@@ -127,7 +131,7 @@ Deno.test("removeWorktree removes clean trees and forces dirty ones on demand", 
 		await addWorktree(repo, `${root}/wt-clean`, "feat/clean", old);
 		ageDirAndContents(`${root}/wt-clean`);
 		await addWorktree(repo, `${root}/wt-dirty`, "feat/dirty", old);
-		await Deno.writeTextFile(`${root}/wt-dirty/scratch.txt`, "wip");
+		await writeFile(`${root}/wt-dirty/scratch.txt`, "wip", "utf8");
 		// The scratch file ages with the checkout, so the tree is stale yet
 		// still dirty — exactly the --force gate's input.
 		ageDirAndContents(`${root}/wt-dirty`);
@@ -137,8 +141,8 @@ Deno.test("removeWorktree removes clean trees and forces dirty ones on demand", 
 			root,
 			30,
 		)).stale.find((wt) => wt.path === `${root}/wt-clean`)!;
-		assertEquals(await removeWorktree(clean, false), true);
-		assertEquals(await pathExists(`${root}/wt-clean`), false);
+		expect(await removeWorktree(clean, false)).toBe(true);
+		expect(await pathExists(`${root}/wt-clean`)).toBe(false);
 
 		// Git refuses to remove a dirty worktree without --force.
 		const dirty = (await findStaleWorktrees(
@@ -146,22 +150,22 @@ Deno.test("removeWorktree removes clean trees and forces dirty ones on demand", 
 			root,
 			30,
 		)).stale.find((wt) => wt.path === `${root}/wt-dirty`)!;
-		assertEquals(await removeWorktree(dirty, false), false);
-		assertEquals(await pathExists(`${root}/wt-dirty`), true);
-		assertEquals(await removeWorktree(dirty, true), true);
-		assertEquals(await pathExists(`${root}/wt-dirty`), false);
+		expect(await removeWorktree(dirty, false)).toBe(false);
+		expect(await pathExists(`${root}/wt-dirty`)).toBe(true);
+		expect(await removeWorktree(dirty, true)).toBe(true);
+		expect(await pathExists(`${root}/wt-dirty`)).toBe(false);
 
 		const list = await git(repo, ["worktree", "list", "--porcelain"]);
-		assertEquals(list.includes("wt-clean"), false);
-		assertEquals(list.includes("wt-dirty"), false);
+		expect(list.includes("wt-clean")).toBe(false);
+		expect(list.includes("wt-dirty")).toBe(false);
 	} finally {
-		await Deno.remove(root, { recursive: true });
+		await rm(root, { recursive: true, force: true });
 	}
 });
 
-Deno.test("locked worktrees are flagged so deletion can be skipped", async () => {
-	const root = await Deno.realPath(
-		await Deno.makeTempDir({ prefix: "worktrees-lock-" }),
+test("locked worktrees are flagged so deletion can be skipped", async () => {
+	const root = await realpath(
+		await mkdtemp(join(tmpdir(), "worktrees-lock-")),
 	);
 	try {
 		const repo = `${root}/repo`;
@@ -175,9 +179,9 @@ Deno.test("locked worktrees are flagged so deletion can be skipped", async () =>
 			root,
 			30,
 		)).stale;
-		assertEquals(stale.map((wt) => wt.path), [`${root}/wt-locked`]);
-		assertEquals(stale[0].locked, true);
+		expect(stale.map((wt) => wt.path)).toEqual([`${root}/wt-locked`]);
+		expect(stale[0].locked).toBe(true);
 	} finally {
-		await Deno.remove(root, { recursive: true });
+		await rm(root, { recursive: true, force: true });
 	}
 });

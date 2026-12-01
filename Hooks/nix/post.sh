@@ -588,10 +588,10 @@ DOTFILES_BIN="$HOME/.local/bin/dotfiles"
 # missing: a failed pnpm sync (or any non-rebuild failure) must not leave a
 # fresh machine without 'dot'.
 if [ ! -x "$DOTFILES_BIN" ] || [ "$REBUILD_EXIT" -eq 0 ]; then
-	if [ -d "$CLI_DIR" ] && [ -f "$CLI_DIR/main.ts" ]; then
-		if command -v deno >/dev/null 2>&1; then
+	if [ -d "$CLI_DIR" ] && [ -f "$CLI_DIR/cli.ts" ]; then
+		if command -v bun >/dev/null 2>&1; then
 			echo "==> Compiling dotfiles CLI..."
-			if deno compile --allow-all --output "$DOTFILES_BIN" "$CLI_DIR/main.ts" >/dev/null 2>&1; then
+			if (cd "$CLI_DIR" && bun scripts/compile.ts --output "$DOTFILES_BIN" --quiet); then
 				echo "    dotfiles CLI compiled successfully"
 
 				# Create/update the dot symlink
@@ -609,7 +609,7 @@ if [ ! -x "$DOTFILES_BIN" ] || [ "$REBUILD_EXIT" -eq 0 ]; then
 				echo "    WARNING: dotfiles CLI compilation failed (non-fatal)"
 			fi
 		else
-			echo "    Skipping dotfiles CLI compilation (deno not found)"
+			echo "    Skipping dotfiles CLI compilation (bun not found)"
 		fi
 	else
 		echo "    Skipping dotfiles CLI compilation (no cli/ directory found)"

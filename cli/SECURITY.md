@@ -2,53 +2,60 @@
 
 ## Dependencies
 
-All dependencies are resolved via JSR (Deno's package registry) with integrity hashes pinned in `deno.lock`.
+All dependencies are pinned to exact versions in `cli/package.json` with SHA-512 integrity hashes locked in `cli/bun.lock`, and installed with `bun install --frozen-lockfile`. The JSR-published Cliffy package is fetched via the scoped registry `@jsr = "https://npm.jsr.io"` in `cli/bunfig.toml`.
 
 ### Runtime Dependencies
 
-| Package           | Version | Source | Risk                                                            |
-| ----------------- | ------- | ------ | --------------------------------------------------------------- |
-| `@cliffy/command` | 1.1.0   | JSR    | Low — mature CLI framework, MIT licensed, maintained by @c4spar |
-| `@std/fs`         | 1.0.23  | JSR    | Minimal — Deno official stdlib, read/exists/walk                |
-| `@std/path`       | 1.1.4   | JSR    | Minimal — Deno official stdlib, path manipulation               |
-| `@std/toml`       | 1.0.0   | JSR    | Minimal — Deno official stdlib, TOML parsing                    |
-| `@std/fmt`        | 1.0.10  | JSR    | Minimal — Deno official stdlib, ANSI colors                     |
+| Package                | Version | Source            | Risk                                                            |
+| ---------------------- | ------- | ----------------- | --------------------------------------------------------------- |
+| `@jsr/cliffy__command` | 1.3.1   | JSR (`npm.jsr.io`) | Low — mature CLI framework, MIT licensed, maintained by @c4spar |
+
+Standard filesystem, path, TOML parsing, and process APIs come directly from Bun (`Bun.spawn`, `Bun.TOML`, `Bun.which`) and Node built-ins (`node:fs/promises`, `node:path`, `node:os`, `node:url`) with no additional runtime packages.
 
 ### Dev Dependencies
 
-| Package  | Version | Source | Risk                                      |
-| -------- | ------- | ------ | ----------------------------------------- |
-| `oxlint` | 1.67.0  | npm    | Low — linter only, not in compiled binary |
+| Package      | Version | Source | Risk                                          |
+| ------------ | ------- | ------ | --------------------------------------------- |
+| `@types/bun` | 1.4.5   | npm    | Low — type definitions only, not in binary    |
+| `oxlint`     | 1.67.0  | npm    | Low — linter only, not in compiled binary     |
+| `typescript` | 6.0.3   | npm    | Low — type checker only, not in compiled binary |
 
 ### Key Security Points
 
 1. **Runtime network access is limited and pinned to known hosts.** The
-   compiled binary itself embeds only local TypeScript files, but
-   `lib/managed_skills.ts` fetches from `api.github.com` and
-   `codeload.github.com` during the explicit `dot rebuild --update` flow
-   (managed-skill sync). Everything else is local.
+   compiled binary itself embeds only local TypeScript files and Cliffy, while
+   `lib/managed_skills.ts` fetches from `api.github.com`, `codeload.github.com`,
+   and `registry.npmjs.org` (with SHA-512 SRI verification on npm tarballs)
+   during the explicit `dot rebuild --update` flow, and `lib/zaiUsage.ts`
+   queries `api.z.ai` for Z.AI coding-plan quota inspection. Everything else is
+   local.
 
-2. **Integrity pins.** `deno.lock` pins every JSR module to a SHA-256 integrity
-   hash. Tampering with any dependency would cause a lockfile mismatch.
+2. **Integrity pins.** `cli/bun.lock` pins every package (direct and
+   transitive) to an exact URL and SHA-512 integrity hash. Tampering with any
+   dependency fails `bun install --frozen-lockfile`.
 
-3. **Small attack surface.** The CLI shells out to existing scripts (tuckr,
-   nushell, monosecret) using array-form `Deno.Command` (no shell string
-   interpolation of external input). It does not accept arbitrary input over
-   the network.
+3. **Isolated standalone compilation.** `cli/lib/compile.ts` passes
+   `--no-compile-autoload-dotenv`, `--no-compile-autoload-bunfig`,
+   `--no-compile-autoload-tsconfig`, and `--no-compile-autoload-package-json` to
+   `bun build --compile`, so a hostile `.env`, `bunfig.toml` preload,
+   `tsconfig.json`, or `package.json` in the caller's working directory cannot
+   inject code or environment variables into `dot`.
 
-4. **No known CVEs** for any dependency. The Deno runtime CVE-2025-61787
-   (Windows batch file command injection) is fixed in Deno >= 2.2.15; our
-   runtime is 2.8.0.
+4. **Atomic binary replacement.** Compilation always targets a unique sibling
+   temp file on the same filesystem, smoke-tests `version`, and swaps into place
+   with `rename()` (resolving symlinks rather than replacing them), so an
+   interrupted or failing build cannot leave a broken or missing CLI binary.
 
-5. **Deno permissions.** The binary is compiled with `--allow-all`. This is
-   accepted because the CLI is a local management tool that needs full
-   filesystem access to manage dotfiles; narrowing the permission set remains
-   possible future work.
+5. **Small attack surface.** The CLI invokes external tools (`tuckr`, `nushell`,
+   `monosecret`, `git`, `nix`) using array-form `Bun.spawn` (no shell string
+   interpolation of external input). It does not accept arbitrary input over the
+   network.
 
 6. **Privileged execution.** Commands that run under `sudo` resolve their
    target binary from root-owned directories only (`privilegedPathEnv()` in
-   `lib/config.ts`, plus `secure_path` in darwin.nix), so a shim planted in a
+   `lib/config.ts`, plus `secure_path` in `darwin.nix`), so a shim planted in a
    user-writable bin directory cannot execute as root via `dot rebuild`.
 
-7. **oxlint is dev-only.** It runs during `deno task check:all` and CI but is
-   not embedded in the compiled binary.
+7. **Dev tools are build/check-only.** `oxlint`, `typescript`, and `@types/bun`
+   run during `bun run check:all` and CI and are not bundled into the compiled
+   binary.

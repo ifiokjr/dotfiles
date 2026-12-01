@@ -8,7 +8,8 @@
  * machine.nix file directly (no shell-out needed).
  */
 
-import { Command } from "@cliffy/command";
+import { Command } from "@jsr/cliffy__command";
+import { readFile, writeFile } from "node:fs/promises";
 import {
 	MACHINE_PRESETS,
 	printError,
@@ -33,14 +34,14 @@ export const machineCommand = new Command()
 				);
 
 				try {
-					const content = await Deno.readTextFile(configPath);
+					const content = await readFile(configPath, "utf8");
 					console.log(content);
 				} catch {
 					printError(`machine.nix not found at: ${configPath}`);
 					printInfo(
 						"Run 'dotfiles setup' or 'dotfiles machine regenerate' to create it.",
 					);
-					Deno.exit(1);
+					process.exit(1);
 				}
 			}),
 	)
@@ -53,7 +54,7 @@ export const machineCommand = new Command()
 				const enabled = parseBool(value);
 				if (enabled === null) {
 					printError("Value must be 'on', 'off', 'true', or 'false'");
-					Deno.exit(1);
+					process.exit(1);
 				}
 				await setMachineNixField("lite", enabled);
 			}),
@@ -67,7 +68,7 @@ export const machineCommand = new Command()
 				const enabled = parseBool(value);
 				if (enabled === null) {
 					printError("Value must be 'on', 'off', 'true', or 'false'");
-					Deno.exit(1);
+					process.exit(1);
 				}
 				await setMachineNixField("isDesktop", enabled);
 			}),
@@ -83,7 +84,7 @@ export const machineCommand = new Command()
 				const enabled = parseBool(value);
 				if (enabled === null) {
 					printError("Value must be 'on', 'off', 'true', or 'false'");
-					Deno.exit(1);
+					process.exit(1);
 				}
 				await setMachineNixField("alwaysOn", enabled);
 			}),
@@ -99,7 +100,7 @@ export const machineCommand = new Command()
 				const enabled = parseBool(value);
 				if (enabled === null) {
 					printError("Value must be 'on', 'off', 'true', or 'false'");
-					Deno.exit(1);
+					process.exit(1);
 				}
 				await setMachineNixField("unattendedSudo", enabled);
 			}),
@@ -116,7 +117,7 @@ export const machineCommand = new Command()
 					printInfo(
 						`Available presets: ${Object.keys(MACHINE_PRESETS).join(", ")}`,
 					);
-					Deno.exit(1);
+					process.exit(1);
 				}
 				await addMachinePreset(normalized);
 			}),
@@ -148,7 +149,7 @@ export const machineCommand = new Command()
 
 				if (!success) {
 					printError(`Machine config regeneration failed (exit code ${code})`);
-					Deno.exit(code);
+					process.exit(code);
 				}
 			}),
 	);
@@ -183,13 +184,13 @@ async function setMachineNixField(
 
 	let content: string;
 	try {
-		content = await Deno.readTextFile(configPath);
+		content = await readFile(configPath, "utf8");
 	} catch {
 		printError(`machine.nix not found at: ${configPath}`);
 		printInfo(
 			"Run 'dotfiles setup' or 'dotfiles machine regenerate' to create it.",
 		);
-		Deno.exit(1);
+		process.exit(1);
 	}
 
 	const valueStr = value ? "true" : "false";
@@ -206,7 +207,7 @@ async function setMachineNixField(
 		content = content.replace(/\n\}\s*$/, `\n${fieldLine}\n}`);
 	}
 
-	await Deno.writeTextFile(configPath, content);
+	await writeFile(configPath, content, "utf8");
 	printSuccess(`Set ${field} = ${valueStr} in machine.nix`);
 }
 
@@ -218,10 +219,10 @@ async function addMachinePreset(preset: string): Promise<void> {
 
 	let content: string;
 	try {
-		content = await Deno.readTextFile(configPath);
+		content = await readFile(configPath, "utf8");
 	} catch {
 		printError(`machine.nix not found at: ${configPath}`);
-		Deno.exit(1);
+		process.exit(1);
 	}
 
 	// Parse current presets
@@ -250,7 +251,7 @@ async function addMachinePreset(preset: string): Promise<void> {
 		);
 	}
 
-	await Deno.writeTextFile(configPath, content);
+	await writeFile(configPath, content, "utf8");
 	printSuccess(`Added preset '${preset}' to machine.nix`);
 	if (MACHINE_PRESETS[preset]) {
 		console.log(`  ${MACHINE_PRESETS[preset]}`);
@@ -265,10 +266,10 @@ async function removeMachinePreset(preset: string): Promise<void> {
 
 	let content: string;
 	try {
-		content = await Deno.readTextFile(configPath);
+		content = await readFile(configPath, "utf8");
 	} catch {
 		printError(`machine.nix not found at: ${configPath}`);
-		Deno.exit(1);
+		process.exit(1);
 	}
 
 	if (!content.includes("presets =")) {
@@ -297,7 +298,7 @@ async function removeMachinePreset(preset: string): Promise<void> {
 		);
 	}
 
-	await Deno.writeTextFile(configPath, content);
+	await writeFile(configPath, content, "utf8");
 	printSuccess(`Removed preset '${preset}' from machine.nix`);
 }
 

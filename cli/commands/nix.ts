@@ -2,7 +2,7 @@
  * `dotfiles nix` — Direct nix operations
  */
 
-import { Command } from "@cliffy/command";
+import { Command } from "@jsr/cliffy__command";
 import {
 	printError,
 	printHeader,
@@ -26,7 +26,7 @@ export const nixCommand = new Command()
 				});
 				if (!success) {
 					printError(`Nix switch failed (exit code ${code})`);
-					Deno.exit(code);
+					process.exit(code);
 				}
 			}),
 	)
@@ -48,7 +48,7 @@ export const nixCommand = new Command()
 						]);
 						if (!success) {
 							printError(`Failed to add ${pkg} (exit code ${code})`);
-							Deno.exit(code);
+							process.exit(code);
 						}
 					}),
 			)
@@ -72,7 +72,7 @@ export const nixCommand = new Command()
 						]);
 						if (!success) {
 							printError(`Failed to remove ${pkg} (exit code ${code})`);
-							Deno.exit(code);
+							process.exit(code);
 						}
 					}),
 			),

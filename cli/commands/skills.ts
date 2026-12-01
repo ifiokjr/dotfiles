@@ -8,7 +8,7 @@
  * collection is two commands.
  */
 
-import { Command } from "@cliffy/command";
+import { Command } from "@jsr/cliffy__command";
 import {
 	printError,
 	printHeader,
@@ -37,7 +37,7 @@ function requireCollectionIds(ids: readonly string[]): string[] {
 	if (unknown.length > 0) {
 		printError(`Unknown skill collection(s): ${unknown.join(", ")}`);
 		console.log(`Valid ids: ${SKILL_COLLECTION_IDS.join(", ")}`);
-		Deno.exit(1);
+		process.exit(1);
 	}
 
 	return [...ids];
@@ -51,7 +51,7 @@ async function readConfigOrExit(
 		return await readSkillSelections(dotfilesDir);
 	} catch (error) {
 		printError(error instanceof Error ? error.message : String(error));
-		Deno.exit(1);
+		process.exit(1);
 	}
 }
 
@@ -78,7 +78,7 @@ async function redeployAgentSkills(dotfilesDir: string) {
 	// Same repair as `dot rebuild` runs before its deploy: tuckr's linker skips
 	// existing destinations, so links left dangling by a skill that moved inside
 	// the repo would keep the group from converging on every toggle.
-	const homeDir = Deno.env.get("HOME") ?? Deno.env.get("USERPROFILE");
+	const homeDir = process.env.HOME ?? process.env.USERPROFILE;
 	if (homeDir) {
 		const prunedLinks = await repairAgentSkillDeployment(homeDir);
 		if (prunedLinks.length > 0) {
@@ -100,7 +100,7 @@ async function redeployAgentSkills(dotfilesDir: string) {
 		printError(
 			`Redeploy failed with exit code ${deployment.code}. Run \`dot reload\` to retry.`,
 		);
-		Deno.exit(1);
+		process.exit(1);
 	}
 
 	printSuccess("Agent skill links updated");

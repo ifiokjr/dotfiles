@@ -2,7 +2,7 @@
  * `dotfiles pnpm` — pnpm global package management
  */
 
-import { Command } from "@cliffy/command";
+import { Command } from "@jsr/cliffy__command";
 import { printError, resolveDotfilesDir, runCommand } from "../lib/config.ts";
 
 function pnpmScript(name: string, dotfilesDir: string): string {
@@ -21,7 +21,7 @@ export const pnpmCommand = new Command()
 					[pnpmScript("list", dotfilesDir)],
 					{ cwd: dotfilesDir },
 				);
-				if (!success) Deno.exit(code);
+				if (!success) process.exit(code);
 			}),
 	)
 	.command(
@@ -36,7 +36,7 @@ export const pnpmCommand = new Command()
 				);
 				if (!success) {
 					printError(`pnpm global sync failed (exit code ${code})`);
-					Deno.exit(code);
+					process.exit(code);
 				}
 			}),
 	)
@@ -51,7 +51,7 @@ export const pnpmCommand = new Command()
 					[pnpmScript("add", dotfilesDir), ...packages],
 					{ cwd: dotfilesDir },
 				);
-				if (!success) Deno.exit(code);
+				if (!success) process.exit(code);
 			}),
 	)
 	.command(
@@ -65,7 +65,7 @@ export const pnpmCommand = new Command()
 					[pnpmScript("remove", dotfilesDir), ...packages],
 					{ cwd: dotfilesDir },
 				);
-				if (!success) Deno.exit(code);
+				if (!success) process.exit(code);
 			}),
 	)
 	.command(
@@ -79,6 +79,6 @@ export const pnpmCommand = new Command()
 					[pnpmScript("update", dotfilesDir), ...packages],
 					{ cwd: dotfilesDir },
 				);
-				if (!success) Deno.exit(code);
+				if (!success) process.exit(code);
 			}),
 	);

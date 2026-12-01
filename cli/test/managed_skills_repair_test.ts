@@ -1,6 +1,15 @@
-import { assertEquals } from "@std/assert";
-import { exists } from "@std/fs";
-import { join } from "@std/path";
+import { expect, test } from "bun:test";
+import {
+	lstat,
+	mkdir,
+	mkdtemp,
+	rm,
+	symlink,
+	writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { exists } from "../lib/fs.ts";
 import {
 	type ManagedSkillSource,
 	repairAgentSkillDeployment,
@@ -28,15 +37,15 @@ async function writeManagedSkill(dotfilesDir: string): Promise<string> {
 		"skills",
 		"greet",
 	);
-	await Deno.mkdir(join(managedSkill, "refs"), { recursive: true });
-	await Deno.writeTextFile(join(managedSkill, "SKILL.md"), "greet");
-	await Deno.writeTextFile(join(managedSkill, "refs", "note.md"), "note");
+	await mkdir(join(managedSkill, "refs"), { recursive: true });
+	await writeFile(join(managedSkill, "SKILL.md"), "greet", "utf8");
+	await writeFile(join(managedSkill, "refs", "note.md"), "note", "utf8");
 
 	return managedSkill;
 }
 
-Deno.test("repair prunes dangling checkout links so the deploy can relink", async () => {
-	const tempDir = await Deno.makeTempDir({ prefix: "repair-test-" });
+test("repair prunes dangling checkout links so the deploy can relink", async () => {
+	const tempDir = await mkdtemp(join(tmpdir(), "repair-test-"));
 	const dotfilesDir = join(tempDir, "dotfiles");
 	const homeDir = join(tempDir, "home");
 
@@ -46,47 +55,46 @@ Deno.test("repair prunes dangling checkout links so the deploy can relink", asyn
 		// The deployed shape after a skill moved inside the repo: per-file links
 		// into the checkout where the old target paths no longer exist.
 		const deployedSkill = join(homeDir, ".agents", "skills", "greet");
-		await Deno.mkdir(join(deployedSkill, "refs"), { recursive: true });
+		await mkdir(join(deployedSkill, "refs"), { recursive: true });
 
 		const staleShallow = join(deployedSkill, "old.md");
 		const staleDeep = join(deployedSkill, "refs", "note.md");
-		await Deno.symlink(join(managedSkill, "gone.md"), staleShallow);
-		await Deno.symlink(join(managedSkill, "gone-deep.md"), staleDeep);
+		await symlink(join(managedSkill, "gone.md"), staleShallow);
+		await symlink(join(managedSkill, "gone-deep.md"), staleDeep);
 
 		// A working link the next deploy must not disturb.
 		const fresh = join(deployedSkill, "SKILL.md");
-		await Deno.symlink(join(managedSkill, "SKILL.md"), fresh);
+		await symlink(join(managedSkill, "SKILL.md"), fresh);
 
 		// A link pointing somewhere else and a real file stay no matter how
 		// broken they are; they are not this repo's residue.
 		const foreign = join(deployedSkill, "foreign.md");
-		await Deno.symlink(join(tempDir, "elsewhere", "gone.md"), foreign);
+		await symlink(join(tempDir, "elsewhere", "gone.md"), foreign);
 		const realFile = join(deployedSkill, "README.md");
-		await Deno.writeTextFile(realFile, "real");
+		await writeFile(realFile, "real", "utf8");
 
 		const pruned = await repairAgentSkillDeployment(homeDir);
 
-		assertEquals(pruned.toSorted(), [staleShallow, staleDeep].toSorted());
-		assertEquals(await exists(staleShallow), false);
-		assertEquals(await exists(staleDeep), false);
-		assertEquals(await exists(fresh), true);
-		assertEquals(await exists(realFile), true);
-		assertEquals((await Deno.lstat(foreign)).isSymlink, true);
+		expect(pruned.toSorted()).toEqual([staleShallow, staleDeep].toSorted());
+		expect(await exists(staleShallow)).toBe(false);
+		expect(await exists(staleDeep)).toBe(false);
+		expect(await exists(fresh)).toBe(true);
+		expect(await exists(realFile)).toBe(true);
+		expect((await lstat(foreign)).isSymbolicLink()).toBe(true);
 
 		// With the drift gone, relinking (tuckr's job, simulated here) verifies
 		// clean instead of reporting the old paths as missing forever.
-		await Deno.symlink(join(managedSkill, "refs", "note.md"), staleDeep);
-		assertEquals(
+		await symlink(join(managedSkill, "refs", "note.md"), staleDeep);
+		expect(
 			await verifyManagedSkillDeployment(DEMO_SOURCE, dotfilesDir, homeDir),
-			[],
-		);
+		).toEqual([]);
 	} finally {
-		await Deno.remove(tempDir, { recursive: true });
+		await rm(tempDir, { recursive: true, force: true });
 	}
 });
 
-Deno.test("repair also prunes the .pi compatibility root and skips missing roots", async () => {
-	const tempDir = await Deno.makeTempDir({ prefix: "repair-test-" });
+test("repair also prunes the .pi compatibility root and skips missing roots", async () => {
+	const tempDir = await mkdtemp(join(tmpdir(), "repair-test-"));
 	const dotfilesDir = join(tempDir, "dotfiles");
 	const homeDir = join(tempDir, "home");
 
@@ -96,19 +104,21 @@ Deno.test("repair also prunes the .pi compatibility root and skips missing roots
 		// The .pi compatibility root holds per-file links of its own; a retired
 		// source file leaves one dangling there too.
 		const piSkill = join(homeDir, ".pi", "agent", "skills", "greet");
-		await Deno.mkdir(piSkill, { recursive: true });
+		await mkdir(piSkill, { recursive: true });
 		const stalePi = join(piSkill, "retired.md");
-		await Deno.symlink(join(managedSkill, "retired.md"), stalePi);
+		await symlink(join(managedSkill, "retired.md"), stalePi);
 
 		const pruned = await repairAgentSkillDeployment(homeDir);
 
-		assertEquals(pruned, [stalePi]);
-		assertEquals(await exists(stalePi), false);
+		expect(pruned).toEqual([stalePi]);
+		expect(await exists(stalePi)).toBe(false);
 
 		// A home without the deployed roots at all is not an error; a fresh
 		// machine simply has nothing to prune.
-		assertEquals(await repairAgentSkillDeployment(join(tempDir, "empty")), []);
+		expect(await repairAgentSkillDeployment(join(tempDir, "empty"))).toEqual(
+			[],
+		);
 	} finally {
-		await Deno.remove(tempDir, { recursive: true });
+		await rm(tempDir, { recursive: true, force: true });
 	}
 });

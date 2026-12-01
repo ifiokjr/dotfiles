@@ -16,8 +16,10 @@
  * mid-session, so nothing schedules it any more.
  */
 
-import { Command } from "@cliffy/command";
-import { normalize } from "@std/path";
+import { Command } from "@jsr/cliffy__command";
+import type { Dirent } from "node:fs";
+import { lstat, readdir, readFile, realpath, unlink } from "node:fs/promises";
+import { normalize } from "node:path";
 import {
 	commandExists,
 	printError,
@@ -35,8 +37,9 @@ import {
 	pathExists,
 	planStaleArtifacts,
 } from "../lib/devscan.ts";
+import { isPermissionError, removeTree } from "../lib/fs.ts";
 
-const HOME = Deno.env.get("HOME") ?? "/tmp";
+const HOME = process.env.HOME ?? "/tmp";
 
 interface CleanOptions {
 	apply?: boolean;
@@ -163,23 +166,23 @@ async function collectOldFiles(
 	let bytes = 0;
 
 	async function visit(dir: string): Promise<void> {
-		let entries: AsyncIterable<Deno.DirEntry>;
+		let entries: Dirent[];
 		try {
-			entries = Deno.readDir(dir);
+			entries = await readdir(dir, { withFileTypes: true });
 		} catch {
 			return;
 		}
-		for await (const entry of entries) {
-			if (entry.isSymlink) continue;
+		for (const entry of entries) {
+			if (entry.isSymbolicLink()) continue;
 			const path = `${dir}/${entry.name}`;
-			if (entry.isDirectory) {
+			if (entry.isDirectory()) {
 				await visit(path);
 				continue;
 			}
-			if (!entry.isFile) continue;
+			if (!entry.isFile()) continue;
 			try {
-				const st = await Deno.lstat(path);
-				if (st.mtime && st.mtime.getTime() < cutoffMs) {
+				const st = await lstat(path);
+				if (st.mtime.getTime() < cutoffMs) {
 					files.push(path);
 					bytes += st.size;
 				}
@@ -204,12 +207,12 @@ async function collectOldDirs(
 ): Promise<string[]> {
 	const dirs: string[] = [];
 	try {
-		for await (const entry of Deno.readDir(root)) {
-			if (!entry.isDirectory || entry.isSymlink) continue;
+		for (const entry of await readdir(root, { withFileTypes: true })) {
+			if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
 			const path = `${root}/${entry.name}`;
 			try {
-				const st = await Deno.lstat(path);
-				if (st.mtime && st.mtime.getTime() < cutoffMs) dirs.push(path);
+				const st = await lstat(path);
+				if (st.mtime.getTime() < cutoffMs) dirs.push(path);
 			} catch {
 				// Ignore entries that vanish mid-scan.
 			}
@@ -222,7 +225,7 @@ async function collectOldDirs(
 
 /** macOS per-user temp dir with the trailing /T segment stripped. */
 async function darwinUserBase(): Promise<string | null> {
-	if (Deno.build.os !== "darwin") return null;
+	if (process.platform !== "darwin") return null;
 	const { success, stdout } = await runCommand(
 		["getconf", "DARWIN_USER_TEMP_DIR"],
 		{ stdout: "piped" },
@@ -269,7 +272,7 @@ async function sudoRemovalTarget(target: string): Promise<string | null> {
 	if (!isSudoRemovablePath(target, HOME)) return null;
 	let real: string;
 	try {
-		real = await Deno.realPath(target);
+		real = await realpath(target);
 	} catch {
 		return null;
 	}
@@ -283,7 +286,7 @@ async function sudoRemovalTarget(target: string): Promise<string | null> {
  *
  * A stray `sudo npm install` (or a root-run pnpm/uv) leaves root-owned files
  * inside the user's own cache. Their parent directories are root-owned and not
- * writable, so unlinking fails with EPERM and `Deno.remove` aborts partway
+ * writable, so unlinking fails with EACCES/EPERM and removal aborts partway
  * through the tree: the cache never goes away and every `dot clean` reports
  * the same error. Retrying the whole tree under sudo clears it, prompting for
  * a password if sudo has no cached credentials. Returns true when sudo was
@@ -293,10 +296,10 @@ export async function removeCachePath(path: string): Promise<boolean> {
 	// A trailing slash would make `rm -rf` follow a symlink into its target.
 	const target = path.replace(/\/+$/, "");
 	try {
-		await Deno.remove(target, { recursive: true });
+		await removeTree(target);
 		return false;
 	} catch (error) {
-		if (!(error instanceof Deno.errors.PermissionDenied)) throw error;
+		if (!isPermissionError(error)) throw error;
 		const removable = await sudoRemovalTarget(target);
 		if (removable === null) throw error;
 		printWarning(
@@ -386,7 +389,7 @@ async function cleanSessions(
 			let removed = 0;
 			for (const file of files) {
 				try {
-					await Deno.remove(file);
+					await unlink(file);
 					removed++;
 				} catch {
 					// Already gone or locked; keep going.
@@ -416,7 +419,7 @@ async function cleanSessions(
 		if (apply) {
 			for (const dir of staleWorktrees) {
 				try {
-					await Deno.remove(dir, { recursive: true });
+					await removeTree(dir);
 				} catch {
 					// Ignore; report the total either way.
 				}
@@ -446,8 +449,8 @@ async function cleanCaches(apply: boolean): Promise<number> {
 	if (clonesDir) {
 		const entries: string[] = [];
 		try {
-			for await (const entry of Deno.readDir(clonesDir)) {
-				entries.push(entry.name);
+			for (const name of await readdir(clonesDir)) {
+				entries.push(name);
 			}
 		} catch {
 			// No clones; nothing to do.
@@ -460,7 +463,7 @@ async function cleanCaches(apply: boolean): Promise<number> {
 			} (${entries.length} clones; quit Chrome first)`;
 			if (apply) {
 				try {
-					await Deno.remove(clonesDir, { recursive: true });
+					await removeTree(clonesDir);
 					printInfo(`Chrome code-sign clones: removed ${note}`);
 				} catch (error) {
 					printError(`Failed to remove Chrome code-sign clones: ${error}`);
@@ -562,7 +565,7 @@ async function cleanCaches(apply: boolean): Promise<number> {
 		}
 	}
 
-	if (Deno.build.os === "darwin" && (await commandExists("xcrun"))) {
+	if (process.platform === "darwin" && (await commandExists("xcrun"))) {
 		if (apply) {
 			printInfo("Running `xcrun simctl delete unavailable`…");
 			const { success } = await runCommand([
@@ -595,8 +598,8 @@ async function pnpmStorePath(): Promise<string | null> {
  * `pnpm-global` workspace and pnpm's own `PNPM_HOME`.
  */
 export function pnpmGlobalInstallRoots(home: string): string[] {
-	const dataHome = Deno.env.get("XDG_DATA_HOME")?.replace(/\/+$/, "");
-	const pnpmHome = Deno.env.get("PNPM_HOME")?.replace(/\/+$/, "");
+	const dataHome = process.env.XDG_DATA_HOME?.replace(/\/+$/, "");
+	const pnpmHome = process.env.PNPM_HOME?.replace(/\/+$/, "");
 	return [
 		`${dataHome || `${home}/.local/share`}/pnpm-global`,
 		pnpmHome || `${home}/Library/pnpm`,
@@ -655,7 +658,7 @@ async function referencedPnpmStores(roots: string[]): Promise<string[]> {
 		const modulesYaml = `${root}/node_modules/.modules.yaml`;
 		if (!(await pathExists(modulesYaml))) continue;
 		try {
-			const parsed = parsePnpmStoreDir(await Deno.readTextFile(modulesYaml));
+			const parsed = parsePnpmStoreDir(await readFile(modulesYaml, "utf8"));
 			if (parsed) referenced.push(parsed);
 		} catch {
 			// Unreadable metadata: the caller keeps the store rather than guess.
@@ -665,13 +668,12 @@ async function referencedPnpmStores(roots: string[]): Promise<string[]> {
 }
 
 async function readDirNames(path: string): Promise<string[]> {
-	const names: string[] = [];
 	try {
-		for await (const entry of Deno.readDir(path)) names.push(entry.name);
+		return await readdir(path);
 	} catch {
 		// Missing or unreadable: treat as empty.
+		return [];
 	}
-	return names;
 }
 
 /**
@@ -880,8 +882,8 @@ async function cleanTrash(apply: boolean): Promise<number> {
 	const trash = `${HOME}/.Trash`;
 	let bytes = 0;
 	try {
-		for await (const entry of Deno.readDir(trash)) {
-			const path = `${trash}/${entry.name}`;
+		for (const name of await readdir(trash)) {
+			const path = `${trash}/${name}`;
 			bytes += (await duBytes(path)) ?? 0;
 		}
 	} catch {
@@ -890,8 +892,8 @@ async function cleanTrash(apply: boolean): Promise<number> {
 	if (bytes === 0) return 0;
 	if (apply) {
 		try {
-			for await (const entry of Deno.readDir(trash)) {
-				await Deno.remove(`${trash}/${entry.name}`, { recursive: true });
+			for (const name of await readdir(trash)) {
+				await removeTree(`${trash}/${name}`);
 			}
 			printInfo(`Trash: emptied ${fmtBytes(bytes)}`);
 		} catch (error) {
@@ -909,8 +911,8 @@ async function cleanRustup(apply: boolean): Promise<number> {
 	const toolchainsDir = `${HOME}/.rustup/toolchains`;
 	const names: string[] = [];
 	try {
-		for await (const entry of Deno.readDir(toolchainsDir)) {
-			if (entry.isDirectory) names.push(entry.name);
+		for (const entry of await readdir(toolchainsDir, { withFileTypes: true })) {
+			if (entry.isDirectory()) names.push(entry.name);
 		}
 	} catch {
 		return 0;

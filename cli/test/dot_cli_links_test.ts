@@ -1,5 +1,15 @@
-import { assert, assertEquals } from "@std/assert";
-import { dirname, join } from "@std/path";
+import { expect, test } from "bun:test";
+import {
+	mkdir,
+	mkdtemp,
+	readlink,
+	rm,
+	symlink,
+	unlink,
+	writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import {
 	ensureDotCliLinks,
 	resolveDotCliBinary,
@@ -8,32 +18,32 @@ import {
 
 /** Run a test body with HOME pointing at a throwaway directory. */
 async function withTempHome(body: (home: string) => Promise<void> | void) {
-	const previousHome = Deno.env.get("HOME");
-	const home = await Deno.makeTempDir();
+	const previousHome = process.env.HOME;
+	const home = await mkdtemp(join(tmpdir(), "dot-links-"));
 
 	try {
-		Deno.env.set("HOME", home);
+		process.env.HOME = home;
 		await body(home);
 	} finally {
 		if (previousHome === undefined) {
-			Deno.env.delete("HOME");
+			delete process.env.HOME;
 		} else {
-			Deno.env.set("HOME", previousHome);
+			process.env.HOME = previousHome;
 		}
 
-		await Deno.remove(home, { recursive: true });
+		await rm(home, { recursive: true, force: true });
 	}
 }
 
 /** Create a stand-in for the compiled CLI binary in a checkout. */
 async function writeBinary(dotfilesDir: string): Promise<string> {
 	const binary = join(dotfilesDir, "Configs/scripts/.local/bin/dotfiles");
-	await Deno.mkdir(dirname(binary), { recursive: true });
-	await Deno.writeTextFile(binary, "#!/bin/sh\n");
+	await mkdir(dirname(binary), { recursive: true });
+	await writeFile(binary, "#!/bin/sh\n", "utf8");
 	return binary;
 }
 
-Deno.test("ensureDotCliLinks creates, keeps, and repairs the CLI links", async () => {
+test("ensureDotCliLinks creates, keeps, and repairs the CLI links", async () => {
 	await withTempHome(async (home) => {
 		const checkout = join(home, "Developer/.dotfiles");
 		const binary = await writeBinary(checkout);
@@ -41,53 +51,53 @@ Deno.test("ensureDotCliLinks creates, keeps, and repairs the CLI links", async (
 		const dotLink = join(home, ".local/bin/dot");
 
 		const created = await ensureDotCliLinks(binary);
-		assert(created.changed);
-		assertEquals(created.dotfilesLink, dotfilesLink);
-		assertEquals(created.dotLink, dotLink);
-		assertEquals(await Deno.readLink(dotfilesLink), binary);
-		assertEquals(await Deno.readLink(dotLink), dotfilesLink);
+		expect(created.changed).toBe(true);
+		expect(created.dotfilesLink).toBe(dotfilesLink);
+		expect(created.dotLink).toBe(dotLink);
+		expect(await readlink(dotfilesLink)).toBe(binary);
+		expect(await readlink(dotLink)).toBe(dotfilesLink);
 
 		// A second run must not churn links that are already correct.
 		const stable = await ensureDotCliLinks(binary);
-		assert(!stable.changed);
-		assertEquals(await Deno.readLink(dotfilesLink), binary);
+		expect(stable.changed).toBe(false);
+		expect(await readlink(dotfilesLink)).toBe(binary);
 
 		// A link left behind by an older install (pointing into another
 		// checkout) is a Tuckr conflict; it gets repointed, not just recreated.
-		await Deno.remove(dotfilesLink);
-		await Deno.symlink(join(home, "elsewhere/dotfiles"), dotfilesLink);
+		await unlink(dotfilesLink);
+		await symlink(join(home, "elsewhere/dotfiles"), dotfilesLink);
 		const repaired = await ensureDotCliLinks(binary);
-		assert(repaired.changed);
-		assertEquals(await Deno.readLink(dotfilesLink), binary);
+		expect(repaired.changed).toBe(true);
+		expect(await readlink(dotfilesLink)).toBe(binary);
 	});
 });
 
-Deno.test("resolveDotCliBinary prefers the Tuckr checkout binary", async () => {
+test("resolveDotCliBinary prefers the Tuckr checkout binary", async () => {
 	await withTempHome(async (home) => {
 		const checkout = join(home, "Developer/.dotfiles");
 		const compiled = await writeBinary(checkout);
 
 		// No Tuckr checkout yet: the compiled binary is the only option.
-		assertEquals(await resolveDotCliBinary(compiled), compiled);
+		expect(await resolveDotCliBinary(compiled)).toBe(compiled);
 
 		// Standard layout: the Tuckr location is a symlink to the checkout.
 		const tuckrDir = resolveTuckrDir();
-		await Deno.mkdir(dirname(tuckrDir), { recursive: true });
-		await Deno.symlink(checkout, tuckrDir);
+		await mkdir(dirname(tuckrDir), { recursive: true });
+		await symlink(checkout, tuckrDir);
 		const deployed = join(tuckrDir, "Configs/scripts/.local/bin/dotfiles");
-		assertEquals(await resolveDotCliBinary(compiled), deployed);
+		expect(await resolveDotCliBinary(compiled)).toBe(deployed);
 
 		// Separate checkout: the Tuckr location is a clone with its own binary.
-		await Deno.remove(tuckrDir);
-		assertEquals(await writeBinary(tuckrDir), deployed);
-		assertEquals(await resolveDotCliBinary(compiled), deployed);
+		await unlink(tuckrDir);
+		expect(await writeBinary(tuckrDir)).toBe(deployed);
+		expect(await resolveDotCliBinary(compiled)).toBe(deployed);
 	});
 });
 
-Deno.test("resolveTuckrDir stays inside HOME", async () => {
+test("resolveTuckrDir stays inside HOME", async () => {
 	await withTempHome((home) => {
 		const tuckrDir = resolveTuckrDir();
 
-		assert(tuckrDir.startsWith(home));
+		expect(tuckrDir.startsWith(home)).toBe(true);
 	});
 });

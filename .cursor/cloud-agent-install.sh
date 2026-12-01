@@ -21,7 +21,7 @@ cd "$REPO_ROOT"
 FLAKE_LOCK="$REPO_ROOT/Configs/nix/.config/nix/flake.lock"
 
 # Keep these names aligned with `pkgs` in ci-lint-tools, plus the tools the
-# other Linux CI jobs install (gitleaks, deno). The binary name differs for
+# other Linux CI jobs install (gitleaks, bun). The binary name differs for
 # nushell.
 PACKAGES=(
 	shellcheck
@@ -33,7 +33,7 @@ PACKAGES=(
 	nufmt
 	taplo
 	gitleaks
-	deno
+	bun
 )
 
 log() {
@@ -278,14 +278,14 @@ verify_tools() {
 	local tool
 	# Non-login PATH: only the default directories, so symlinks must work.
 	local plain_path="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-	for tool in nix shellcheck dprint nu shfmt nixfmt kdlfmt nufmt taplo gitleaks deno; do
+	for tool in nix shellcheck dprint nu shfmt nixfmt kdlfmt nufmt taplo gitleaks bun; do
 		if ! PATH="$plain_path" command -v "$tool" >/dev/null 2>&1; then
 			printf 'missing %s on the default PATH\n' "$tool" >&2
 			exit 1
 		fi
 	done
 	log "nix $(PATH="$plain_path" nix --version)"
-	log "deno $(PATH="$plain_path" deno --version | head -n 1)"
+	log "bun $(PATH="$plain_path" bun --version | head -n 1)"
 	log "nu $(PATH="$plain_path" nu --version | head -n 1)"
 }
 

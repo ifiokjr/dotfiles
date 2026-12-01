@@ -1,11 +1,20 @@
-import { assertEquals, assertStringIncludes } from "@std/assert";
-import { join } from "@std/path";
+import { expect, test } from "bun:test";
+import {
+	appendFile,
+	mkdtemp,
+	readFile,
+	rm,
+	stat,
+	writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
 	formatDuration,
 	loggedRebuildPipeline,
+	REBUILD_LOG_ENV,
 	rebuildExecSpec,
 	rebuildLogPath,
-	REBUILD_LOG_ENV,
 	runLoggedRebuild,
 	stdoutPointsAt,
 	trimRebuildLog,
@@ -14,39 +23,38 @@ import {
 } from "../lib/rebuild_log.ts";
 
 async function inTempDir(): Promise<string> {
-	return await Deno.makeTempDir({ prefix: "rebuild-log-" });
+	return await mkdtemp(join(tmpdir(), "rebuild-log-"));
 }
 
-Deno.test("rebuildLogPath lives under the per-machine state directory", () => {
-	assertEquals(
-		rebuildLogPath("/home/tester"),
+test("rebuildLogPath lives under the per-machine state directory", () => {
+	expect(rebuildLogPath("/home/tester")).toBe(
 		"/home/tester/.local/state/dotfiles/rebuild.log",
 	);
 });
 
-Deno.test("trimRebuildLog leaves logs at or under the cap alone", async () => {
+test("trimRebuildLog leaves logs at or under the cap alone", async () => {
 	const dir = await inTempDir();
 	try {
 		const logPath = join(dir, "rebuild.log");
 		const content = "line\n".repeat(10);
-		await Deno.writeTextFile(logPath, content);
-		assertEquals(await trimRebuildLog(logPath, 1000, 500), false);
-		assertEquals(await Deno.readTextFile(logPath), content);
+		await writeFile(logPath, content, "utf8");
+		expect(await trimRebuildLog(logPath, 1000, 500)).toBe(false);
+		expect(await readFile(logPath, "utf8")).toBe(content);
 	} finally {
-		await Deno.remove(dir, { recursive: true });
+		await rm(dir, { recursive: true, force: true });
 	}
 });
 
-Deno.test("trimRebuildLog is a no-op for a missing log", async () => {
+test("trimRebuildLog is a no-op for a missing log", async () => {
 	const dir = await inTempDir();
 	try {
-		assertEquals(await trimRebuildLog(join(dir, "missing.log"), 10, 5), false);
+		expect(await trimRebuildLog(join(dir, "missing.log"), 10, 5)).toBe(false);
 	} finally {
-		await Deno.remove(dir, { recursive: true });
+		await rm(dir, { recursive: true, force: true });
 	}
 });
 
-Deno.test("trimRebuildLog drops the oldest lines past the cap", async () => {
+test("trimRebuildLog drops the oldest lines past the cap", async () => {
 	const dir = await inTempDir();
 	try {
 		const logPath = join(dir, "rebuild.log");
@@ -54,138 +62,130 @@ Deno.test("trimRebuildLog drops the oldest lines past the cap", async () => {
 			{ length: 20 },
 			(_, i) => `line-${String(i).padStart(2, "0")}\n`,
 		);
-		await Deno.writeTextFile(logPath, lines.join(""));
+		await writeFile(logPath, lines.join(""), "utf8");
 
-		assertEquals(await trimRebuildLog(logPath, 40, 40), true);
+		expect(await trimRebuildLog(logPath, 40, 40)).toBe(true);
 
-		const kept = await Deno.readTextFile(logPath);
-		assertEquals(kept.length <= 40, true);
-		assertEquals(kept.startsWith("line-"), true);
-		assertEquals(kept.endsWith("line-19\n"), true);
-		assertEquals(kept.includes("line-00"), false);
+		const kept = await readFile(logPath, "utf8");
+		expect(kept.length <= 40).toBe(true);
+		expect(kept.startsWith("line-")).toBe(true);
+		expect(kept.endsWith("line-19\n")).toBe(true);
+		expect(kept.includes("line-00")).toBe(false);
 	} finally {
-		await Deno.remove(dir, { recursive: true });
+		await rm(dir, { recursive: true, force: true });
 	}
 });
 
-Deno.test("trimRebuildLog never splits multibyte characters", async () => {
+test("trimRebuildLog never splits multibyte characters", async () => {
 	const dir = await inTempDir();
 	try {
 		const logPath = join(dir, "rebuild.log");
 		// 10 emoji (4 bytes each) followed by a newline and a short line: the
 		// kept tail starts in the middle of an emoji, and only the line-boundary
 		// cut makes the result valid UTF-8.
-		await Deno.writeTextFile(logPath, `${"🦕".repeat(10)}\ntail-line\n`);
+		await writeFile(logPath, `${"🦕".repeat(10)}\ntail-line\n`, "utf8");
 
-		assertEquals(await trimRebuildLog(logPath, 20, 20), true);
-		assertEquals(await Deno.readTextFile(logPath), "tail-line\n");
+		expect(await trimRebuildLog(logPath, 20, 20)).toBe(true);
+		expect(await readFile(logPath, "utf8")).toBe("tail-line\n");
 	} finally {
-		await Deno.remove(dir, { recursive: true });
+		await rm(dir, { recursive: true, force: true });
 	}
 });
 
-Deno.test("trimRebuildLog empties a log with no line boundaries", async () => {
+test("trimRebuildLog empties a log with no line boundaries", async () => {
 	const dir = await inTempDir();
 	try {
 		const logPath = join(dir, "rebuild.log");
-		await Deno.writeTextFile(logPath, "x".repeat(60));
+		await writeFile(logPath, "x".repeat(60), "utf8");
 
-		assertEquals(await trimRebuildLog(logPath, 20, 20), true);
-		assertEquals((await Deno.stat(logPath)).size, 0);
+		expect(await trimRebuildLog(logPath, 20, 20)).toBe(true);
+		expect((await stat(logPath)).size).toBe(0);
 	} finally {
-		await Deno.remove(dir, { recursive: true });
+		await rm(dir, { recursive: true, force: true });
 	}
 });
 
-Deno.test("session markers delimit one rebuild run", async () => {
+test("session markers delimit one rebuild run", async () => {
 	const dir = await inTempDir();
 	try {
 		const logPath = join(dir, "rebuild.log");
 		await writeRebuildLogHeader(logPath, ["rebuild", "--update"]);
-		await Deno.writeTextFile(logPath, "rebuild output\n", { append: true });
+		await appendFile(logPath, "rebuild output\n", "utf8");
 		await writeRebuildLogFooter(logPath, 3, Date.now() - 65_000);
 
-		const content = await Deno.readTextFile(logPath);
-		assertStringIncludes(content, "=== dot rebuild --update — ");
-		assertStringIncludes(content, "(pid ");
-		assertStringIncludes(content, "rebuild output\n");
-		assertStringIncludes(content, "=== exit 3 — ");
-		assertStringIncludes(content, "(1m 05s) ===");
+		const content = await readFile(logPath, "utf8");
+		expect(content).toContain("=== dot rebuild --update — ");
+		expect(content).toContain("(pid ");
+		expect(content).toContain("rebuild output\n");
+		expect(content).toContain("=== exit 3 — ");
+		expect(content).toContain("(1m 05s) ===");
+
+		// Log file is created with owner-only mode 0600.
+		expect((await stat(logPath)).mode & 0o777).toBe(0o600);
 	} finally {
-		await Deno.remove(dir, { recursive: true });
+		await rm(dir, { recursive: true, force: true });
 	}
 });
 
-Deno.test("formatDuration renders seconds, minutes, and hours", () => {
-	assertEquals(formatDuration(0), "0s");
-	assertEquals(formatDuration(41_500), "42s");
-	assertEquals(formatDuration(65_000), "1m 05s");
-	assertEquals(formatDuration(3_723_000), "1h 02m 03s");
+test("formatDuration renders seconds, minutes, and hours", () => {
+	expect(formatDuration(0)).toBe("0s");
+	expect(formatDuration(41_500)).toBe("42s");
+	expect(formatDuration(65_000)).toBe("1m 05s");
+	expect(formatDuration(3_723_000)).toBe("1h 02m 03s");
 });
 
-Deno.test("loggedRebuildPipeline pipes the rebuild through tee", () => {
+test("loggedRebuildPipeline pipes the rebuild through tee", () => {
 	const pipeline = loggedRebuildPipeline(
 		{ command: "/usr/local/bin/dotfiles", args: ["rebuild", "--latest"] },
 		"/tmp/state dir/rebuild.log",
 	);
-	assertStringIncludes(pipeline, "set -o pipefail");
-	assertStringIncludes(pipeline, "/usr/local/bin/dotfiles rebuild --latest");
-	assertStringIncludes(
-		pipeline,
+	expect(pipeline).toContain("set -o pipefail");
+	expect(pipeline).toContain("/usr/local/bin/dotfiles rebuild --latest");
+	expect(pipeline).toContain(
 		"2>&1 | tee -a -- '/tmp/state dir/rebuild.log'",
 	);
 });
 
-Deno.test("rebuildExecSpec re-execs compiled binaries directly", async () => {
-	assertEquals(
-		await rebuildExecSpec(
-			"file:///anywhere/main.ts",
+test("rebuildExecSpec re-execs compiled binaries directly", () => {
+	expect(
+		rebuildExecSpec(
+			"/$bunfs/root/dotfiles",
 			"/usr/local/bin/dotfiles",
 			["rebuild", "--latest"],
 		),
-		{ command: "/usr/local/bin/dotfiles", args: ["rebuild", "--latest"] },
-	);
+	).toEqual({
+		command: "/usr/local/bin/dotfiles",
+		args: ["rebuild", "--latest"],
+	});
 });
 
-Deno.test("rebuildExecSpec reruns Deno on the entry module for source runs", async () => {
-	const dir = await inTempDir();
-	try {
-		const configPath = join(dir, "deno.json");
-		const mainPath = join(dir, "main.ts");
-		await Deno.writeTextFile(configPath, "{}");
-		await Deno.writeTextFile(mainPath, "");
-
-		assertEquals(
-			await rebuildExecSpec(`file://${mainPath}`, "/usr/bin/deno", ["rebuild"]),
-			{
-				command: "/usr/bin/deno",
-				args: ["run", "--allow-all", "--config", configPath, mainPath, "rebuild"],
-			},
-		);
-	} finally {
-		await Deno.remove(dir, { recursive: true });
-	}
+test("rebuildExecSpec recognizes compiled bunfs URLs even when named bun", () => {
+	expect(
+		rebuildExecSpec(
+			"file:///$bunfs/root/bun",
+			"/tmp/bun",
+			["rebuild"],
+		),
+	).toEqual({ command: "/tmp/bun", args: ["rebuild"] });
 });
 
-Deno.test("rebuildExecSpec omits --config without a deno.json", async () => {
-	const dir = await inTempDir();
-	try {
-		const mainPath = join(dir, "main.ts");
-		await Deno.writeTextFile(mainPath, "");
-
-		assertEquals(
-			await rebuildExecSpec(`file://${mainPath}`, "/usr/bin/deno", ["rebuild"]),
-			{
-				command: "/usr/bin/deno",
-				args: ["run", "--allow-all", mainPath, "rebuild"],
-			},
-		);
-	} finally {
-		await Deno.remove(dir, { recursive: true });
-	}
+test("rebuildExecSpec reruns Bun on the entry module for source runs", () => {
+	const mainPath = "/repo/cli/cli.ts";
+	expect(
+		rebuildExecSpec(`file://${mainPath}`, "/usr/bin/bun", ["rebuild"]),
+	).toEqual({
+		command: "/usr/bin/bun",
+		args: [mainPath, "rebuild"],
+	});
+	expect(
+		rebuildExecSpec(mainPath, "/usr/bin/bun", ["rebuild", "--dry-run"]),
+	).toEqual({
+		command: "/usr/bin/bun",
+		args: [mainPath, "rebuild", "--dry-run"],
+	});
 });
 
-Deno.test("runLoggedRebuild captures both streams and the exit code", async () => {
+test("runLoggedRebuild captures both streams and the exit code", async () => {
 	const dir = await inTempDir();
 	try {
 		const logPath = join(dir, "rebuild.log");
@@ -198,18 +198,18 @@ Deno.test("runLoggedRebuild captures both streams and the exit code", async () =
 			logPath,
 		});
 
-		assertEquals(code, 0);
-		const content = await Deno.readTextFile(logPath);
-		assertStringIncludes(content, "=== dot rebuild --update — ");
-		assertStringIncludes(content, "rebuild-out\n");
-		assertStringIncludes(content, "rebuild-err\n");
-		assertStringIncludes(content, "=== exit 0 — ");
+		expect(code).toBe(0);
+		const content = await readFile(logPath, "utf8");
+		expect(content).toContain("=== dot rebuild --update — ");
+		expect(content).toContain("rebuild-out\n");
+		expect(content).toContain("rebuild-err\n");
+		expect(content).toContain("=== exit 0 — ");
 	} finally {
-		await Deno.remove(dir, { recursive: true });
+		await rm(dir, { recursive: true, force: true });
 	}
 });
 
-Deno.test("runLoggedRebuild propagates failure exit codes", async () => {
+test("runLoggedRebuild propagates failure exit codes", async () => {
 	const dir = await inTempDir();
 	try {
 		const logPath = join(dir, "rebuild.log");
@@ -218,58 +218,56 @@ Deno.test("runLoggedRebuild propagates failure exit codes", async () => {
 			logPath,
 		});
 
-		assertEquals(code, 7);
-		const content = await Deno.readTextFile(logPath);
-		assertStringIncludes(content, "boom\n");
-		assertStringIncludes(content, "=== exit 7 — ");
+		expect(code).toBe(7);
+		const content = await readFile(logPath, "utf8");
+		expect(content).toContain("boom\n");
+		expect(content).toContain("=== exit 7 — ");
 	} finally {
-		await Deno.remove(dir, { recursive: true });
+		await rm(dir, { recursive: true, force: true });
 	}
 });
 
-Deno.test("runLoggedRebuild is a no-op inside the logged child", async () => {
+test("runLoggedRebuild is a no-op inside the logged child", async () => {
 	const dir = await inTempDir();
 	try {
 		const logPath = join(dir, "rebuild.log");
-		Deno.env.set(REBUILD_LOG_ENV, "1");
+		process.env[REBUILD_LOG_ENV] = "1";
 		try {
-			assertEquals(
+			expect(
 				await runLoggedRebuild({
 					exec: { command: "false", args: [] },
 					logPath,
 				}),
-				null,
-			);
+			).toBeNull();
 		} finally {
-			Deno.env.delete(REBUILD_LOG_ENV);
+			delete process.env[REBUILD_LOG_ENV];
 		}
-		assertEquals(await Deno.stat(logPath).catch(() => null), null);
+		expect(await stat(logPath).catch(() => null)).toBeNull();
 	} finally {
-		await Deno.remove(dir, { recursive: true });
+		await rm(dir, { recursive: true, force: true });
 	}
 });
 
-Deno.test("runLoggedRebuild continues unwrapped when the log is unwritable", async () => {
+test("runLoggedRebuild continues unwrapped when the log is unwritable", async () => {
 	const dir = await inTempDir();
 	try {
 		// A file where the log's parent directory should be makes ensureDir
 		// fail; the rebuild would then run unlogged instead of failing.
 		const blocker = join(dir, "blocker");
-		await Deno.writeTextFile(blocker, "");
+		await writeFile(blocker, "", "utf8");
 
-		assertEquals(
+		expect(
 			await runLoggedRebuild({
 				exec: { command: "false", args: [] },
 				logPath: join(blocker, "rebuild.log"),
 			}),
-			null,
-		);
+		).toBeNull();
 	} finally {
-		await Deno.remove(dir, { recursive: true });
+		await rm(dir, { recursive: true, force: true });
 	}
 });
 
-Deno.test("runLoggedRebuild forces inherited stdio when requested", async () => {
+test("runLoggedRebuild forces inherited stdio when requested", async () => {
 	const dir = await inTempDir();
 	try {
 		const logPath = join(dir, "rebuild.log");
@@ -279,19 +277,19 @@ Deno.test("runLoggedRebuild forces inherited stdio when requested", async () => 
 			inheritStdio: true,
 		});
 
-		assertEquals(code, 0);
+		expect(code).toBe(0);
 		// With inherited stdio the rebuild's stdout is the terminal, so the
 		// echo's own output line never lands in the log (only the header's
 		// copy of the arguments does).
-		const content = await Deno.readTextFile(logPath);
-		assertEquals(content.match(/^hello-inherit$/gm), null);
-		assertStringIncludes(content, "=== exit 0 — ");
+		const content = await readFile(logPath, "utf8");
+		expect(content.match(/^hello-inherit$/gm)).toBeNull();
+		expect(content).toContain("=== exit 0 — ");
 	} finally {
-		await Deno.remove(dir, { recursive: true });
+		await rm(dir, { recursive: true, force: true });
 	}
 });
 
-Deno.test("runLoggedRebuild reports a clean failure when the rebuild cannot start", async () => {
+test("runLoggedRebuild reports a clean failure when the rebuild cannot start", async () => {
 	const dir = await inTempDir();
 	try {
 		const logPath = join(dir, "rebuild.log");
@@ -301,13 +299,13 @@ Deno.test("runLoggedRebuild reports a clean failure when the rebuild cannot star
 			inheritStdio: true,
 		});
 
-		assertEquals(code, 1);
+		expect(code).toBe(1);
 	} finally {
-		await Deno.remove(dir, { recursive: true });
+		await rm(dir, { recursive: true, force: true });
 	}
 });
 
-Deno.test("runLoggedRebuild keeps bookkeeping failures non-fatal", async () => {
+test("runLoggedRebuild keeps bookkeeping failures non-fatal", async () => {
 	const dir = await inTempDir();
 	try {
 		const logPath = join(dir, "rebuild.log");
@@ -321,22 +319,22 @@ Deno.test("runLoggedRebuild keeps bookkeeping failures non-fatal", async () => {
 			logPath,
 		});
 
-		assertEquals(code, 0);
+		expect(code).toBe(0);
 	} finally {
-		await Deno.remove(dir, { recursive: true });
+		await rm(dir, { recursive: true, force: true });
 	}
 });
 
-Deno.test("stdoutPointsAt is false for anything but the log itself", async () => {
+test("stdoutPointsAt is false for anything but the log itself", async () => {
 	const dir = await inTempDir();
 	try {
 		// A missing log cannot match stdout.
-		assertEquals(await stdoutPointsAt(join(dir, "missing.log")), false);
+		expect(await stdoutPointsAt(join(dir, "missing.log"))).toBe(false);
 		// An existing file with a different inode cannot match either.
 		const other = join(dir, "other.log");
-		await Deno.writeTextFile(other, "different file\n");
-		assertEquals(await stdoutPointsAt(other), false);
+		await writeFile(other, "different file\n", "utf8");
+		expect(await stdoutPointsAt(other)).toBe(false);
 	} finally {
-		await Deno.remove(dir, { recursive: true });
+		await rm(dir, { recursive: true, force: true });
 	}
 });

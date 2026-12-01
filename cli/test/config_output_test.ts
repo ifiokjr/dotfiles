@@ -1,4 +1,4 @@
-import { assertEquals, assertStringIncludes } from "@std/assert";
+import { expect, test } from "bun:test";
 import {
 	colors,
 	printError,
@@ -26,16 +26,16 @@ function captureOutput(fn: () => void) {
 	return { errors, logs };
 }
 
-Deno.test("color helpers wrap text with ansi escapes", () => {
-	assertEquals(colors.red("x"), "\x1b[0;31mx\x1b[0m");
-	assertEquals(colors.green("x"), "\x1b[0;32mx\x1b[0m");
-	assertEquals(colors.yellow("x"), "\x1b[1;33mx\x1b[0m");
-	assertEquals(colors.blue("x"), "\x1b[0;34mx\x1b[0m");
-	assertEquals(colors.cyan("x"), "\x1b[0;36mx\x1b[0m");
-	assertEquals(colors.bold("x"), "\x1b[1mx\x1b[0m");
+test("color helpers wrap text with ansi escapes", () => {
+	expect(colors.red("x")).toBe("\x1b[0;31mx\x1b[0m");
+	expect(colors.green("x")).toBe("\x1b[0;32mx\x1b[0m");
+	expect(colors.yellow("x")).toBe("\x1b[1;33mx\x1b[0m");
+	expect(colors.blue("x")).toBe("\x1b[0;34mx\x1b[0m");
+	expect(colors.cyan("x")).toBe("\x1b[0;36mx\x1b[0m");
+	expect(colors.bold("x")).toBe("\x1b[1mx\x1b[0m");
 });
 
-Deno.test("print helpers write expected channels", () => {
+test("print helpers write expected channels", () => {
 	const output = captureOutput(() => {
 		printHeader("header");
 		printSuccess("success");
@@ -44,11 +44,11 @@ Deno.test("print helpers write expected channels", () => {
 		printError("error");
 	});
 
-	assertEquals(output.logs.length, 4);
-	assertEquals(output.errors.length, 1);
-	assertStringIncludes(output.logs.join("\n"), "header");
-	assertStringIncludes(output.logs.join("\n"), "success");
-	assertStringIncludes(output.logs.join("\n"), "warning");
-	assertStringIncludes(output.logs.join("\n"), "info");
-	assertStringIncludes(output.errors.join("\n"), "error");
+	expect(output.logs.length).toBe(4);
+	expect(output.errors.length).toBe(1);
+	expect(output.logs.join("\n")).toContain("header");
+	expect(output.logs.join("\n")).toContain("success");
+	expect(output.logs.join("\n")).toContain("warning");
+	expect(output.logs.join("\n")).toContain("info");
+	expect(output.errors.join("\n")).toContain("error");
 });

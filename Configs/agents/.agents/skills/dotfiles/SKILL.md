@@ -234,7 +234,7 @@ See `Configs/nushell/.config/nushell/config.nu` for the full list. Most follow t
 - `Configs/nushell/` holds the Nushell config, aliases, env, and modules (including `secrets.nu`).
 - `Configs/shell/` holds POSIX shell env (bash/zsh) and aliases.
 - `Hooks/` holds post-deploy scripts per config group (e.g. `Hooks/nix/post.sh` rebuilds).
-- `cli/` holds the `dotfiles`/`dot` Deno-compiled CLI binary.
+- `cli/` holds the `dotfiles`/`dot` Bun-compiled CLI binary.
 
 ## Key conventions
 
