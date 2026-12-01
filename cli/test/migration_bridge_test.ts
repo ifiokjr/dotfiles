@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { realpathSync } from "node:fs";
 import {
 	chmod,
 	copyFile,
@@ -10,7 +11,7 @@ import {
 	writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { COMPILE_AUTOLOAD_FLAGS } from "../lib/compile.ts";
 
@@ -58,6 +59,7 @@ async function compileBridgeBinary(outputPath: string): Promise<void> {
 
 interface BridgeRepo {
 	bridgeBin: string;
+	cliDir: string;
 	home: string;
 	argsLog: string;
 }
@@ -82,7 +84,7 @@ async function setupTempBridgeRepo(
 	await copyFile(compiledBridgePath, bridgeBin);
 	await chmod(bridgeBin, 0o755);
 
-	return { bridgeBin, home, argsLog };
+	return { bridgeBin, cliDir: fakeCliDir, home, argsLog };
 }
 
 /**
@@ -356,6 +358,62 @@ mv "$tmp" "$out"`,
 		);
 		expect(await Bun.file(staleMarker).exists()).toBe(false);
 		expect(await readFile(setup.bridgeBin, "utf8")).toContain("good-bun:");
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("compiled migration bridge passes a relative --output that resolves to itself", async () => {
+	const root = await mkdtemp(join(tmpdir(), "migration-bridge-relative-"));
+	const compiledBridge = join(root, "compiled-bridge");
+
+	try {
+		await compileBridgeBinary(compiledBridge);
+
+		const setup = await setupTempBridgeRepo(
+			join(root, "repo-root"),
+			compiledBridge,
+		);
+		await writeBridgeBun(
+			setup.home,
+			".nix-profile/bin",
+			"1.4.5",
+			setup.argsLog,
+			REPLACE_BRIDGE_BODY,
+		);
+
+		const proc = Bun.spawn([setup.bridgeBin, "version"], {
+			env: bridgeEnv(setup.home),
+			stdin: "ignore",
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const [code, stdout] = await Promise.all([
+			proc.exited,
+			new Response(proc.stdout).text(),
+		]);
+		expect(code).toBe(0);
+		expect(stdout).toBe("migrated-args:version\nloop-guard:1\n");
+
+		const logged = await readFile(setup.argsLog, "utf8");
+		const loggedArgs = logged.trim().split(/\s+/);
+		const outputIndex = loggedArgs.indexOf("--output");
+		expect(outputIndex).toBeGreaterThanOrEqual(0);
+		const outputArg = loggedArgs[outputIndex + 1] ?? "";
+
+		// Deno's node:child_process shim rewrites arguments when one of them is
+		// its own absolute executable path, so --output must stay relative.
+		expect(outputArg.length).toBeGreaterThan(0);
+		expect(isAbsolute(outputArg)).toBe(false);
+		expect(outputArg).not.toBe(setup.bridgeBin);
+
+		// mkdtemp paths live under /var, a symlink to /private/var on macOS, so
+		// compare the way the bridge does: realpath the fake cli/ and the binary.
+		const realCliDir = realpathSync(setup.cliDir);
+		const realBridgePath = realpathSync(setup.bridgeBin);
+		expect(resolve(realCliDir, outputArg)).toBe(realBridgePath);
+		expect(logged).not.toContain(setup.bridgeBin);
+		expect(logged).not.toContain(realBridgePath);
 	} finally {
 		await rm(root, { recursive: true, force: true });
 	}

@@ -14,16 +14,24 @@
  * or absent. On first execution, the compiled bridge:
  * 1. Resolves its own executable path and locates `cli/`.
  * 2. Finds `bun` across known install locations and PATH.
- * 3. Runs `bun scripts/compile.ts --output <self> --stderr` to atomically
- *    compile, smoke-test, and replace itself with the real Bun binary (keeping
- *    stdout completely clean for completion callers).
+ * 3. Runs `bun scripts/compile.ts --output <self relative to cli/> --stderr`
+ *    (never its own absolute path, which Deno's node:child_process shim
+ *    mangles) to atomically compile, smoke-test, and replace itself with the
+ *    real Bun binary (keeping stdout completely clean for completion callers).
  * 4. Re-executes the new Bun binary with the original arguments, propagating
  *    stdio, signals, and exit code.
  */
 
 import { spawn, spawnSync } from "node:child_process";
 import { accessSync, constants, existsSync, realpathSync, statSync } from "node:fs";
-import { basename, delimiter, dirname, join } from "node:path";
+import {
+	basename,
+	delimiter,
+	dirname,
+	isAbsolute,
+	join,
+	relative,
+} from "node:path";
 import process from "node:process";
 
 const LOOP_GUARD_ENV = "DOT_CLI_MIGRATION_IN_PROGRESS";
@@ -241,6 +249,20 @@ async function main(): Promise<void> {
 	}
 	const bunBin = bunSearch.binary;
 
+	// Deno's node:child_process shim treats a spawn as a `node` invocation when
+	// one of its arguments is the running Deno executable's own path, and
+	// rewrites `--stderr` to `--v8-flags=--stderr`, which compile.ts rejects.
+	// A relative path can never equal that absolute path, so address the binary
+	// relative to the symlink-free cli directory; compile.ts resolves
+	// `--output` against its own cliDir, so the target stays identical.
+	const cliRealDir = realpathSync(cliDir);
+	const compileOutput = relative(cliRealDir, selfPath);
+	if (compileOutput.length === 0 || isAbsolute(compileOutput)) {
+		fail(
+			`Cannot address ${selfPath} relative to ${cliRealDir}. Run \`cd ${cliRealDir} && bun run compile\` instead.`,
+		);
+	}
+
 	process.stderr.write(
 		"dot: migrating CLI from Deno to Bun (compiling standalone Bun binary)...\n",
 	);
@@ -248,7 +270,7 @@ async function main(): Promise<void> {
 	const compileScript = join(cliDir, "scripts", "compile.ts");
 	const compile = spawnSync(
 		bunBin,
-		[compileScript, "--output", selfPath, "--stderr"],
+		[compileScript, "--output", compileOutput, "--stderr"],
 		{
 			cwd: cliDir,
 			env: process.env,
