@@ -6,7 +6,8 @@
  * merge into the OpenCode snapshot. T3 Code itself never reads this file.
  */
 
-import { dirname, join } from "@std/path";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 
 /** Cache file under HOME, written in T3 Code's provider-cache shape. */
 export const ZAI_USAGE_RELATIVE = ".config/agents/usage/zai-coding-plan.json";
@@ -143,7 +144,7 @@ export function parseZaiQuota(raw: unknown): ZaiQuota {
 
 async function readCacheCheckedAt(cachePath: string): Promise<number | null> {
 	try {
-		const raw: unknown = JSON.parse(await Deno.readTextFile(cachePath));
+		const raw: unknown = JSON.parse(await readFile(cachePath, "utf8"));
 		if (!isRecord(raw)) return null;
 		const usageLimits = isRecord(raw.usageLimits) ? raw.usageLimits : null;
 		const timestamp = typeof usageLimits?.checkedAt === "string"
@@ -161,12 +162,12 @@ async function readCacheCheckedAt(cachePath: string): Promise<number | null> {
 
 /** The coding-plan key OpenCode already stores, or an explicit env override. */
 async function readZaiApiKey(homeDir: string): Promise<string | null> {
-	const envKey = Deno.env.get(ZAI_API_KEY_ENV)?.trim();
+	const envKey = process.env[ZAI_API_KEY_ENV]?.trim();
 	if (envKey) return envKey;
 
 	try {
 		const raw: unknown = JSON.parse(
-			await Deno.readTextFile(join(homeDir, OPENCODE_AUTH_RELATIVE)),
+			await readFile(join(homeDir, OPENCODE_AUTH_RELATIVE), "utf8"),
 		);
 		if (!isRecord(raw)) return null;
 		const entry = raw[ZAI_PROVIDER_ID];
@@ -185,13 +186,13 @@ async function readZaiApiKey(homeDir: string): Promise<string | null> {
 }
 
 async function writeCache(cachePath: string, body: unknown): Promise<void> {
-	await Deno.mkdir(dirname(cachePath), { recursive: true });
+	await mkdir(dirname(cachePath), { recursive: true });
 	const tempPath = `${cachePath}.${crypto.randomUUID()}.tmp`;
 	try {
-		await Deno.writeTextFile(tempPath, `${JSON.stringify(body, null, 2)}\n`);
-		await Deno.rename(tempPath, cachePath);
+		await writeFile(tempPath, `${JSON.stringify(body, null, 2)}\n`, "utf8");
+		await rename(tempPath, cachePath);
 	} catch (error) {
-		await Deno.remove(tempPath).catch(() => {});
+		await rm(tempPath, { force: true }).catch(() => {});
 		throw error;
 	}
 }
@@ -206,7 +207,10 @@ export async function refreshZaiUsage(options: {
 	homeDir: string;
 	now?: Date;
 	force?: boolean;
-	fetchImpl?: typeof fetch;
+	fetchImpl?: (
+		input: string | URL | Request,
+		init?: RequestInit,
+	) => Promise<Response>;
 	ttlMinutes?: number;
 }): Promise<ZaiRefreshResult> {
 	const cachePath = join(options.homeDir, ZAI_USAGE_RELATIVE);

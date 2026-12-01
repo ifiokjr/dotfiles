@@ -310,7 +310,7 @@ install_dot_cli() {
     local installed_alias="$bin_dir/dot"
     local bash_completion_dir="$HOME/.local/share/bash-completion/completions"
 
-    if [ ! -f "$cli_dir/main.ts" ]; then
+    if [ ! -f "$cli_dir/cli.ts" ]; then
         print_warning "dotfiles CLI source not found; skipping dot CLI install"
         return 0
     fi
@@ -318,27 +318,48 @@ install_dot_cli() {
     print_header "Installing dot CLI"
     mkdir -p "$bin_dir"
 
-    # Compile the CLI from source. Prefer a deno already on PATH; on fresh
-    # machines deno is not installed until the first rebuild, so fall back to
-    # running deno from nix (nix is installed by the first setup phase). If
-    # neither is available, skip gracefully - the nushell vendor-autoload
-    # refresh regenerates completions after the first rebuild.
+    # Compile the CLI from source atomically via cli/scripts/compile.ts. Prefer
+    # a bun already on PATH; on fresh machines bun is not installed until the
+    # first rebuild, so fall back to running bun from nix (nix is installed by
+    # the first setup phase). If neither is available, skip gracefully - the
+    # nushell vendor-autoload refresh regenerates completions after the first
+    # rebuild.
     local compile_ok=false
-    if command_exists deno; then
-        if (cd "$cli_dir" && deno compile --allow-all --output "$repo_binary" main.ts); then
+    if command_exists bun; then
+        if (cd "$cli_dir" && bun scripts/compile.ts --output "$repo_binary"); then
             compile_ok=true
         else
-            print_warning "dot CLI compile failed with deno"
+            print_warning "dot CLI compile failed with bun"
         fi
     elif command_exists nix; then
-        print_info "deno not found; compiling with deno from nix"
-        if (cd "$cli_dir" && run_nix run nixpkgs#deno -- compile --allow-all --output "$repo_binary" main.ts); then
-            compile_ok=true
+        print_info "bun not found; compiling with bun from nix"
+        # Realise bun via run_nix (which uses sudo on non-systemd Linux), then
+        # run the realised bun binary as the invoking user so cli/node_modules
+        # and the compiled binary stay user-owned.
+        local nix_bun_paths=""
+        local nix_bun_bin=""
+        if nix_bun_paths=$(run_nix build nixpkgs#bun --no-link --print-out-paths); then
+            local out_path
+            while IFS= read -r out_path; do
+                if [ -n "$out_path" ] && [ -x "$out_path/bin/bun" ]; then
+                    nix_bun_bin="$out_path/bin/bun"
+                    break
+                fi
+            done <<< "$nix_bun_paths"
+            if [ -n "$nix_bun_bin" ]; then
+                if (cd "$cli_dir" && "$nix_bun_bin" scripts/compile.ts --output "$repo_binary"); then
+                    compile_ok=true
+                else
+                    print_warning "dot CLI compile failed with bun from nix"
+                fi
+            else
+                print_warning "dot CLI compile failed: bun executable not found in nix build output"
+            fi
         else
-            print_warning "dot CLI compile failed with deno from nix"
+            print_warning "dot CLI compile failed: could not realise bun from nix"
         fi
     else
-        print_info "Neither deno nor nix available; skipping dot CLI compile"
+        print_info "Neither bun nor nix available; skipping dot CLI compile"
     fi
 
     if [ "$compile_ok" != true ] || [ ! -f "$repo_binary" ]; then

@@ -71,26 +71,30 @@ jobs:
             fi
           done
 
-      - name: 🦕 install deno
-        uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
+      - name: 🔧 install bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          deno-version: v2.x
+          bun-version: 1.4.5
 
-      - name: 🔍 type check CLI (deno check)
+      - name: 📦 install cli dependencies
         run: |
-          cd cli && deno task check
+          cd cli && bun install --frozen-lockfile
 
-      - name: 🔍 lint CLI (oxlint + deno lint)
+      - name: 🔍 type check cli (tsc)
         run: |
-          cd cli && deno task lint
+          cd cli && bun run check
 
-      - name: 🧪 test CLI with coverage threshold
+      - name: 🔍 lint cli (oxlint)
         run: |
-          cd cli && deno task coverage
+          cd cli && bun run lint
 
-      - name: 🏗️ compile CLI binary (deno compile)
+      - name: 🧪 test cli with coverage threshold
         run: |
-          cd cli && deno task compile:dev
+          cd cli && bun run coverage
+
+      - name: 🏗️ compile cli binary (bun build --compile)
+        run: |
+          cd cli && bun run compile:dev
           ./dotfiles --help
           rm dotfiles
 

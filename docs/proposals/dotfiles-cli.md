@@ -1,5 +1,7 @@
 # Proposal: `dotfiles` CLI — Unified Management Command
 
+> **Superseded (runtime):** The `cli/` implementation was subsequently ported from Deno to Bun (`bun build --compile` via `cli/cli.ts`). This proposal is retained as historical design context.
+
 > **Status:** Draft\
 > **Branch:** `feat/dotfiles-cli`\
 > **Author:** Uche (with ifiokjr)

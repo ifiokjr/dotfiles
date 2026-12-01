@@ -5,7 +5,7 @@
  * In Phase 2, this will be reimplemented natively in TypeScript.
  */
 
-import { Command } from "@cliffy/command";
+import { Command } from "@jsr/cliffy__command";
 import { resolveDotfilesDir, runCommand } from "../lib/config.ts";
 import { installDotfilesCli } from "./self.ts";
 
@@ -76,7 +76,7 @@ export const setupCommand = new Command()
 		const { code, success } = await runCommand([setupScript, ...args]);
 
 		if (!success) {
-			Deno.exit(code);
+			process.exit(code);
 		}
 
 		if (!opts.dryRun && !opts.doctor) {

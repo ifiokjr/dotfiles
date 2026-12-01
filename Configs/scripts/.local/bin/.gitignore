@@ -1,4 +1,5 @@
-# Compiled binaries — these are built by 'deno compile' and should not be tracked.
-# The 'dot' symlink is also generated at build time.
+# Compiled binaries — these are built by 'bun build --compile' and should not be tracked.
+# The 'dot' symlink and atomic compile temp files are also generated at build time.
 dotfiles
 dot
+.dotfiles.tmp-*

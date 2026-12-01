@@ -1,39 +1,49 @@
-import { assertEquals, assertRejects } from "@std/assert";
+import { expect, test } from "bun:test";
+import {
+	lstat,
+	mkdir,
+	mkdtemp,
+	rm,
+	symlink,
+	writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { cleanupRemovedScripts } from "../commands/rebuild.ts";
 
 async function link(path: string, target: string) {
-	await Deno.symlink(target, path);
+	await symlink(target, path);
 }
 
-Deno.test("cleanupRemovedScripts removes only dangling symlinks", async () => {
-	const home = await Deno.makeTempDir({ prefix: "rebuild-cleanup-" });
-	await Deno.mkdir(`${home}/.local/bin`, { recursive: true });
+test("cleanupRemovedScripts removes only dangling symlinks", async () => {
+	const home = await mkdtemp(join(tmpdir(), "rebuild-cleanup-"));
+	await mkdir(`${home}/.local/bin`, { recursive: true });
 
 	try {
 		// Dangling link where the removed script used to be deployed.
 		await link(`${home}/.local/bin/rebuild`, "/nonexistent/target/rebuild");
 		// A working symlink must survive.
 		const liveTarget = `${home}/live-target`;
-		await Deno.writeTextFile(liveTarget, "");
+		await writeFile(liveTarget, "", "utf8");
 		await link(`${home}/.local/bin/tuckr:reload`, liveTarget);
 		// A real file must survive even with the removed script's name.
-		await Deno.writeTextFile(`${home}/.local/bin/dotfiles`, "#!/bin/sh\n");
+		await writeFile(`${home}/.local/bin/dotfiles`, "#!/bin/sh\n", "utf8");
 
-		assertEquals(await cleanupRemovedScripts(home), 1);
+		expect(await cleanupRemovedScripts(home)).toBe(1);
 
-		await assertRejects(() => Deno.lstat(`${home}/.local/bin/rebuild`));
-		await Deno.lstat(`${home}/.local/bin/tuckr:reload`);
-		await Deno.lstat(`${home}/.local/bin/dotfiles`);
+		await expect(lstat(`${home}/.local/bin/rebuild`)).rejects.toThrow();
+		await lstat(`${home}/.local/bin/tuckr:reload`);
+		await lstat(`${home}/.local/bin/dotfiles`);
 	} finally {
-		await Deno.remove(home, { recursive: true });
+		await rm(home, { recursive: true, force: true });
 	}
 });
 
-Deno.test("cleanupRemovedScripts is a no-op without deployed links", async () => {
-	const home = await Deno.makeTempDir({ prefix: "rebuild-cleanup-" });
+test("cleanupRemovedScripts is a no-op without deployed links", async () => {
+	const home = await mkdtemp(join(tmpdir(), "rebuild-cleanup-"));
 	try {
-		assertEquals(await cleanupRemovedScripts(home), 0);
+		expect(await cleanupRemovedScripts(home)).toBe(0);
 	} finally {
-		await Deno.remove(home, { recursive: true });
+		await rm(home, { recursive: true, force: true });
 	}
 });

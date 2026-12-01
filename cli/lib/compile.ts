@@ -1,0 +1,415 @@
+/**
+ * Atomic compilation and installation for the Bun-compiled `dotfiles` CLI.
+ *
+ * Shared by `cli/scripts/compile.ts` (`bun run compile`, `setup`,
+ * `Hooks/nix/post.sh`, and the Deno migration bridge) and `dot self install`.
+ *
+ * Compilation never removes or overwrites the target binary in place:
+ * 1. Resolve symlinks on the output path so a link like `~/.local/bin/dotfiles`
+ *    stays a symlink and the real target path is updated atomically.
+ * 2. Remove stale sibling temp files left behind by crashed/SIGKILLed builds
+ *    whose owning PID is no longer alive.
+ * 3. Run `bun install --frozen-lockfile` in `cli/`.
+ * 4. Compile from a temporary working directory (so Bun's `.*.bun-build`
+ *    scratch files never accumulate in `cli/`) to a unique sibling temp file
+ *    on the same filesystem with all runtime config autoloaders disabled
+ *    (`--no-compile-autoload-*`).
+ * 5. Smoke-test the new binary (`<temp> version`).
+ * 6. Atomically rename the temp file over the resolved target.
+ *
+ * On any failure or signal interruption (SIGINT/SIGTERM), any active child
+ * process is killed and awaited before removing the temp file and build
+ * working directory, leaving any existing target binary untouched.
+ */
+
+import {
+	lstat,
+	mkdir,
+	mkdtemp,
+	readdir,
+	readlink,
+	realpath,
+	rename,
+	rm,
+	unlink,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
+import { errorCode, isNotFoundError } from "./fs.ts";
+
+/** Flags that keep the compiled binary isolated from the caller's cwd. */
+export const COMPILE_AUTOLOAD_FLAGS = [
+	"--no-compile-autoload-dotenv",
+	"--no-compile-autoload-bunfig",
+	"--no-compile-autoload-tsconfig",
+	"--no-compile-autoload-package-json",
+] as const;
+
+export interface CompileDotCliOptions {
+	/** Path to the `bun` executable used to install dependencies and compile. */
+	bunBin: string;
+	/** Path to the `cli/` directory containing `package.json` and `bun.lock`. */
+	cliDir: string;
+	/** Destination binary path (may be a symlink such as `~/.local/bin/dotfiles`). */
+	outputPath: string;
+	/** Entrypoint script to compile; defaults to `<cliDir>/cli.ts`. */
+	entrypoint?: string;
+	/** Skip `bun install --frozen-lockfile` (for unit tests with fake bun binaries). */
+	skipInstall?: boolean;
+	/** Route all child stdout/progress to stderr so caller stdout stays clean. */
+	stderrOnly?: boolean;
+	/** Suppress child stdio output unless a step fails. */
+	quiet?: boolean;
+	/** Arguments passed to the compiled temp binary during the smoke test. */
+	smokeTestArgs?: string[];
+}
+
+export interface CompileDotCliResult {
+	/** Original requested output path (resolved). */
+	outputPath: string;
+	/** Real filesystem path that was atomically replaced. */
+	targetPath: string;
+}
+
+const MAX_SYMLINK_HOPS = 40;
+const SIGNAL_KILL_GRACE_MS = 3000;
+const UUID_PATTERN =
+	"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
+
+function escapeRegExp(value: string): string {
+	return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Check whether a POSIX process ID currently exists.
+ * `EPERM` means the process exists under another user and must be treated as alive.
+ */
+export function isPidAlive(pid: number): boolean {
+	if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		return errorCode(error) === "EPERM";
+	}
+}
+
+/**
+ * Remove stale sibling temp files matching `.<target basename>.tmp-<pid>-<uuid>`
+ * whose owning PID is no longer alive. Only regular files are removed; live
+ * compiles, symlinks, directories, and unrelated filenames are left untouched.
+ */
+export async function cleanupStaleTempFiles(
+	targetPath: string,
+	pidAliveCheck: (pid: number) => boolean = isPidAlive,
+): Promise<string[]> {
+	const dir = dirname(targetPath);
+	const targetBase = basename(targetPath);
+	const pattern = new RegExp(
+		`^\\.${escapeRegExp(targetBase)}\\.tmp-([1-9][0-9]*)-${UUID_PATTERN}$`,
+		"i",
+	);
+
+	let entries: string[];
+	try {
+		entries = await readdir(dir);
+	} catch (error) {
+		if (isNotFoundError(error)) return [];
+		throw error;
+	}
+
+	const removed: string[] = [];
+	for (const name of entries) {
+		const match = pattern.exec(name);
+		if (!match) continue;
+
+		const pid = Number(match[1]);
+		if (pidAliveCheck(pid)) continue;
+
+		const candidatePath = join(dir, name);
+		try {
+			const info = await lstat(candidatePath);
+			if (!info.isFile()) continue;
+			await unlink(candidatePath);
+			removed.push(candidatePath);
+		} catch (error) {
+			if (isNotFoundError(error)) continue;
+			// Best-effort cleanup; do not block compilation on a stale file.
+		}
+	}
+
+	return removed;
+}
+
+/**
+ * Resolve `outputPath` to the real file path to replace, following symlink
+ * chains (including dangling symlinks) without replacing any symlink itself.
+ * Also resolves the parent directory via `realpath` so the sibling temp file
+ * is guaranteed to live on the same filesystem as the final rename target.
+ */
+export async function resolveCompileTarget(
+	outputPath: string,
+): Promise<string> {
+	let current = resolve(outputPath);
+
+	for (let hop = 0; hop < MAX_SYMLINK_HOPS; hop++) {
+		try {
+			const info = await lstat(current);
+			if (!info.isSymbolicLink()) break;
+			const linkTarget = await readlink(current);
+			current = resolve(dirname(current), linkTarget);
+		} catch (error) {
+			if (isNotFoundError(error)) break;
+			throw error;
+		}
+	}
+
+	const parentDir = dirname(current);
+	await mkdir(parentDir, { recursive: true });
+	const realParent = await realpath(parentDir);
+	return join(realParent, basename(current));
+}
+
+async function runBuildStep(
+	cmd: string[],
+	cwd: string,
+	options: {
+		stderrOnly?: boolean;
+		quiet?: boolean;
+		onChild?: (proc: Bun.Subprocess | null) => void;
+	},
+): Promise<{ code: number; stdout: string; stderr: string }> {
+	const captureOutput = Boolean(options.stderrOnly || options.quiet);
+	const proc = Bun.spawn(cmd, {
+		cwd,
+		env: { ...process.env },
+		stdin: "ignore",
+		stdout: captureOutput ? "pipe" : "inherit",
+		stderr: options.quiet ? "pipe" : "inherit",
+	});
+	options.onChild?.(proc);
+
+	try {
+		const stdoutPromise = captureOutput && proc.stdout
+			? new Response(proc.stdout).text()
+			: Promise.resolve("");
+		const stderrPromise = options.quiet && proc.stderr
+			? new Response(proc.stderr).text()
+			: Promise.resolve("");
+
+		const [code, stdout, stderr] = await Promise.all([
+			proc.exited,
+			stdoutPromise,
+			stderrPromise,
+		]);
+
+		if (options.stderrOnly && !options.quiet && stdout.length > 0) {
+			process.stderr.write(stdout);
+		}
+
+		return { code, stdout, stderr };
+	} finally {
+		options.onChild?.(null);
+	}
+}
+
+async function terminateAndAwaitChild(
+	child: Bun.Subprocess,
+	signal: "SIGINT" | "SIGTERM",
+): Promise<void> {
+	try {
+		child.kill(signal);
+	} catch {
+		// Child may have already exited.
+	}
+
+	const exited = await Promise.race([
+		child.exited.then(() => true),
+		new Promise<boolean>((done) => {
+			setTimeout(() => done(false), SIGNAL_KILL_GRACE_MS);
+		}),
+	]);
+
+	if (!exited) {
+		try {
+			child.kill("SIGKILL");
+		} catch {
+			// Child may have already exited.
+		}
+		await child.exited.catch(() => {});
+	}
+}
+
+/**
+ * Compile and atomically install the `dotfiles` CLI binary.
+ */
+export async function compileDotCli(
+	options: CompileDotCliOptions,
+): Promise<CompileDotCliResult> {
+	const cliDir = resolve(options.cliDir);
+	const entrypoint = options.entrypoint
+		? resolve(cliDir, options.entrypoint)
+		: join(cliDir, "cli.ts");
+	const requestedOutput = resolve(options.outputPath);
+	const targetPath = await resolveCompileTarget(requestedOutput);
+
+	await cleanupStaleTempFiles(targetPath);
+
+	const tempPath = join(
+		dirname(targetPath),
+		`.${basename(targetPath)}.tmp-${process.pid}-${crypto.randomUUID()}`,
+	);
+
+	let buildWorkDir: string | null = null;
+	let activeChild: Bun.Subprocess | null = null;
+	let renamed = false;
+	let interrupted = false;
+	let handlingSignal = false;
+
+	const setActiveChild = (proc: Bun.Subprocess | null) => {
+		activeChild = proc;
+	};
+
+	const handleSignal = (signal: "SIGINT" | "SIGTERM", exitCode: number) => {
+		if (handlingSignal) return;
+		handlingSignal = true;
+		interrupted = true;
+		void (async () => {
+			const child = activeChild;
+			if (child) {
+				await terminateAndAwaitChild(child, signal);
+			}
+			if (!renamed) {
+				await rm(tempPath, { force: true }).catch(() => {});
+			}
+			if (buildWorkDir) {
+				await rm(buildWorkDir, { recursive: true, force: true }).catch(
+					() => {},
+				);
+			}
+			process.exit(exitCode);
+		})();
+	};
+
+	const onSigint = () => handleSignal("SIGINT", 130);
+	const onSigterm = () => handleSignal("SIGTERM", 143);
+
+	process.on("SIGINT", onSigint);
+	process.on("SIGTERM", onSigterm);
+
+	const waitIfInterrupted = async () => {
+		if (interrupted) {
+			// Let handleSignal finish child shutdown, cleanup, and process.exit().
+			await new Promise<never>(() => {});
+		}
+	};
+
+	try {
+		if (!options.skipInstall) {
+			const install = await runBuildStep(
+				[options.bunBin, "install", "--frozen-lockfile"],
+				cliDir,
+				{
+					stderrOnly: options.stderrOnly,
+					quiet: options.quiet,
+					onChild: setActiveChild,
+				},
+			);
+			await waitIfInterrupted();
+			if (install.code !== 0) {
+				const detail = (install.stderr || install.stdout).trim();
+				throw new Error(
+					`bun install --frozen-lockfile failed (exit ${install.code})${
+						detail ? `: ${detail}` : ""
+					}`,
+				);
+			}
+		}
+
+		await waitIfInterrupted();
+		buildWorkDir = await mkdtemp(join(tmpdir(), "dot-bun-build-"));
+
+		const build = await runBuildStep(
+			[
+				options.bunBin,
+				"build",
+				"--compile",
+				...COMPILE_AUTOLOAD_FLAGS,
+				"--outfile",
+				tempPath,
+				entrypoint,
+			],
+			buildWorkDir,
+			{
+				stderrOnly: options.stderrOnly,
+				quiet: options.quiet,
+				onChild: setActiveChild,
+			},
+		);
+		await waitIfInterrupted();
+		if (build.code !== 0) {
+			const detail = (build.stderr || build.stdout).trim();
+			throw new Error(
+				`bun build --compile failed (exit ${build.code})${
+					detail ? `: ${detail}` : ""
+				}`,
+			);
+		}
+
+		await waitIfInterrupted();
+		const smokeArgs = options.smokeTestArgs ?? ["version"];
+		const smoke = Bun.spawn([tempPath, ...smokeArgs], {
+			cwd: cliDir,
+			env: { ...process.env },
+			stdin: "ignore",
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		setActiveChild(smoke);
+		let smokeCode: number;
+		let smokeStdout: string;
+		let smokeStderr: string;
+		try {
+			[smokeCode, smokeStdout, smokeStderr] = await Promise.all([
+				smoke.exited,
+				new Response(smoke.stdout).text(),
+				new Response(smoke.stderr).text(),
+			]);
+		} finally {
+			setActiveChild(null);
+		}
+		await waitIfInterrupted();
+
+		const defaultSmoke = options.smokeTestArgs === undefined;
+		const smokeValid = smokeCode === 0 &&
+			smokeStdout.trim().length > 0 &&
+			(!defaultSmoke || smokeStdout.includes("dotfiles v"));
+
+		if (!smokeValid) {
+			const detail = (smokeStderr || smokeStdout).trim();
+			throw new Error(
+				`Compiled binary failed smoke test (${smokeArgs.join(" ")}, exit ${smokeCode})${
+					detail ? `: ${detail}` : ""
+				}`,
+			);
+		}
+
+		await waitIfInterrupted();
+		await rename(tempPath, targetPath);
+		renamed = true;
+
+		return {
+			outputPath: requestedOutput,
+			targetPath,
+		};
+	} finally {
+		process.off("SIGINT", onSigint);
+		process.off("SIGTERM", onSigterm);
+		if (!renamed) {
+			await rm(tempPath, { force: true }).catch(() => {});
+		}
+		if (buildWorkDir) {
+			await rm(buildWorkDir, { recursive: true, force: true }).catch(() => {});
+		}
+	}
+}

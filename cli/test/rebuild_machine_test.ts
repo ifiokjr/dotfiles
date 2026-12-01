@@ -1,36 +1,35 @@
-import { assertEquals } from "@std/assert";
+import { expect, test } from "bun:test";
 import { homeDirectoryMismatch } from "../commands/rebuild.ts";
 
-Deno.test("homeDirectoryMismatch reports darwin home mismatches", () => {
-	assertEquals(
+test("homeDirectoryMismatch reports darwin home mismatches", () => {
+	expect(
 		homeDirectoryMismatch("aarch64-darwin", "minione", "/Users/mini01"),
+	).toBe(
 		"\t$HOME (/Users/mini01) does not match machine.nix username minione (expected home: /Users/minione)",
 	);
 });
 
-Deno.test("homeDirectoryMismatch accepts matching darwin home", () => {
-	assertEquals(
+test("homeDirectoryMismatch accepts matching darwin home", () => {
+	expect(
 		homeDirectoryMismatch("aarch64-darwin", "ifiokjr", "/Users/ifiokjr"),
-		null,
-	);
+	).toBeNull();
 });
 
-Deno.test("homeDirectoryMismatch expects /home/<username> on linux", () => {
-	assertEquals(
+test("homeDirectoryMismatch expects /home/<username> on linux", () => {
+	expect(
 		homeDirectoryMismatch("aarch64-linux", "ifiokjr", "/home/ifiokjr"),
-		null,
-	);
+	).toBeNull();
 
-	assertEquals(
+	expect(
 		homeDirectoryMismatch("aarch64-linux", "ifiokjr", "/Users/ifiokjr"),
+	).toBe(
 		"\t$HOME (/Users/ifiokjr) does not match machine.nix username ifiokjr (expected home: /home/ifiokjr)",
 	);
 });
 
-Deno.test("homeDirectoryMismatch tolerates unknown inputs", () => {
-	assertEquals(homeDirectoryMismatch("", "", "/Users/ifiokjr"), null);
-	assertEquals(
+test("homeDirectoryMismatch tolerates unknown inputs", () => {
+	expect(homeDirectoryMismatch("", "", "/Users/ifiokjr")).toBeNull();
+	expect(
 		homeDirectoryMismatch("aarch64-darwin", "ifiokjr", undefined),
-		null,
-	);
+	).toBeNull();
 });

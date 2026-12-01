@@ -1,31 +1,25 @@
-import { assertEquals } from "@std/assert";
+import { expect, test } from "bun:test";
 import {
 	loginShellFromDscl,
 	loginShellFromGetent,
 } from "../commands/doctor.ts";
 
-Deno.test("loginShellFromDscl parses macOS UserShell output", () => {
-	assertEquals(
-		loginShellFromDscl("UserShell: /run/current-system/sw/bin/nu\n"),
+test("loginShellFromDscl parses macOS UserShell output", () => {
+	expect(loginShellFromDscl("UserShell: /run/current-system/sw/bin/nu\n")).toBe(
 		"/run/current-system/sw/bin/nu",
 	);
-	assertEquals(
-		loginShellFromDscl("UserShell: /bin/zsh\n"),
-		"/bin/zsh",
-	);
-	assertEquals(loginShellFromDscl(""), "");
+	expect(loginShellFromDscl("UserShell: /bin/zsh\n")).toBe("/bin/zsh");
+	expect(loginShellFromDscl("")).toBe("");
 });
 
-Deno.test("loginShellFromGetent parses the passwd shell field", () => {
-	assertEquals(
+test("loginShellFromGetent parses the passwd shell field", () => {
+	expect(
 		loginShellFromGetent("minione:x:501:20::/Users/minione:/bin/bash"),
-		"/bin/bash",
-	);
-	assertEquals(
+	).toBe("/bin/bash");
+	expect(
 		loginShellFromGetent(
 			"minione:x:501:20::/Users/minione:/run/current-system/sw/bin/nu\n",
 		),
-		"/run/current-system/sw/bin/nu",
-	);
-	assertEquals(loginShellFromGetent(""), "");
+	).toBe("/run/current-system/sw/bin/nu");
+	expect(loginShellFromGetent("")).toBe("");
 });

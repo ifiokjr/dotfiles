@@ -1,10 +1,11 @@
-import { assertEquals } from "@std/assert";
-import { dirname, fromFileUrl, join } from "@std/path";
-import { assertSnapshot } from "@std/testing/snapshot";
+import { describe, expect, test } from "bun:test";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { createCli, VERSION } from "../cli.ts";
 
-const cliDir = dirname(dirname(fromFileUrl(import.meta.url)));
+const cliDir = dirname(dirname(fileURLToPath(import.meta.url)));
 const repoDir = dirname(cliDir);
-const mainPath = join(cliDir, "main.ts");
+const cliPath = join(cliDir, "cli.ts");
 
 interface CliResult {
 	code: number;
@@ -70,80 +71,74 @@ function scrubOutput(value: string): string {
 }
 
 async function runCli(args: string[]): Promise<CliResult> {
-	const coverageDir = Deno.env.get("DOTFILES_CLI_COVERAGE_DIR");
-	const denoArgs = [
-		"run",
-		"--allow-all",
-	];
-
-	if (coverageDir) {
-		denoArgs.push(`--coverage=${coverageDir}`);
-	}
-
-	denoArgs.push(mainPath, ...args);
-
-	const command = new Deno.Command(Deno.execPath(), {
-		args: denoArgs,
+	const proc = Bun.spawn([process.execPath, cliPath, ...args], {
 		cwd: cliDir,
 		env: {
+			...process.env,
 			DOTFILES_DIR: repoDir,
-			HOME: Deno.env.get("HOME") ?? repoDir,
+			HOME: process.env.HOME ?? repoDir,
 			NO_COLOR: "1",
 		},
-		stderr: "piped",
-		stdout: "piped",
+		stdin: "ignore",
+		stderr: "pipe",
+		stdout: "pipe",
 	});
-	const output = await command.output();
-	const decoder = new TextDecoder();
+
+	const [code, stdoutRaw, stderrRaw] = await Promise.all([
+		proc.exited,
+		new Response(proc.stdout).text(),
+		new Response(proc.stderr).text(),
+	]);
 
 	return {
-		code: output.code,
-		stderr: scrubOutput(
-			decoder.decode(output.stderr).replaceAll(repoDir, "<repo>"),
-		),
-		stdout: scrubOutput(
-			decoder.decode(output.stdout).replaceAll(repoDir, "<repo>"),
-		),
+		code,
+		stderr: scrubOutput(stderrRaw.replaceAll(repoDir, "<repo>")),
+		stdout: scrubOutput(stdoutRaw.replaceAll(repoDir, "<repo>")),
 	};
 }
 
-async function assertCliSnapshot(t: Deno.TestContext, args: string[]) {
+async function assertCliSnapshot(args: string[]) {
 	const result = await runCli(args);
 
-	assertEquals(result.code, 0);
-	await assertSnapshot(t, result.stdout);
-	assertEquals(result.stderr, "");
+	expect(result.code).toBe(0);
+	expect(result.stdout).toMatchSnapshot();
+	expect(result.stderr).toBe("");
 }
 
-Deno.test("top-level help output is stable", async (t) => {
-	await assertCliSnapshot(t, ["--help"]);
+test("top-level help output is stable", async () => {
+	// Exercise the entrypoint builder in-process as well so coverage tracks cli.ts.
+	const cli = createCli();
+	expect(cli.getName()).toBe("dotfiles");
+	expect(cli.getVersion()).toBe(VERSION);
+
+	await assertCliSnapshot(["--help"]);
 });
 
-Deno.test("completion output is stable", async (t) => {
-	await t.step("bash", async (step) => {
-		await assertCliSnapshot(step, ["completion", "bash"]);
+describe("completion output is stable", () => {
+	test("bash", async () => {
+		await assertCliSnapshot(["completion", "bash"]);
 	});
 
-	await t.step("nushell", async (step) => {
-		await assertCliSnapshot(step, ["completion", "nushell"]);
+	test("nushell", async () => {
+		await assertCliSnapshot(["completion", "nushell"]);
 	});
 });
 
-Deno.test("version output is stable", async (t) => {
-	await assertCliSnapshot(t, ["version", "--verbose"]);
+test("version output is stable", async () => {
+	await assertCliSnapshot(["version", "--verbose"]);
 });
 
-Deno.test("safe command outputs are stable", async (t) => {
-	await t.step("groups list", async (step) => {
-		await assertCliSnapshot(step, ["groups", "list"]);
+describe("safe command outputs are stable", () => {
+	test("groups list", async () => {
+		await assertCliSnapshot(["groups", "list"]);
 	});
 
-	await t.step("groups info", async (step) => {
-		await assertCliSnapshot(step, ["groups", "info", "bash"]);
+	test("groups info", async () => {
+		await assertCliSnapshot(["groups", "info", "bash"]);
 	});
 
-	await t.step("setup dry run", async (step) => {
-		await assertCliSnapshot(step, [
+	test("setup dry run", async () => {
+		await assertCliSnapshot([
 			"setup",
 			"--dry-run",
 			"--preset",
@@ -154,9 +149,9 @@ Deno.test("safe command outputs are stable", async (t) => {
 	});
 });
 
-Deno.test("invalid rebuild flag combinations fail", async (t) => {
+test("invalid rebuild flag combinations fail", async () => {
 	const result = await runCli(["rebuild", "--force"]);
 
-	assertEquals(result.code, 1);
-	await assertSnapshot(t, result.stderr);
+	expect(result.code).toBe(1);
+	expect(result.stderr).toMatchSnapshot();
 });

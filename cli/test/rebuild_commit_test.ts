@@ -1,5 +1,7 @@
-import { assertEquals } from "@std/assert";
-import { dirname, join } from "@std/path";
+import { expect, test } from "bun:test";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { commitRebuildChanges } from "../commands/rebuild.ts";
 import { runCommand } from "../lib/config.ts";
 
@@ -14,12 +16,12 @@ function git(dir: string, args: string[]) {
 
 /** Scaffold a git repo with one tracked file per update-managed path. */
 async function initRepo(): Promise<string> {
-	const dir = await Deno.makeTempDir({ prefix: "rebuild-commit-" });
+	const dir = await mkdtemp(join(tmpdir(), "rebuild-commit-"));
 
 	async function write(path: string, content: string) {
 		const target = join(dir, ...path.split("/"));
-		await Deno.mkdir(dirname(target), { recursive: true });
-		await Deno.writeTextFile(target, content);
+		await mkdir(dirname(target), { recursive: true });
+		await writeFile(target, content, "utf8");
 	}
 
 	await write(FLAKE, '{"lock": 1}');
@@ -37,71 +39,64 @@ async function initRepo(): Promise<string> {
 	return dir;
 }
 
-Deno.test(
-	"commitRebuildChanges commits update files and leaves unrelated work",
-	async () => {
-		const dir = await initRepo();
-		try {
-			await Deno.writeTextFile(join(dir, FLAKE), '{"lock": 2}');
-			await Deno.writeTextFile(join(dir, DETERMINATE_PIN), "3.25.0\n");
-			await Deno.writeTextFile(join(dir, PNPM), "lock: 2");
-			await Deno.writeTextFile(join(dir, SKILL), "---\nname: demo\n---\n");
-			await Deno.writeTextFile(join(dir, "unrelated.txt"), "changed");
-
-			assertEquals(await commitRebuildChanges(dir), true);
-
-			const files = await git(dir, [
-				"show",
-				"--name-only",
-				"--format=",
-				"HEAD",
-			]);
-			assertEquals(
-				(files.stdout ?? "").trim().split("\n").map((l) => l.trim())
-					.filter((line) => line !== "")
-					.toSorted(),
-				[FLAKE, DETERMINATE_PIN, PNPM, SKILL].toSorted(),
-			);
-
-			const subject = await git(dir, ["log", "-1", "--format=%s"]);
-			assertEquals(
-				(subject.stdout ?? "").trim(),
-				"chore: sync updates from dot rebuild --update",
-			);
-
-			// Unrelated work stays uncommitted.
-			// Unrelated work stays uncommitted. Porcelain status is "XY <path>";
-			// trim per line to compare paths regardless of padding.
-			const status = await git(dir, ["status", "--porcelain"]);
-			assertEquals(
-				(status.stdout ?? "").split("\n").map((l) => l.trim()).filter((l) =>
-					l !== ""
-				),
-				["M unrelated.txt"],
-			);
-		} finally {
-			await Deno.remove(dir, { recursive: true });
-		}
-	},
-);
-
-Deno.test("commitRebuildChanges is a no-op when update files are clean", async () => {
+test("commitRebuildChanges commits update files and leaves unrelated work", async () => {
 	const dir = await initRepo();
 	try {
-		assertEquals(await commitRebuildChanges(dir), false);
+		await writeFile(join(dir, FLAKE), '{"lock": 2}', "utf8");
+		await writeFile(join(dir, DETERMINATE_PIN), "3.25.0\n", "utf8");
+		await writeFile(join(dir, PNPM), "lock: 2", "utf8");
+		await writeFile(join(dir, SKILL), "---\nname: demo\n---\n", "utf8");
+		await writeFile(join(dir, "unrelated.txt"), "changed", "utf8");
 
-		const count = await git(dir, ["rev-list", "--count", "HEAD"]);
-		assertEquals((count.stdout ?? "").trim(), "1");
+		expect(await commitRebuildChanges(dir)).toBe(true);
+
+		const files = await git(dir, [
+			"show",
+			"--name-only",
+			"--format=",
+			"HEAD",
+		]);
+		expect(
+			(files.stdout ?? "").trim().split("\n").map((l) => l.trim())
+				.filter((line) => line !== "")
+				.toSorted(),
+		).toEqual([FLAKE, DETERMINATE_PIN, PNPM, SKILL].toSorted());
+
+		const subject = await git(dir, ["log", "-1", "--format=%s"]);
+		expect((subject.stdout ?? "").trim()).toBe(
+			"chore: sync updates from dot rebuild --update",
+		);
+
+		// Unrelated work stays uncommitted. Porcelain status is "XY <path>";
+		// trim per line to compare paths regardless of padding.
+		const status = await git(dir, ["status", "--porcelain"]);
+		expect(
+			(status.stdout ?? "").split("\n").map((l) => l.trim()).filter((l) =>
+				l !== ""
+			),
+		).toEqual(["M unrelated.txt"]);
 	} finally {
-		await Deno.remove(dir, { recursive: true });
+		await rm(dir, { recursive: true, force: true });
 	}
 });
 
-Deno.test("commitRebuildChanges skips directories that are not git repos", async () => {
-	const dir = await Deno.makeTempDir({ prefix: "rebuild-commit-" });
+test("commitRebuildChanges is a no-op when update files are clean", async () => {
+	const dir = await initRepo();
 	try {
-		assertEquals(await commitRebuildChanges(dir), false);
+		expect(await commitRebuildChanges(dir)).toBe(false);
+
+		const count = await git(dir, ["rev-list", "--count", "HEAD"]);
+		expect((count.stdout ?? "").trim()).toBe("1");
 	} finally {
-		await Deno.remove(dir, { recursive: true });
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("commitRebuildChanges skips directories that are not git repos", async () => {
+	const dir = await mkdtemp(join(tmpdir(), "rebuild-commit-"));
+	try {
+		expect(await commitRebuildChanges(dir)).toBe(false);
+	} finally {
+		await rm(dir, { recursive: true, force: true });
 	}
 });

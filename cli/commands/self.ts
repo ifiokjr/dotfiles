@@ -2,9 +2,10 @@
  * `dotfiles self` — Manage the dotfiles CLI binary itself.
  */
 
-import { Command } from "@cliffy/command";
-import { ensureDir } from "@std/fs";
-import { dirname, join } from "@std/path";
+import { Command } from "@jsr/cliffy__command";
+import { symlink, unlink, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { compileDotCli } from "../lib/compile.ts";
 import {
 	compiledDotCliBinary,
 	ensureDotCliLinks,
@@ -13,11 +14,12 @@ import {
 	printInfo,
 	printSuccess,
 	printWarning,
-	resolveDenoBinary,
+	resolveBunBinary,
 	resolveDotCliBinary,
 	resolveDotfilesDir,
 	runCommand,
 } from "../lib/config.ts";
+import { ensureDir, isNotFoundError } from "../lib/fs.ts";
 
 export interface InstallDotfilesCliOptions {
 	binDir?: string;
@@ -47,27 +49,25 @@ export async function installDotfilesCli(opts: InstallDotfilesCliOptions = {}) {
 	printHeader("Installing dotfiles CLI");
 	printInfo("Compiling dotfiles binary from current source tree");
 
-	const deno = await resolveDenoBinary();
-	if (!deno) {
-		printError("deno not found; cannot compile the dotfiles CLI");
+	const bun = await resolveBunBinary();
+	if (!bun) {
+		printError("bun not found; cannot compile the dotfiles CLI");
 		printInfo(
-			"Install Deno (it is part of the home packages) or re-run with its bin directory on PATH.",
+			"Install Bun (it is part of the home packages) or re-run with its bin directory on PATH.",
 		);
-		Deno.exit(1);
+		process.exit(1);
 	}
 
-	const compile = await runCommand([
-		deno,
-		"compile",
-		"--allow-all",
-		"--output",
-		repoBinary,
-		"main.ts",
-	], { cwd: cliDir });
-
-	if (!compile.success) {
-		printError(`Failed to compile dotfiles CLI (exit code ${compile.code})`);
-		Deno.exit(compile.code);
+	try {
+		await compileDotCli({
+			bunBin: bun,
+			cliDir,
+			outputPath: repoBinary,
+		});
+	} catch (error) {
+		const message = error instanceof Error ? error.message : String(error);
+		printError(`Failed to compile dotfiles CLI: ${message}`);
+		process.exit(1);
 	}
 
 	// Prefer the binary inside the Tuckr checkout: the installed links must
@@ -83,7 +83,7 @@ export async function installDotfilesCli(opts: InstallDotfilesCliOptions = {}) {
 }
 
 function defaultBinDir(): string {
-	return join(Deno.env.get("HOME") ?? ".", ".local/bin");
+	return join(process.env.HOME ?? ".", ".local/bin");
 }
 
 async function installCompletions(dotBinary: string) {
@@ -92,7 +92,7 @@ async function installCompletions(dotBinary: string) {
 }
 
 async function installBashCompletions(dotBinary: string) {
-	const home = Deno.env.get("HOME");
+	const home = process.env.HOME;
 	if (!home) return;
 
 	const completionDir = join(home, ".local/share/bash-completion/completions");
@@ -109,7 +109,7 @@ async function installBashCompletions(dotBinary: string) {
 		return;
 	}
 
-	await Deno.writeTextFile(dotCompletion, result.stdout);
+	await writeFile(dotCompletion, result.stdout, "utf8");
 	await replaceSymlink(dotfilesCompletion, dotCompletion);
 	printSuccess(`Updated bash completions: ${dotCompletion}`);
 }
@@ -140,17 +140,17 @@ async function installNushellCompletions(dotBinary: string) {
 
 	await ensureDir(autoloadDir);
 	const completionFile = join(autoloadDir, "dot-completions.nu");
-	await Deno.writeTextFile(completionFile, completions.stdout);
+	await writeFile(completionFile, completions.stdout, "utf8");
 	printSuccess(`Updated Nushell completions: ${completionFile}`);
 }
 
 async function replaceSymlink(path: string, target: string) {
 	try {
-		await Deno.remove(path);
+		await unlink(path);
 	} catch (error) {
-		if (!(error instanceof Deno.errors.NotFound)) throw error;
+		if (!isNotFoundError(error)) throw error;
 	}
 
 	await ensureDir(dirname(path));
-	await Deno.symlink(target, path);
+	await symlink(target, path);
 }

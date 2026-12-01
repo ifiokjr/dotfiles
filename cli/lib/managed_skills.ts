@@ -1,5 +1,18 @@
-import { copy, exists, walk } from "@std/fs";
-import { isAbsolute, join, relative, resolve } from "@std/path";
+import {
+	mkdir,
+	mkdtemp,
+	readdir,
+	readFile,
+	readlink,
+	realpath,
+	rename,
+	rm,
+	unlink,
+	writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { copyDir, exists, walkFiles } from "./fs.ts";
 
 export interface ManagedSkillSpec {
 	name: string;
@@ -155,31 +168,28 @@ function deployedSkillRoots(homeDir: string): string[] {
 
 /** True when a link target points into this checkout's agents group. */
 function isCheckoutLinkTarget(target: string): boolean {
-	return target.includes(
-		`${separator()}Configs${separator()}agents${separator()}`,
-	);
+	return target.includes(`${sep}Configs${sep}agents${sep}`);
 }
 
 /** Recursively remove dangling links that point into this checkout. */
 async function pruneDanglingLinksIn(dir: string, pruned: string[]) {
-	for await (const entry of Deno.readDir(dir)) {
+	for (const entry of await readdir(dir, { withFileTypes: true })) {
 		const path = resolve(dir, entry.name);
 
-		// Symlinks are checked before directories: readDir reports a
-		// symlink-to-directory as both, and its contents must not be visited —
-		// they belong to wherever the link resolves.
-		if (entry.isSymlink) {
-			const target = await Deno.readLink(path);
+		// Symlinks are checked before directories so symlinked directories are
+		// never traversed.
+		if (entry.isSymbolicLink()) {
+			const target = await readlink(path);
 
 			if (!isCheckoutLinkTarget(target)) continue;
 			if (await linkResolves(path)) continue;
 
-			await Deno.remove(path);
+			await unlink(path);
 			pruned.push(path);
 			continue;
 		}
 
-		if (entry.isDirectory) {
+		if (entry.isDirectory()) {
 			await pruneDanglingLinksIn(path, pruned);
 		}
 	}
@@ -187,7 +197,7 @@ async function pruneDanglingLinksIn(dir: string, pruned: string[]) {
 
 async function linkResolves(path: string): Promise<boolean> {
 	try {
-		await Deno.realPath(path);
+		await realpath(path);
 		return true;
 	} catch {
 		return false;
@@ -220,13 +230,8 @@ export async function verifyManagedSkillDeployment(
 			const sourceRoot = resolve(managedRoot, skill.name);
 			const deployedSkillRoot = resolve(deploymentRoot.path, skill.name);
 
-			for await (
-				const entry of walk(sourceRoot, {
-					includeDirs: false,
-					includeSymlinks: false,
-				})
-			) {
-				const pathWithinSkill = relative(sourceRoot, entry.path);
+			for await (const entryPath of walkFiles(sourceRoot)) {
+				const pathWithinSkill = relative(sourceRoot, entryPath);
 				const deployedPath = resolve(deployedSkillRoot, pathWithinSkill);
 				const issuePath =
 					`${deploymentRoot.label}${skill.name}/${pathWithinSkill}`;
@@ -237,8 +242,8 @@ export async function verifyManagedSkillDeployment(
 				}
 
 				const [sourceRealPath, deployedRealPath] = await Promise.all([
-					Deno.realPath(entry.path),
-					Deno.realPath(deployedPath),
+					realpath(entryPath),
+					realpath(deployedPath),
 				]);
 
 				if (sourceRealPath !== deployedRealPath) {
@@ -257,12 +262,12 @@ export async function syncManagedSkills(
 	dotfilesDir: string,
 ): Promise<ManagedSkillSyncResult> {
 	const resolved = await resolveSource(source);
-	const tempDir = await Deno.makeTempDir({ prefix: source.tempPrefix });
+	const tempDir = await mkdtemp(join(tmpdir(), source.tempPrefix));
 	const archivePath = join(tempDir, "source.tar.gz");
 	const checkoutDir = join(tempDir, "checkout");
 
 	try {
-		await Deno.mkdir(checkoutDir, { recursive: true });
+		await mkdir(checkoutDir, { recursive: true });
 		await downloadArchive(source, resolved.archive, archivePath);
 		await extractArchive(source, resolved.archive, archivePath, checkoutDir);
 
@@ -305,7 +310,7 @@ export async function syncManagedSkills(
 			skills: skills.map((skill) => skill.name),
 		};
 	} finally {
-		await Deno.remove(tempDir, { recursive: true }).catch(() => undefined);
+		await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
 	}
 }
 
@@ -344,8 +349,8 @@ async function discoverSkills(
 	const managedRoot = managedSkillRoot(dotfilesDir);
 	const specs: ManagedSkillSpec[] = [];
 
-	for await (const entry of Deno.readDir(root)) {
-		if (!entry.isDirectory) continue;
+	for (const entry of await readdir(root, { withFileTypes: true })) {
+		if (!entry.isDirectory()) continue;
 
 		const skillDir = resolve(root, entry.name);
 
@@ -409,8 +414,9 @@ export async function manifestSkillNames(
 ): Promise<readonly string[]> {
 	try {
 		const manifest = JSON.parse(
-			await Deno.readTextFile(
+			await readFile(
 				join(managedSkillRoot(dotfilesDir), source.manifestFile),
+				"utf8",
 			),
 		) as { skills?: unknown };
 
@@ -444,7 +450,7 @@ export async function installManagedSkillsFromCheckout(
 	const transactionId = crypto.randomUUID();
 	const staged: StagedSkill[] = [];
 
-	await Deno.mkdir(managedRoot, { recursive: true });
+	await mkdir(managedRoot, { recursive: true });
 
 	try {
 		for (const skill of source.skills) {
@@ -471,7 +477,7 @@ export async function installManagedSkillsFromCheckout(
 				);
 			}
 
-			await copy(skillSource, stage, { overwrite: false });
+			await copyDir(skillSource, stage, { overwrite: false });
 			staged.push({
 				backup,
 				hadOriginal: false,
@@ -485,10 +491,10 @@ export async function installManagedSkillsFromCheckout(
 			item.hadOriginal = await exists(item.target);
 
 			if (item.hadOriginal) {
-				await Deno.rename(item.target, item.backup);
+				await rename(item.target, item.backup);
 			}
 
-			await Deno.rename(item.stage, item.target);
+			await rename(item.stage, item.target);
 			item.replacementPlaced = true;
 		}
 
@@ -530,7 +536,7 @@ async function restoreStagedSkills(
 		}
 
 		if (item.hadOriginal && await exists(item.backup)) {
-			await Deno.rename(item.backup, item.target).catch(() => undefined);
+			await rename(item.backup, item.target).catch(() => undefined);
 		}
 
 		await removeManagedPath(managedRoot, item.stage).catch(() => undefined);
@@ -705,7 +711,7 @@ async function downloadArchive(
 		await assertIntegrity(source, bytes, archive.integrity);
 	}
 
-	await Deno.writeFile(archivePath, bytes);
+	await writeFile(archivePath, bytes);
 }
 
 /** Check downloaded bytes against a `sha512-<base64>` integrity string. */
@@ -738,24 +744,30 @@ async function extractArchive(
 	archivePath: string,
 	checkoutDir: string,
 ) {
-	const command = new Deno.Command("tar", {
-		args: [
+	const proc = Bun.spawn(
+		[
+			"tar",
 			"-xzf",
 			archivePath,
 			`--strip-components=${archive.stripComponents}`,
 			"-C",
 			checkoutDir,
 		],
-		stderr: "piped",
-		stdout: "null",
-	});
-	const output = await command.output();
+		{
+			env: { ...process.env },
+			stdin: "ignore",
+			stderr: "pipe",
+			stdout: "ignore",
+		},
+	);
+	const [code, stderrText] = await Promise.all([
+		proc.exited,
+		new Response(proc.stderr).text(),
+	]);
 
-	if (!output.success) {
-		const stderr = new TextDecoder().decode(output.stderr).trim();
-
+	if (code !== 0) {
 		throw new Error(
-			`Failed to extract ${source.displayName} archive: ${stderr}`,
+			`Failed to extract ${source.displayName} archive: ${stderrText.trim()}`,
 		);
 	}
 }
@@ -784,15 +796,15 @@ async function writeManifest(
 	assertPathWithin(managedRoot, target);
 	assertPathWithin(managedRoot, stage);
 
-	await Deno.writeTextFile(stage, `${JSON.stringify(manifest, null, "\t")}\n`);
-	await Deno.rename(stage, target);
+	await writeFile(stage, `${JSON.stringify(manifest, null, "\t")}\n`, "utf8");
+	await rename(stage, target);
 }
 
 async function removeManagedPath(managedRoot: string, target: string) {
 	assertPathWithin(managedRoot, target);
 
 	if (await exists(target)) {
-		await Deno.remove(target, { recursive: true });
+		await rm(target, { recursive: true, force: true });
 	}
 }
 
@@ -801,14 +813,10 @@ function assertPathWithin(root: string, target: string) {
 
 	if (
 		!pathFromRoot || pathFromRoot === "." || isAbsolute(pathFromRoot) ||
-		pathFromRoot === ".." || pathFromRoot.startsWith(`..${separator()}`)
+		pathFromRoot === ".." || pathFromRoot.startsWith(`..${sep}`)
 	) {
 		throw new Error(`Refusing path outside the managed root: ${target}`);
 	}
-}
-
-function separator(): string {
-	return Deno.build.os === "windows" ? "\\" : "/";
 }
 
 function assertCommitSha(source: ManagedSkillSource, value: string) {

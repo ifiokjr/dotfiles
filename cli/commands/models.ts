@@ -6,8 +6,8 @@
  * T3 Code's live usage caches under `~/.t3/caches/*.json`.
  */
 
-import { Command } from "@cliffy/command";
-import { join } from "@std/path";
+import { Command } from "@jsr/cliffy__command";
+import { join } from "node:path";
 import {
 	printError,
 	printHeader,
@@ -44,7 +44,7 @@ function defaultT3CachesDir(): string {
 }
 
 function defaultHomeDir(): string {
-	return Deno.env.get("HOME") ?? Deno.env.get("USERPROFILE") ?? "";
+	return process.env.HOME ?? process.env.USERPROFILE ?? "";
 }
 
 async function loadState(opts: SharedModelOptions): Promise<{
@@ -60,7 +60,7 @@ async function loadState(opts: SharedModelOptions): Promise<{
 		loaded = await readModelsConfig(dotfilesDir);
 	} catch (error) {
 		printError(error instanceof Error ? error.message : String(error));
-		Deno.exit(1);
+		process.exit(1);
 	}
 
 	const now = new Date();
@@ -163,7 +163,7 @@ export const modelsCommand = new Command()
 				const homeDir = defaultHomeDir();
 				if (!homeDir) {
 					printError("HOME is not set; cannot locate the Z.AI cache.");
-					Deno.exit(1);
+					process.exit(1);
 				}
 
 				const result = await refreshZaiUsage({ homeDir, force: true });
@@ -172,7 +172,7 @@ export const modelsCommand = new Command()
 					if (
 						result.status === "failed" || result.status === "no-credential"
 					) {
-						Deno.exit(1);
+						process.exit(1);
 					}
 					return;
 				}
@@ -195,11 +195,11 @@ export const modelsCommand = new Command()
 						break;
 					case "no-credential":
 						printWarning("No Z.AI coding-plan key found in OpenCode auth.");
-						Deno.exit(1);
+						process.exit(1);
 						break;
 					case "failed":
 						printError(result.message);
-						Deno.exit(1);
+						process.exit(1);
 				}
 			}),
 	)
@@ -230,12 +230,12 @@ export const modelsCommand = new Command()
 					);
 				} catch (error) {
 					printError(error instanceof Error ? error.message : String(error));
-					Deno.exit(1);
+					process.exit(1);
 				}
 
 				if (opts.json) {
 					console.log(JSON.stringify(resolution, null, 2));
-					if (!resolution.selected) Deno.exit(2);
+					if (!resolution.selected) process.exit(2);
 					return;
 				}
 
@@ -274,7 +274,7 @@ export const modelsCommand = new Command()
 				}
 
 				if (!resolution.selected) {
-					Deno.exit(2);
+					process.exit(2);
 				}
 			}),
 	)

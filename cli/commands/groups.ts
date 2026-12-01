@@ -5,7 +5,7 @@
  * configuration groups.
  */
 
-import { Command } from "@cliffy/command";
+import { Command } from "@jsr/cliffy__command";
 import {
 	discoverGroups,
 	loadGroupMetadata,
@@ -52,7 +52,7 @@ export const groupsCommand = new Command()
 				if (!groups.includes(group)) {
 					printError(`Unknown configuration group: ${group}`);
 					console.log(`Available groups: ${groups.join(", ")}`);
-					Deno.exit(1);
+					process.exit(1);
 				}
 
 				const meta = await loadGroupMetadata(dotfilesDir, group);
@@ -96,7 +96,7 @@ export const groupsCommand = new Command()
 
 				if (!success) {
 					printError(`Deploy failed with exit code ${code}`);
-					Deno.exit(code);
+					process.exit(code);
 				}
 
 				printSuccess(`Deployed groups: ${groups.join(", ")}`);
@@ -116,7 +116,7 @@ export const groupsCommand = new Command()
 					if (!knownGroups.includes(group)) {
 						printError(`Unknown configuration group: ${group}`);
 						console.log(`Available groups: ${knownGroups.join(", ")}`);
-						Deno.exit(1);
+						process.exit(1);
 					}
 				}
 
@@ -129,7 +129,7 @@ export const groupsCommand = new Command()
 
 				if (!success) {
 					printError(`Undeploy failed with exit code ${code}`);
-					Deno.exit(code);
+					process.exit(code);
 				}
 
 				const action = opts.hooks ? "Undeployed" : "Removed symlinks for";
@@ -149,7 +149,7 @@ export const groupsCommand = new Command()
 
 				if (!success) {
 					printError(`Status check failed with exit code ${code}`);
-					Deno.exit(code);
+					process.exit(code);
 				}
 			}),
 	);

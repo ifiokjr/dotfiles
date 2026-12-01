@@ -1,6 +1,6 @@
-export const snapshot = {};
+// Bun Snapshot v1, https://bun.sh/docs/test/snapshots
 
-snapshot[`top-level help output is stable 1`] = `
+exports[`top-level help output is stable 1`] = `
 "
 Usage:   dotfiles
 Version: 0.1.0   
@@ -42,8 +42,8 @@ Commands:
 "
 `;
 
-snapshot[`completion output is stable > bash 1`] = `
-'# bash completion for dotfiles / dot
+exports[`completion output is stable bash 1`] = `
+"# bash completion for dotfiles / dot
 # Install with:
 #   mkdir -p ~/.local/share/bash-completion/completions
 #   dot completion bash > ~/.local/share/bash-completion/completions/dot
@@ -56,73 +56,73 @@ _dotfiles_completion() {
   command="\${COMP_WORDS[1]}"
 
   if [[ COMP_CWORD -eq 1 ]]; then
-    COMPREPLY=( \$(compgen -W "setup rebuild reload doctor groups machine nix env pnpm uninstall reset self version help completion --help --version" -- "\$cur") )
+    COMPREPLY=( $(compgen -W "setup rebuild reload doctor groups machine nix env pnpm uninstall reset self version help completion --help --version" -- "$cur") )
     return 0
   fi
 
-  case "\$command" in
+  case "$command" in
     completion)
-      if [[ COMP_CWORD -eq 2 && "\$cur" != --* ]]; then
-        COMPREPLY=( \$(compgen -W "bash nushell --help" -- "\$cur") )
+      if [[ COMP_CWORD -eq 2 && "$cur" != --* ]]; then
+        COMPREPLY=( $(compgen -W "bash nushell --help" -- "$cur") )
         return 0
       fi
       ;;
     env)
-      if [[ COMP_CWORD -eq 2 && "\$cur" != --* ]]; then
-        COMPREPLY=( \$(compgen -W "doctor secrets template --help" -- "\$cur") )
+      if [[ COMP_CWORD -eq 2 && "$cur" != --* ]]; then
+        COMPREPLY=( $(compgen -W "doctor secrets template --help" -- "$cur") )
         return 0
       fi
       ;;
     groups)
-      if [[ COMP_CWORD -eq 2 && "\$cur" != --* ]]; then
-        COMPREPLY=( \$(compgen -W "list info deploy undeploy --help" -- "\$cur") )
+      if [[ COMP_CWORD -eq 2 && "$cur" != --* ]]; then
+        COMPREPLY=( $(compgen -W "list info deploy undeploy --help" -- "$cur") )
         return 0
       fi
       ;;
     machine)
-      if [[ COMP_CWORD -eq 2 && "\$cur" != --* ]]; then
-        COMPREPLY=( \$(compgen -W "config set-lite set-desktop set-always-on add-preset remove-preset regenerate --help" -- "\$cur") )
+      if [[ COMP_CWORD -eq 2 && "$cur" != --* ]]; then
+        COMPREPLY=( $(compgen -W "config set-lite set-desktop set-always-on add-preset remove-preset regenerate --help" -- "$cur") )
         return 0
       fi
       ;;
     nix)
-      if [[ COMP_CWORD -eq 2 && "\$cur" != --* ]]; then
-        COMPREPLY=( \$(compgen -W "doctor flake machine --help" -- "\$cur") )
+      if [[ COMP_CWORD -eq 2 && "$cur" != --* ]]; then
+        COMPREPLY=( $(compgen -W "doctor flake machine --help" -- "$cur") )
         return 0
       fi
       ;;
     pnpm)
-      if [[ COMP_CWORD -eq 2 && "\$cur" != --* ]]; then
-        COMPREPLY=( \$(compgen -W "sync update list status --help" -- "\$cur") )
+      if [[ COMP_CWORD -eq 2 && "$cur" != --* ]]; then
+        COMPREPLY=( $(compgen -W "sync update list status --help" -- "$cur") )
         return 0
       fi
       ;;
     self)
-      if [[ COMP_CWORD -eq 2 && "\$cur" != --* ]]; then
-        COMPREPLY=( \$(compgen -W "install --help" -- "\$cur") )
+      if [[ COMP_CWORD -eq 2 && "$cur" != --* ]]; then
+        COMPREPLY=( $(compgen -W "install --help" -- "$cur") )
         return 0
       fi
       ;;
   esac
 
-  case "\$command" in
-    completion) COMPREPLY=( \$(compgen -W "--help" -- "\$cur") ) ; return 0 ;;
-    doctor) COMPREPLY=( \$(compgen -W "--help --verify" -- "\$cur") ) ; return 0 ;;
-    rebuild) COMPREPLY=( \$(compgen -W "--help --groups --skip-check --update --brew --lite --no-lite --desktop --no-desktop --latest --force --rebuild-os --always-on --no-always-on --add-preset --remove-preset --dry-run" -- "\$cur") ) ; return 0 ;;
-    reload) COMPREPLY=( \$(compgen -W "--help --force --no-hooks --dry-run" -- "\$cur") ) ; return 0 ;;
-    self) COMPREPLY=( \$(compgen -W "--help" -- "\$cur") ) ; return 0 ;;
-    setup) COMPREPLY=( \$(compgen -W "--help" -- "\$cur") ) ; return 0 ;;
+  case "$command" in
+    completion) COMPREPLY=( $(compgen -W "--help" -- "$cur") ) ; return 0 ;;
+    doctor) COMPREPLY=( $(compgen -W "--help --verify" -- "$cur") ) ; return 0 ;;
+    rebuild) COMPREPLY=( $(compgen -W "--help --groups --skip-check --update --brew --lite --no-lite --desktop --no-desktop --latest --force --rebuild-os --always-on --no-always-on --add-preset --remove-preset --dry-run" -- "$cur") ) ; return 0 ;;
+    reload) COMPREPLY=( $(compgen -W "--help --force --no-hooks --dry-run" -- "$cur") ) ; return 0 ;;
+    self) COMPREPLY=( $(compgen -W "--help" -- "$cur") ) ; return 0 ;;
+    setup) COMPREPLY=( $(compgen -W "--help" -- "$cur") ) ; return 0 ;;
   esac
 }
 
 complete -F _dotfiles_completion dot
 complete -F _dotfiles_completion dotfiles
 
-'
+"
 `;
 
-snapshot[`completion output is stable > nushell 1`] = `
-'# Nushell completions for dotfiles / dot
+exports[`completion output is stable nushell 1`] = `
+"# Nushell completions for dotfiles / dot
 # Install with:
 #   mkdir ~/.config/nushell/completions
 #   dot completion nushell | save -f ~/.config/nushell/completions/dot-completions.nu
@@ -183,10 +183,10 @@ export extern "dot self install" [
   --bin-dir: string
 ]
 
-'
+"
 `;
 
-snapshot[`version output is stable 1`] = `
+exports[`version output is stable 1`] = `
 "dotfiles v0.1.0
 Platform: <platform>
 Repo:     <repo>
@@ -195,7 +195,7 @@ Nix:      <nix>
 "
 `;
 
-snapshot[`safe command outputs are stable > groups list 1`] = `
+exports[`safe command outputs are stable groups list 1`] = `
 "
 ==> Available configuration groups
   agents         AI agent configurations and shared skills/extensions. Manages ~/.config/agents/, ~/.config/opencode/, ~/.agents/ (skills, extensions), and the global AGENTS.md symlinked across every supported harness.
@@ -223,7 +223,7 @@ snapshot[`safe command outputs are stable > groups list 1`] = `
 "
 `;
 
-snapshot[`safe command outputs are stable > groups info 1`] = `
+exports[`safe command outputs are stable groups info 1`] = `
 "
 ==> Group: bash
   Description: Bash shell configuration and interactive shell defaults.
@@ -234,7 +234,7 @@ snapshot[`safe command outputs are stable > groups info 1`] = `
 "
 `;
 
-snapshot[`safe command outputs are stable > setup dry run 1`] = `
+exports[`safe command outputs are stable setup dry run 1`] = `
 "Running: <repo>/setup --preset ci --skip-nix --dry-run --no-confirm
 
 ╔════════════════════════════════════════╗
@@ -262,7 +262,7 @@ snapshot[`safe command outputs are stable > setup dry run 1`] = `
 "
 `;
 
-snapshot[`invalid rebuild flag combinations fail 1`] = `
+exports[`invalid rebuild flag combinations fail 1`] = `
 "✗ --force requires --latest
 "
 `;

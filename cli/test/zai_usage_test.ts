@@ -1,5 +1,7 @@
-import { assertEquals, assertStringIncludes } from "@std/assert";
-import { join } from "@std/path";
+import { expect, test } from "bun:test";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
 	parseZaiQuota,
 	refreshZaiUsage,
@@ -49,25 +51,28 @@ function jsonResponse(body: unknown, status = 200): Response {
 async function withTempHome(
 	run: (homeDir: string) => Promise<void>,
 ): Promise<void> {
-	const homeDir = await Deno.makeTempDir({ prefix: "zai-home-" });
-	const previous = Deno.env.get("ZAI_CODING_PLAN_API_KEY");
-	Deno.env.delete("ZAI_CODING_PLAN_API_KEY");
+	const homeDir = await mkdtemp(join(tmpdir(), "zai-home-"));
+	const previous = process.env.ZAI_CODING_PLAN_API_KEY;
+	delete process.env.ZAI_CODING_PLAN_API_KEY;
 	try {
 		await run(homeDir);
 	} finally {
 		if (previous !== undefined) {
-			Deno.env.set("ZAI_CODING_PLAN_API_KEY", previous);
+			process.env.ZAI_CODING_PLAN_API_KEY = previous;
+		} else {
+			delete process.env.ZAI_CODING_PLAN_API_KEY;
 		}
-		await Deno.remove(homeDir, { recursive: true });
+		await rm(homeDir, { recursive: true, force: true });
 	}
 }
 
 async function writeAuth(homeDir: string, key: string): Promise<void> {
 	const dir = join(homeDir, ".local", "share", "opencode");
-	await Deno.mkdir(dir, { recursive: true });
-	await Deno.writeTextFile(
+	await mkdir(dir, { recursive: true });
+	await writeFile(
 		join(dir, "auth.json"),
 		JSON.stringify({ "zai-coding-plan": { type: "api", key } }),
+		"utf8",
 	);
 }
 
@@ -90,27 +95,27 @@ function windowIdsFromUnknown(value: unknown): string[] {
 	});
 }
 
-Deno.test("parseZaiQuota maps the 5-hour and weekly credit windows", () => {
+test("parseZaiQuota maps the 5-hour and weekly credit windows", () => {
 	const quota = parseZaiQuota(QUOTA_PAYLOAD);
 
-	assertEquals(quota.planLevel, "max");
-	assertEquals(windowIds(quota.windows), ["zai_5h", "zai_weekly"]);
+	expect(quota.planLevel).toBe("max");
+	expect(windowIds(quota.windows)).toEqual(["zai_5h", "zai_weekly"]);
 
 	const [fiveHour, weekly] = quota.windows;
-	assertEquals(fiveHour.kind, "session");
-	assertEquals(fiveHour.label, "Z.AI · 5-hour");
-	assertEquals(fiveHour.usedPercent, 1);
-	assertEquals(fiveHour.windowDurationMins, 300);
-	assertEquals(fiveHour.resetsAt, "2026-11-19T20:01:11.999Z");
-	assertEquals(fiveHour.providerIds, ["zai-coding-plan"]);
+	expect(fiveHour.kind).toBe("session");
+	expect(fiveHour.label).toBe("Z.AI · 5-hour");
+	expect(fiveHour.usedPercent).toBe(1);
+	expect(fiveHour.windowDurationMins).toBe(300);
+	expect(fiveHour.resetsAt).toBe("2026-11-19T20:01:11.999Z");
+	expect(fiveHour.providerIds).toEqual(["zai-coding-plan"]);
 
-	assertEquals(weekly.kind, "weekly");
-	assertEquals(weekly.usedPercent, 4);
-	assertEquals(weekly.windowDurationMins, 10_080);
-	assertEquals(weekly.resetsAt, "2026-11-25T17:25:30.984Z");
+	expect(weekly.kind).toBe("weekly");
+	expect(weekly.usedPercent).toBe(4);
+	expect(weekly.windowDurationMins).toBe(10_080);
+	expect(weekly.resetsAt).toBe("2026-11-25T17:25:30.984Z");
 });
 
-Deno.test("parseZaiQuota computes percentages and ignores unusable limits", () => {
+test("parseZaiQuota computes percentages and ignores unusable limits", () => {
 	const quota = parseZaiQuota({
 		data: {
 			limits: [
@@ -124,18 +129,18 @@ Deno.test("parseZaiQuota computes percentages and ignores unusable limits", () =
 		},
 	});
 
-	assertEquals(quota.planLevel, null);
-	assertEquals(windowIds(quota.windows), ["zai_5h", "zai_weekly"]);
-	assertEquals(quota.windows[0].usedPercent, 25);
-	assertEquals(quota.windows[1].usedPercent, 4.5);
-	assertEquals(quota.windows[0].resetsAt, undefined);
+	expect(quota.planLevel).toBeNull();
+	expect(windowIds(quota.windows)).toEqual(["zai_5h", "zai_weekly"]);
+	expect(quota.windows[0].usedPercent).toBe(25);
+	expect(quota.windows[1].usedPercent).toBe(4.5);
+	expect(quota.windows[0].resetsAt).toBeUndefined();
 
 	// Legacy plans report only the 5-hour token percentage.
 	const legacy = parseZaiQuota({
 		data: { limits: [{ type: "TOKENS_LIMIT", percentage: 12 }] },
 	});
-	assertEquals(windowIds(legacy.windows), ["zai_5h"]);
-	assertEquals(legacy.windows[0].usedPercent, 12);
+	expect(windowIds(legacy.windows)).toEqual(["zai_5h"]);
+	expect(legacy.windows[0].usedPercent).toBe(12);
 
 	// Values are clamped, and a missing total cannot produce a percentage.
 	const clamped = parseZaiQuota({
@@ -146,25 +151,25 @@ Deno.test("parseZaiQuota computes percentages and ignores unusable limits", () =
 			],
 		},
 	});
-	assertEquals(clamped.windows[0].usedPercent, 100);
-	assertEquals(clamped.windows.length, 1);
+	expect(clamped.windows[0].usedPercent).toBe(100);
+	expect(clamped.windows.length).toBe(1);
 
-	assertEquals(parseZaiQuota(null), { planLevel: null, windows: [] });
-	assertEquals(parseZaiQuota({ data: "nope" }), {
+	expect(parseZaiQuota(null)).toEqual({ planLevel: null, windows: [] });
+	expect(parseZaiQuota({ data: "nope" })).toEqual({
 		planLevel: null,
 		windows: [],
 	});
-	assertEquals(parseZaiQuota({ data: { level: "  ", limits: [] } }), {
+	expect(parseZaiQuota({ data: { level: "  ", limits: [] } })).toEqual({
 		planLevel: null,
 		windows: [],
 	});
 });
 
-Deno.test("refreshZaiUsage writes the cache and honours the TTL", async () => {
+test("refreshZaiUsage writes the cache and honours the TTL", async () => {
 	await withTempHome(async (homeDir) => {
 		await writeAuth(homeDir, "test-key");
 		let calls = 0;
-		const fetchImpl: typeof fetch = () => {
+		const fetchImpl = () => {
 			calls += 1;
 			return Promise.resolve(jsonResponse(QUOTA_PAYLOAD));
 		};
@@ -175,20 +180,17 @@ Deno.test("refreshZaiUsage writes the cache and honours the TTL", async () => {
 			now: NOW,
 			fetchImpl,
 		});
-		assertEquals(written.status, "written");
-		assertEquals(calls, 1);
-		assertEquals(
-			written.status === "written" ? written.planLevel : null,
-			"max",
-		);
+		expect(written.status).toBe("written");
+		expect(calls).toBe(1);
+		expect(written.status === "written" ? written.planLevel : null).toBe("max");
 
-		const cache: unknown = JSON.parse(await Deno.readTextFile(cachePath));
+		const cache: unknown = JSON.parse(await readFile(cachePath, "utf8"));
 		const record = asRecord(cache);
-		assertEquals(record.instanceId, "opencode");
-		assertEquals(record.planLevel, "max");
+		expect(record.instanceId).toBe("opencode");
+		expect(record.planLevel).toBe("max");
 		const usage = asRecord(record.usageLimits);
-		assertEquals(usage.checkedAt, NOW.toISOString());
-		assertEquals(windowIdsFromUnknown(usage.windows), [
+		expect(usage.checkedAt).toBe(NOW.toISOString());
+		expect(windowIdsFromUnknown(usage.windows)).toEqual([
 			"zai_5h",
 			"zai_weekly",
 		]);
@@ -198,8 +200,8 @@ Deno.test("refreshZaiUsage writes the cache and honours the TTL", async () => {
 			now: new Date(NOW.getTime() + 60_000),
 			fetchImpl,
 		});
-		assertEquals(fresh.status, "fresh");
-		assertEquals(calls, 1);
+		expect(fresh.status).toBe("fresh");
+		expect(calls).toBe(1);
 
 		const forced = await refreshZaiUsage({
 			homeDir,
@@ -207,46 +209,46 @@ Deno.test("refreshZaiUsage writes the cache and honours the TTL", async () => {
 			force: true,
 			fetchImpl,
 		});
-		assertEquals(forced.status, "written");
-		assertEquals(calls, 2);
+		expect(forced.status).toBe("written");
+		expect(calls).toBe(2);
 	});
 });
 
-Deno.test("refreshZaiUsage uses the env override and reports missing credentials", async () => {
+test("refreshZaiUsage uses the env override and reports missing credentials", async () => {
 	await withTempHome(async (homeDir) => {
 		const missing = await refreshZaiUsage({
 			homeDir,
 			now: NOW,
 			fetchImpl: () => Promise.reject(new Error("must not fetch")),
 		});
-		assertEquals(missing.status, "no-credential");
+		expect(missing.status).toBe("no-credential");
 
 		// OAuth credentials carry no coding-plan key, so they are not usable here.
 		const authDir = join(homeDir, ".local", "share", "opencode");
-		await Deno.mkdir(authDir, { recursive: true });
-		await Deno.writeTextFile(
+		await mkdir(authDir, { recursive: true });
+		await writeFile(
 			join(authDir, "auth.json"),
 			JSON.stringify({ "zai-coding-plan": { type: "oauth", access: "x" } }),
+			"utf8",
 		);
-		assertEquals(
-			(await refreshZaiUsage({ homeDir, now: NOW })).status,
+		expect((await refreshZaiUsage({ homeDir, now: NOW })).status).toBe(
 			"no-credential",
 		);
 
-		Deno.env.set("ZAI_CODING_PLAN_API_KEY", "env-key");
+		process.env.ZAI_CODING_PLAN_API_KEY = "env-key";
 		let authorization: string | null = null;
-		const fetchImpl: typeof fetch = (_input, init) => {
+		const fetchImpl = (_input: string | URL | Request, init?: RequestInit) => {
 			const headers = new Headers(init?.headers);
 			authorization = headers.get("Authorization");
 			return Promise.resolve(jsonResponse(QUOTA_PAYLOAD));
 		};
 		const written = await refreshZaiUsage({ homeDir, now: NOW, fetchImpl });
-		assertEquals(written.status, "written");
-		assertEquals(authorization, "env-key");
+		expect(written.status).toBe("written");
+		expect<string | null>(authorization).toBe("env-key");
 	});
 });
 
-Deno.test("refreshZaiUsage preserves the previous cache when a refresh fails", async () => {
+test("refreshZaiUsage preserves the previous cache when a refresh fails", async () => {
 	await withTempHome(async (homeDir) => {
 		await writeAuth(homeDir, "test-key");
 		const cachePath = join(homeDir, ZAI_USAGE_RELATIVE);
@@ -255,7 +257,7 @@ Deno.test("refreshZaiUsage preserves the previous cache when a refresh fails", a
 			now: NOW,
 			fetchImpl: () => Promise.resolve(jsonResponse(QUOTA_PAYLOAD)),
 		});
-		const before = await Deno.readTextFile(cachePath);
+		const before = await readFile(cachePath, "utf8");
 
 		const failed: Array<
 			(input: string | URL | Request, init?: RequestInit) => Promise<Response>
@@ -272,30 +274,30 @@ Deno.test("refreshZaiUsage preserves the previous cache when a refresh fails", a
 				force: true,
 				fetchImpl,
 			});
-			assertEquals(result.status, "failed");
+			expect(result.status).toBe("failed");
 			if (result.status === "failed") {
-				assertStringIncludes(result.message, "Z.AI");
-				assertEquals(result.message.includes("test-key"), false);
+				expect(result.message).toContain("Z.AI");
+				expect(result.message.includes("test-key")).toBe(false);
 			}
-			assertEquals(await Deno.readTextFile(cachePath), before);
+			expect(await readFile(cachePath, "utf8")).toBe(before);
 		}
 	});
 });
 
-Deno.test("refreshZaiUsage repairs a corrupt cache instead of trusting it", async () => {
+test("refreshZaiUsage repairs a corrupt cache instead of trusting it", async () => {
 	await withTempHome(async (homeDir) => {
 		await writeAuth(homeDir, "test-key");
 		const cachePath = join(homeDir, ZAI_USAGE_RELATIVE);
-		await Deno.mkdir(join(homeDir, ".config", "agents", "usage"), {
+		await mkdir(join(homeDir, ".config", "agents", "usage"), {
 			recursive: true,
 		});
-		await Deno.writeTextFile(cachePath, "{ not json");
+		await writeFile(cachePath, "{ not json", "utf8");
 
 		const result = await refreshZaiUsage({
 			homeDir,
 			now: NOW,
 			fetchImpl: () => Promise.resolve(jsonResponse(QUOTA_PAYLOAD)),
 		});
-		assertEquals(result.status, "written");
+		expect(result.status).toBe("written");
 	});
 });

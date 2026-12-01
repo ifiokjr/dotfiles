@@ -20,7 +20,7 @@
  * that the git-workflow skill already handles at PR time.
  */
 
-import { Command } from "@cliffy/command";
+import { Command } from "@jsr/cliffy__command";
 import {
 	commandExists,
 	printError,
@@ -50,7 +50,7 @@ interface WorktreesOptions {
 
 /** Worktrees owned by `dotfiles clean --only sessions`, never this command. */
 const piWorktreeRoot = () =>
-	`${Deno.env.get("HOME") ?? "/tmp"}/.pi/agent/worktrees`;
+	`${process.env.HOME ?? "/tmp"}/.pi/agent/worktrees`;
 
 const isInside = (path: string, dir: string) =>
 	path === dir || path.startsWith(`${dir}/`);
@@ -181,7 +181,7 @@ export const worktreesCommand = new Command()
 
 		const { stale, active, prunable } = await findStaleWorktrees(
 			await discoverWorktrees(root),
-			Deno.cwd(),
+			process.cwd(),
 			days,
 		);
 

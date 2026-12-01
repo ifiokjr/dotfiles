@@ -2,7 +2,7 @@
  * `dotfiles completion` — Generate shell completion providers.
  */
 
-import { Command } from "@cliffy/command";
+import { Command } from "@jsr/cliffy__command";
 
 const commands = [
 	"setup",
@@ -81,7 +81,7 @@ export const completionCommand = new Command()
 				break;
 			default:
 				console.error("Supported shells: bash, nushell");
-				Deno.exit(1);
+				process.exit(1);
 		}
 	});
 

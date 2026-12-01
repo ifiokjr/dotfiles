@@ -2,7 +2,7 @@
  * `dotfiles reset` — Uninstall + re-setup from scratch
  */
 
-import { Command } from "@cliffy/command";
+import { Command } from "@jsr/cliffy__command";
 import { printError, resolveDotfilesDir, runCommand } from "../lib/config.ts";
 
 export const resetCommand = new Command()
@@ -21,6 +21,6 @@ export const resetCommand = new Command()
 
 		if (!success) {
 			printError(`Reset failed (exit code ${code})`);
-			Deno.exit(code);
+			process.exit(code);
 		}
 	});

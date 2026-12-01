@@ -1,6 +1,10 @@
-# Compiled binary
+# Compiled binary and temporary build artifacts
 dotfiles
+.dotfiles.tmp-*
+.*.bun-build
+*.bun-build
 
-# Deno
-.deno/
+# Dependencies and test artifacts
+node_modules/
 coverage/
+.deno/

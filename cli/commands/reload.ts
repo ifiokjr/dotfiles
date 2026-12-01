@@ -10,7 +10,8 @@
  * then late groups (nushell, helix).
  */
 
-import { Command } from "@cliffy/command";
+import { Command } from "@jsr/cliffy__command";
+import { stat } from "node:fs/promises";
 import {
 	commandExists,
 	compiledDotCliBinary,
@@ -108,17 +109,17 @@ export const reloadCommand = new Command()
 
 		// Verify tuckr dotfiles location exists
 		try {
-			await Deno.stat(tuckrDir);
+			await stat(tuckrDir);
 		} catch {
 			printError(`Tuckr dotfiles location not found: ${tuckrDir}`);
 			printWarning("Run setup-tuckr-symlink.sh first.");
-			Deno.exit(1);
+			process.exit(1);
 		}
 
 		// Check that tuckr is available
 		if (!(await commandExists("tuckr"))) {
 			printError("tuckr is not installed or not on PATH");
-			Deno.exit(1);
+			process.exit(1);
 		}
 
 		// Discover and filter groups
@@ -142,7 +143,7 @@ export const reloadCommand = new Command()
 				console.log(
 					`Available groups: ${platformGroups.join(", ")}`,
 				);
-				Deno.exit(1);
+				process.exit(1);
 			})()
 			: platformGroups;
 

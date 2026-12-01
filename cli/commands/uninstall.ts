@@ -2,7 +2,7 @@
  * `dotfiles uninstall` — Full uninstall
  */
 
-import { Command } from "@cliffy/command";
+import { Command } from "@jsr/cliffy__command";
 import { printError, resolveDotfilesDir, runCommand } from "../lib/config.ts";
 
 export const uninstallCommand = new Command()
@@ -24,6 +24,6 @@ export const uninstallCommand = new Command()
 
 		if (!success) {
 			printError(`Uninstall failed (exit code ${code})`);
-			Deno.exit(code);
+			process.exit(code);
 		}
 	});

@@ -1,0 +1,10 @@
+[install.scopes]
+"@jsr" = "https://npm.jsr.io"
+
+[test]
+coveragePathIgnorePatterns = [
+	"commands/**",
+	"test/**",
+	"scripts/**",
+	"main.ts",
+]

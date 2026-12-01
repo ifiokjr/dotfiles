@@ -5,8 +5,9 @@
  * users can inspect and evolve the logic through the CLI codebase.
  */
 
-import { Command } from "@cliffy/command";
-import { dirname, join } from "@std/path";
+import { Command } from "@jsr/cliffy__command";
+import { mkdir, stat } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import {
 	commandExists,
 	detectPlatform,
@@ -47,15 +48,20 @@ async function runQuiet(
 	args: string[] = [],
 ): Promise<QuietCommandResult> {
 	try {
-		const { stdout, success } = await new Deno.Command(command, {
-			args,
-			stdout: "piped",
-			stderr: "null",
-		}).output();
+		const proc = Bun.spawn([command, ...args], {
+			env: { ...process.env },
+			stdin: "ignore",
+			stdout: "pipe",
+			stderr: "ignore",
+		});
+		const [code, stdout] = await Promise.all([
+			proc.exited,
+			new Response(proc.stdout).text(),
+		]);
 
 		return {
-			stdout: new TextDecoder().decode(stdout),
-			success,
+			stdout,
+			success: code === 0,
 		};
 	} catch {
 		return { stdout: "", success: false };
@@ -218,7 +224,7 @@ async function checkDiskSpace(
 
 /** Warn when GitHub API/downloads may be rate-limited. */
 function checkGitHubToken(state: DoctorState): void {
-	if (Deno.env.get("GITHUB_TOKEN")) {
+	if (process.env.GITHUB_TOKEN) {
 		printSuccess("GITHUB_TOKEN is set");
 
 		return;
@@ -260,7 +266,7 @@ async function checkWritableDirectory(
 	state: DoctorState,
 ): Promise<void> {
 	try {
-		await Deno.mkdir(path, { recursive: true });
+		await mkdir(path, { recursive: true });
 		printSuccess(`${label} is writable: ${path}`);
 	} catch {
 		printError(`Cannot write to ${label.toLowerCase()}: ${path}`);
@@ -319,7 +325,7 @@ async function checkLoginShell(
 	platform: Platform,
 	state: DoctorState,
 ): Promise<void> {
-	const user = Deno.env.get("USER") ?? "";
+	const user = process.env.USER ?? "";
 
 	if (user === "") {
 		printInfo(
@@ -351,7 +357,7 @@ async function checkLoginShell(
 	}
 
 	try {
-		await Deno.stat(shell);
+		await stat(shell);
 	} catch {
 		printError(`Login shell points to a missing binary: ${shell}`);
 		printInfo(
@@ -376,7 +382,7 @@ function printDoctorSummary(state: DoctorState): void {
 		printError(
 			`Doctor found ${state.problems} ${issueText} and ${state.warnings} ${warningText}`,
 		);
-		Deno.exit(1);
+		process.exit(1);
 	}
 
 	if (state.warnings > 0) {
@@ -401,7 +407,7 @@ export const doctorCommand = new Command()
 	.description("Run preflight checks without changing the machine")
 	.action(async () => {
 		const dotfilesDir = await resolveDotfilesDir();
-		const homeDir = Deno.env.get("HOME") ?? "~";
+		const homeDir = process.env.HOME ?? "~";
 		const platform = detectPlatform();
 		const state: DoctorState = { problems: 0, warnings: 0 };
 		const context: DoctorContext = { dotfilesDir, homeDir, platform };

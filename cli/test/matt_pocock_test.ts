@@ -1,6 +1,16 @@
-import { assertEquals, assertRejects } from "@std/assert";
-import { exists } from "@std/fs";
-import { join } from "@std/path";
+import { expect, test } from "bun:test";
+import {
+	mkdir,
+	mkdtemp,
+	readFile,
+	rm,
+	symlink,
+	unlink,
+	writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { exists } from "../lib/fs.ts";
 import {
 	installMattPocockSkillsFromCheckout,
 	MATT_POCOCK_SKILLS,
@@ -10,8 +20,8 @@ import {
 
 const TEST_SHA = "0123456789abcdef0123456789abcdef01234567";
 
-Deno.test("Matt Pocock sync replaces the managed skill set and records its source", async () => {
-	const tempDir = await Deno.makeTempDir({ prefix: "matt-pocock-test-" });
+test("Matt Pocock sync replaces the managed skill set and records its source", async () => {
+	const tempDir = await mkdtemp(join(tmpdir(), "matt-pocock-test-"));
 	const checkoutDir = join(tempDir, "checkout");
 	const dotfilesDir = join(tempDir, "dotfiles");
 	const managedRoot = join(
@@ -25,16 +35,17 @@ Deno.test("Matt Pocock sync replaces the managed skill set and records its sourc
 	try {
 		for (const skill of MATT_POCOCK_SOURCE.skills) {
 			const source = join(checkoutDir, skill.sourcePath);
-			await Deno.mkdir(source, { recursive: true });
-			await Deno.writeTextFile(
+			await mkdir(source, { recursive: true });
+			await writeFile(
 				join(source, "SKILL.md"),
 				`---\nname: ${skill.name}\ndescription: test\n---\n`,
+				"utf8",
 			);
 		}
 
 		const oldSkill = join(managedRoot, MATT_POCOCK_SKILLS[0]);
-		await Deno.mkdir(oldSkill, { recursive: true });
-		await Deno.writeTextFile(join(oldSkill, "stale.md"), "remove me");
+		await mkdir(oldSkill, { recursive: true });
+		await writeFile(join(oldSkill, "stale.md"), "remove me", "utf8");
 
 		await installMattPocockSkillsFromCheckout(
 			checkoutDir,
@@ -43,27 +54,27 @@ Deno.test("Matt Pocock sync replaces the managed skill set and records its sourc
 		);
 
 		for (const skill of MATT_POCOCK_SKILLS) {
-			assertEquals(
+			expect(
 				await exists(join(managedRoot, skill, "SKILL.md"), { isFile: true }),
-				true,
-			);
+			).toBe(true);
 		}
-		assertEquals(await exists(join(oldSkill, "stale.md")), false);
+		expect(await exists(join(oldSkill, "stale.md"))).toBe(false);
 
 		const manifest = JSON.parse(
-			await Deno.readTextFile(
+			await readFile(
 				join(managedRoot, ".matt-pocock-source.json"),
+				"utf8",
 			),
 		) as { resolvedSha: string; skills: string[] };
-		assertEquals(manifest.resolvedSha, TEST_SHA);
-		assertEquals(manifest.skills, [...MATT_POCOCK_SKILLS]);
+		expect(manifest.resolvedSha).toBe(TEST_SHA);
+		expect(manifest.skills).toEqual([...MATT_POCOCK_SKILLS]);
 	} finally {
-		await Deno.remove(tempDir, { recursive: true });
+		await rm(tempDir, { recursive: true, force: true });
 	}
 });
 
-Deno.test("Matt Pocock sync rejects an incomplete checkout before changing skills", async () => {
-	const tempDir = await Deno.makeTempDir({ prefix: "matt-pocock-test-" });
+test("Matt Pocock sync rejects an incomplete checkout before changing skills", async () => {
+	const tempDir = await mkdtemp(join(tmpdir(), "matt-pocock-test-"));
 	const checkoutDir = join(tempDir, "checkout");
 	const dotfilesDir = join(tempDir, "dotfiles");
 	const sentinel = join(
@@ -77,28 +88,25 @@ Deno.test("Matt Pocock sync rejects an incomplete checkout before changing skill
 	);
 
 	try {
-		await Deno.mkdir(checkoutDir, { recursive: true });
-		await Deno.mkdir(join(sentinel, ".."), { recursive: true });
-		await Deno.writeTextFile(sentinel, "keep me");
+		await mkdir(checkoutDir, { recursive: true });
+		await mkdir(join(sentinel, ".."), { recursive: true });
+		await writeFile(sentinel, "keep me", "utf8");
 
-		await assertRejects(
-			() =>
-				installMattPocockSkillsFromCheckout(
-					checkoutDir,
-					dotfilesDir,
-					TEST_SHA,
-				),
-			Error,
-			"missing SKILL.md",
-		);
-		assertEquals(await Deno.readTextFile(sentinel), "keep me");
+		await expect(
+			installMattPocockSkillsFromCheckout(
+				checkoutDir,
+				dotfilesDir,
+				TEST_SHA,
+			),
+		).rejects.toThrow("missing SKILL.md");
+		expect(await readFile(sentinel, "utf8")).toBe("keep me");
 	} finally {
-		await Deno.remove(tempDir, { recursive: true });
+		await rm(tempDir, { recursive: true, force: true });
 	}
 });
 
-Deno.test("Matt Pocock deployment verification follows shared directory symlinks", async () => {
-	const tempDir = await Deno.makeTempDir({ prefix: "matt-pocock-test-" });
+test("Matt Pocock deployment verification follows shared directory symlinks", async () => {
+	const tempDir = await mkdtemp(join(tmpdir(), "matt-pocock-test-"));
 	const dotfilesDir = join(tempDir, "dotfiles");
 	const homeDir = join(tempDir, "home");
 	const managedRoot = join(
@@ -112,30 +120,26 @@ Deno.test("Matt Pocock deployment verification follows shared directory symlinks
 	const piRoot = join(homeDir, ".pi", "agent", "skills");
 
 	try {
-		await Deno.mkdir(deployedRoot, { recursive: true });
-		await Deno.mkdir(piRoot, { recursive: true });
+		await mkdir(deployedRoot, { recursive: true });
+		await mkdir(piRoot, { recursive: true });
 		for (const skill of MATT_POCOCK_SKILLS) {
 			const source = join(managedRoot, skill);
-			await Deno.mkdir(source, { recursive: true });
-			await Deno.writeTextFile(join(source, "SKILL.md"), skill);
+			await mkdir(source, { recursive: true });
+			await writeFile(join(source, "SKILL.md"), skill, "utf8");
 			for (const root of [deployedRoot, piRoot]) {
-				await Deno.symlink(source, join(root, skill), {
-					type: "dir",
-				});
+				await symlink(source, join(root, skill), "dir");
 			}
 		}
 
-		assertEquals(
-			await verifyMattPocockSkillDeployment(dotfilesDir, homeDir),
+		expect(await verifyMattPocockSkillDeployment(dotfilesDir, homeDir)).toEqual(
 			[],
 		);
 
-		await Deno.remove(join(deployedRoot, MATT_POCOCK_SKILLS[0]));
-		assertEquals(
-			await verifyMattPocockSkillDeployment(dotfilesDir, homeDir),
+		await unlink(join(deployedRoot, MATT_POCOCK_SKILLS[0]));
+		expect(await verifyMattPocockSkillDeployment(dotfilesDir, homeDir)).toEqual(
 			[`${MATT_POCOCK_SKILLS[0]}/SKILL.md: missing`],
 		);
 	} finally {
-		await Deno.remove(tempDir, { recursive: true });
+		await rm(tempDir, { recursive: true, force: true });
 	}
 });
