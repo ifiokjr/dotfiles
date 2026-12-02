@@ -175,7 +175,6 @@ in
         "android-ndk"
         "android-studio"
         "antigravity" # Google Antigravity agent orchestration app
-        "antigravity-cli" # Antigravity terminal harness, installed as `agy`
         "cursor"
         "db-browser-for-sqlite"
         "dbeaver-community"
@@ -226,8 +225,7 @@ in
         # skipping GUI-heavy personal apps, not about limiting what a fleet
         # machine can run. `lib.unique` collapses the overlap with the lite and
         # full lists above. Claude Code's `claude` CLI comes from the pnpm group.
-        "antigravity" # Google Antigravity agent orchestration app
-        "antigravity-cli" # Antigravity terminal harness, installed as `agy`
+        "antigravity" # Google Antigravity agent orchestration app; the agy CLI comes from ifiokjr/nixpkgs
         "claude" # Claude desktop app; the claude CLI comes from the pnpm group
         "cursor" # Cursor editor; the cask also links its `cursor` CLI into /opt/homebrew/bin
         "opencode-desktop" # OpenCode desktop app; the opencode CLI comes from the pnpm group

@@ -212,6 +212,7 @@ in
 
       # Custom packages from ifiokjr/nixpkgs
       extra.cargo-clean-all
+      extra.antigravity-cli # Google Antigravity CLI (`agy`)
       extra.cargo-interactive-update
       extra.deno
       extra.mbx
