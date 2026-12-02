@@ -424,6 +424,19 @@ in
     fi
   '';
 
+  # Bun is managed by Nix (via home.packages). A leftover ~/.bun/bin/bun from
+  # the upstream curl installer shadows Nix's Bun on PATH and can predate the
+  # repo's bun.lock format, breaking `dot` self-compilation on machines with an
+  # older `dot` binary. Remove any unmanaged ~/.bun/bin/bun (and bunx) during
+  # activation so every machine stays on the Nix-managed Bun.
+  home.activation.removeStaleUserBun = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
+    if [ -e "$HOME/.bun/bin/bun" ] || [ -L "$HOME/.bun/bin/bun" ]; then
+      echo "==> Removing unmanaged $HOME/.bun/bin/bun (Bun is managed by Nix)..."
+      rm -f "$HOME/.bun/bin/bun" "$HOME/.bun/bin/bunx"
+      rmdir "$HOME/.bun/bin" 2>/dev/null || true
+    fi
+  '';
+
   # Install a sudoers drop-in granting the primary user passwordless sudo on
   # unattended Linux machines (`unattendedSudo = true` in machine.nix), so
   # `ssh <host> 'dot rebuild --latest'` works without a TTY — the Linux mirror
