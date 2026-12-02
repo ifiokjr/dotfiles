@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# colab - run Google's official Colab CLI (googlecolab/google-colab-cli) at a
+# pinned version, without a separate install step.
+#
+# `uvx` resolves the package into uv's cache on first use and reuses it after.
+# The version pin fixes the CLI itself, and `--exclude-newer` freezes its
+# dependency resolution to packages published on or before that date, so a
+# later upload to PyPI cannot change what this command runs. Bump both values
+# together, and choose a date at least a week in the past.
+set -euo pipefail
+
+COLAB_CLI_VERSION="0.8.0"
+COLAB_CLI_EXCLUDE_NEWER="2026-11-18"
+
+if ! command -v uvx >/dev/null 2>&1; then
+	echo "colab: uvx is not on PATH; install uv through the nix group (dot rebuild)." >&2
+	exit 127
+fi
+
+exec uvx --quiet \
+	--exclude-newer "$COLAB_CLI_EXCLUDE_NEWER" \
+	--from "google-colab-cli==$COLAB_CLI_VERSION" \
+	colab "$@"

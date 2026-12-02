@@ -10,6 +10,7 @@ Current dotfiles-managed skills:
 
 - `agent-desktop`: Path: `Configs/agents/.agents/skills/agent-desktop/SKILL.md`
 - `browse`: Path: `Configs/agents/.agents/skills/browse/SKILL.md`
+- `colab-finetune`: Path: `Configs/agents/.agents/skills/colab-finetune/SKILL.md`
 - `computer-use`: Path: `Configs/agents/.agents/skills/computer-use/SKILL.md`
 - `devenv`: Path: `Configs/agents/.agents/skills/devenv/SKILL.md`
 - `dotfiles`: Path: `Configs/agents/.agents/skills/dotfiles/SKILL.md`
@@ -65,6 +66,8 @@ The locally authored `github` skill is an inventory of recent GitHub features, l
 The managed `computer-use` skill is a small bridge to the client under `~/.codex/computer-use`. Codex updates that app bundle with the installed Codex version, so every configured harness uses the current client without storing the signed macOS application in git. The first `agents` setup preserves an older Codex-exported copy as `~/.agents/computer-use-codex-export` before Tuckr installs the bridge. The first `agents` setup likewise preserves an older `skills add -g` copy of monochange as `~/.agents/monochange-skills-cli-export` before Tuckr installs the managed skill.
 
 The locally authored `browse` skill bridges to the `browse` MCP server, which drives the user's real Chromium browser through the browse extension and a local relay: the tabs keep the user's cookies, sessions, and extensions, and the user can watch or take over. The `pnpm` group pins `@opencode/browse@0.0.16`, and both OpenCode configs register `browse mcp`. The skill covers named sessions and domain allowlists, Playwright `execute`, handoffs for logins and 2FA, site secrets, pairing, and the environment switches that must stay off. The extension is installed from the Chrome Web Store and pairs with a one-time code; `browse status` and `browse doctor` report the relay, extension, and protocol compatibility. Path: `Configs/agents/.agents/skills/browse/SKILL.md`.
+
+The locally authored `colab-finetune` skill trains LoRA adapters for small open models on Colab GPUs, spending the compute units in a Google AI or Colab plan. It drives Google's official Colab CLI through the `colab` wrapper in the `scripts` group (`Configs/scripts/.local/bin/colab`), which runs `google-colab-cli` at a pinned version and dependency cut-off date through `uvx`. `scripts/finetune.sh` runs a whole job and always stops its session; `scripts/train_lora.py` refuses a model that cannot fit on one GPU with 80 GB of memory, and `scripts/test_train_lora.py` covers its data, scoring and sizing logic. The first sign-in needs the user in a browser. Path: `Configs/agents/.agents/skills/colab-finetune/SKILL.md`.
 
 The locally authored `agent-desktop` skill is the computer-use path for OpenCode, ZCode, and Pi. It targets the `agent-desktop` CLI installed by the `pnpm` group, loads the binary's version-matched guides, and keeps the accessibility snapshot, ref, and verify loop. Codex and Claude Code keep their own computer-use implementations: the skill directory carries a `.harness-exclusions` file naming `codex` and `claude`, and `Hooks/agents/post.sh` honors it when creating or pruning those harness links. The exclusion is per skill rather than a collection toggle, so the files stay in the repository and every other harness reading `~/.agents/skills` still receives the skill.
 
