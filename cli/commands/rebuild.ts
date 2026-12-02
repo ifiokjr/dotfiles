@@ -19,9 +19,9 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { exists } from "../lib/fs.ts";
 import {
 	detectArch,
+	findExecutable,
 	formatCommand,
 	printError,
 	printHeader,
@@ -39,6 +39,7 @@ import {
 	shellCommand,
 	shellQuote,
 } from "../lib/config.ts";
+import { exists } from "../lib/fs.ts";
 import {
 	findManagedSkillConflicts,
 	repairAgentSkillDeployment,
@@ -69,10 +70,18 @@ import {
 	verifyPinaSkillDeployment,
 } from "../lib/pina.ts";
 import {
+	approveAllPnpmPermissions,
+	formatPendingPnpmPermission,
+	listPendingPnpmPermissions,
+	pnpmGlobalDirs,
+} from "../lib/pnpm_permissions.ts";
+import { canPrompt, promptYesNo } from "../lib/prompt.ts";
+import {
 	PSTACK_SOURCE,
 	syncPstackSkills,
 	verifyPstackSkillDeployment,
 } from "../lib/pstack.ts";
+import { runLoggedRebuild } from "../lib/rebuild_log.ts";
 import {
 	SECURITY_AUDIT_SOURCE,
 	syncSecurityAuditSkills,
@@ -88,12 +97,12 @@ import {
 	syncSlopperSkills,
 	verifySlopperSkillDeployment,
 } from "../lib/slopper.ts";
-import { runLoggedRebuild } from "../lib/rebuild_log.ts";
 import { installDotfilesCli } from "./self.ts";
 
 interface RebuildOptions {
 	addPreset?: string;
 	alwaysOn?: boolean;
+	approve?: boolean;
 	brew?: boolean;
 	commit?: boolean;
 	desktop?: boolean;
@@ -146,6 +155,10 @@ export const rebuildCommand = new Command()
 	)
 	.option("--skip-check", "Skip flake check before rebuilding")
 	.option("--update", "Update flake inputs before rebuilding")
+	.option(
+		"--approve",
+		"Approve pending pnpm package permissions without prompting; with --update, also skip the Determinate Nix version change confirmation",
+	)
 	.option("--brew", "With --update on macOS, run brew upgrade --cask --greedy")
 	.option(
 		"--commit",
@@ -253,6 +266,12 @@ export const rebuildCommand = new Command()
 			await maybeUpdateFlake(context, opts);
 			await maybeCheckFlake(context, opts);
 			await runRebuild(context, config);
+			// `--update` settles pnpm permissions right after the global
+			// update; every other rebuild only reaches this check after the
+			// home-manager activation synced the managed pnpm project.
+			if (!opts.update) {
+				await settlePendingPnpmPermissions(opts);
+			}
 			await installDotfilesCli({ dotfilesDir: context.dotfilesDir });
 			// The rebuild may have changed the installed tool set, so regenerate or
 			// clean the shell integrations to match (atuin/starship/...).
@@ -870,6 +889,23 @@ export function determinateTargetVersion(
 		: pinned;
 }
 
+/**
+ * Whether an interactive confirmation is required before changing the
+ * installed Determinate Nix.
+ *
+ * `--latest` already expresses intent to align the machine with the tracked
+ * pin, so it proceeds without asking. `--update` may advance the pin to a new
+ * upstream release, and changing the user's Nix installation deserves a
+ * confirmation unless the caller passed `--approve`.
+ */
+export function determinateUpgradeNeedsConfirmation(
+	opts: { approve?: boolean; update?: boolean },
+	current: string,
+	target: string,
+): boolean {
+	return opts.update === true && opts.approve !== true && current !== target;
+}
+
 /** Query the live installation, or null on plain Nix/offline machines. */
 async function queryDeterminateInstallation(): Promise<
 	DeterminateInstallation | null
@@ -962,6 +998,31 @@ async function syncDeterminateNixVersion(
 		return;
 	}
 
+	if (
+		determinateUpgradeNeedsConfirmation(
+			opts,
+			installation.current,
+			target,
+		)
+	) {
+		if (!canPrompt()) {
+			printWarning(
+				`Determinate Nix ${target} is available, but this session is not interactive; keeping ${installation.current}. Re-run with --approve to install it.`,
+			);
+			return;
+		}
+
+		printInfo(
+			`Determinate Nix version change available: ${installation.current} -> ${target}`,
+		);
+		if (!await promptYesNo(`Install Determinate Nix ${target} now?`)) {
+			printWarning(
+				`Skipped Determinate Nix ${target}; staying on ${installation.current}`,
+			);
+			return;
+		}
+	}
+
 	printInfo(
 		`Aligning Determinate Nix with the tracked pin: ${installation.current} -> ${target}`,
 	);
@@ -1019,6 +1080,10 @@ async function maybeUpdateFlake(context: RebuildContext, opts: RebuildOptions) {
 	}
 
 	await maybeUpdatePnpmGlobals();
+	// pnpm 12 records pending build-script and skill permissions during the
+	// install above. Settle them before the activation sync so a rebuild does
+	// not end with packages still awaiting approval.
+	await settlePendingPnpmPermissions(opts);
 	await updateManagedAgentSkills(context);
 	await maybeUpdateBrew(opts);
 }
@@ -1226,6 +1291,76 @@ async function maybeUpdatePnpmGlobals() {
 		printSuccess("Managed pnpm global dependencies updated");
 	} else {
 		printWarning("Managed pnpm global update failed (continuing)");
+	}
+}
+
+/**
+ * Approve pnpm 12 permissions the managed global project is waiting on.
+ *
+ * pnpm only exposes pending build scripts and skills from an installed
+ * `node_modules`, so this inspects the runtime project. Approving writes into
+ * the symlinked `pnpm-workspace.yaml` (repo-tracked `allowBuilds` and
+ * `permissions`), then re-syncs so newly approved scripts and skill links are
+ * applied instead of merely recorded. `--approve` answers yes; otherwise an
+ * interactive run asks once and an unattended run leaves the decision for a
+ * later invocation.
+ */
+async function settlePendingPnpmPermissions(
+	opts: RebuildOptions,
+): Promise<void> {
+	const { runtimeDir } = pnpmGlobalDirs();
+	if (!await exists(join(runtimeDir, "node_modules"), { isDirectory: true })) {
+		return;
+	}
+
+	const pnpm = await findExecutable("pnpm");
+	if (!pnpm) return;
+
+	const pending = await listPendingPnpmPermissions(pnpm, runtimeDir);
+	if (pending === null) {
+		printWarning("Could not read pending pnpm package permissions");
+		return;
+	}
+	if (pending.length === 0) return;
+
+	printWarning("pnpm packages awaiting approval:");
+	for (const entry of pending) {
+		console.log(`    ${formatPendingPnpmPermission(entry)}`);
+	}
+
+	if (!opts.approve) {
+		if (!canPrompt()) {
+			printInfo(
+				"This session is not interactive; leaving them unapproved. Re-run with --approve to approve them.",
+			);
+			return;
+		}
+
+		if (
+			!await promptYesNo("Approve these package permissions now?")
+		) {
+			printInfo(
+				"Leaving them unapproved; their build scripts and agent skills stay disabled.",
+			);
+			return;
+		}
+	}
+
+	printInfo("Approving pending pnpm package permissions");
+	if (!await approveAllPnpmPermissions(pnpm, runtimeDir)) {
+		printWarning("Approving pnpm package permissions failed");
+		return;
+	}
+	printSuccess(
+		`Approved pnpm package permissions: ${
+			pending.map((entry) => entry.package).join(", ")
+		}`,
+	);
+
+	printInfo("Re-syncing managed pnpm global packages");
+	const sync = await runCommand(["bash", "-lc", "pnpm:global:sync"]);
+	if (!sync.success) {
+		printWarning("Managed pnpm global re-sync after approval failed");
 	}
 }
 
@@ -1690,6 +1825,11 @@ function printPlan(
 	if (opts.update) {
 		console.log(
 			"sync managed external agent skills, then redeploy agents",
+		);
+		console.log(
+			opts.approve
+				? "auto-approve pending pnpm package permissions and Determinate Nix version changes"
+				: "prompt before approving pending pnpm package permissions and Determinate Nix version changes",
 		);
 		if (opts.commit) {
 			console.log(
