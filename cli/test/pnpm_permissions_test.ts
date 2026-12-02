@@ -1,7 +1,19 @@
 import { expect, test } from "bun:test";
 import {
+	mkdir,
+	mkdtemp,
+	readFile,
+	rm,
+	symlink,
+	unlink,
+	writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
 	formatPendingPnpmPermission,
 	parsePendingPnpmPermissions,
+	persistApprovedPnpmWorkspace,
 	pnpmGlobalDirs,
 } from "../lib/pnpm_permissions.ts";
 
@@ -68,4 +80,60 @@ test("pnpmGlobalDirs resolves source and XDG runtime paths", () => {
 		sourceDir: "/home/user/.config/pnpm-global",
 		runtimeDir: "/data/pnpm-global",
 	});
+});
+
+test("persistApprovedPnpmWorkspace copies pnpm's replacement file to the source", async () => {
+	const dir = await mkdtemp(join(tmpdir(), "pnpm-workspace-"));
+	const sourceDir = join(dir, "source");
+	const runtimeDir = join(dir, "runtime");
+	const sourcePath = join(sourceDir, "pnpm-workspace.yaml");
+	const runtimePath = join(runtimeDir, "pnpm-workspace.yaml");
+
+	try {
+		await mkdir(sourceDir, { recursive: true });
+		await mkdir(runtimeDir, { recursive: true });
+		await writeFile(sourcePath, "allowBuilds:\n  esbuild: true\n", "utf8");
+		await symlink(sourcePath, runtimePath);
+
+		// `pnpm approve --all` atomically replaces the symlink with a regular
+		// file instead of writing through it.
+		await unlink(runtimePath);
+		const approved = `allowBuilds:
+  esbuild: true
+permissions:
+  "@playwright/cli":
+    skills: true
+`;
+		await writeFile(runtimePath, approved, "utf8");
+
+		expect(await persistApprovedPnpmWorkspace(runtimeDir, sourceDir)).toBe(
+			true,
+		);
+		expect(await readFile(sourcePath, "utf8")).toBe(approved);
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("persistApprovedPnpmWorkspace leaves an identical source alone", async () => {
+	const dir = await mkdtemp(join(tmpdir(), "pnpm-workspace-"));
+	const sourceDir = join(dir, "source");
+	const runtimeDir = join(dir, "runtime");
+	const sourcePath = join(sourceDir, "pnpm-workspace.yaml");
+	const runtimePath = join(runtimeDir, "pnpm-workspace.yaml");
+	const content = "allowBuilds:\n  esbuild: true\n";
+
+	try {
+		await mkdir(sourceDir, { recursive: true });
+		await mkdir(runtimeDir, { recursive: true });
+		await writeFile(sourcePath, content, "utf8");
+		await writeFile(runtimePath, content, "utf8");
+
+		expect(await persistApprovedPnpmWorkspace(runtimeDir, sourceDir)).toBe(
+			true,
+		);
+		expect(await readFile(sourcePath, "utf8")).toBe(content);
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
 });

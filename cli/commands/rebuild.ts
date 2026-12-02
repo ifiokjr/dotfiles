@@ -73,6 +73,7 @@ import {
 	approveAllPnpmPermissions,
 	formatPendingPnpmPermission,
 	listPendingPnpmPermissions,
+	persistApprovedPnpmWorkspace,
 	pnpmGlobalDirs,
 } from "../lib/pnpm_permissions.ts";
 import { canPrompt, promptYesNo } from "../lib/prompt.ts";
@@ -1308,7 +1309,7 @@ async function maybeUpdatePnpmGlobals() {
 async function settlePendingPnpmPermissions(
 	opts: RebuildOptions,
 ): Promise<void> {
-	const { runtimeDir } = pnpmGlobalDirs();
+	const { runtimeDir, sourceDir } = pnpmGlobalDirs();
 	if (!await exists(join(runtimeDir, "node_modules"), { isDirectory: true })) {
 		return;
 	}
@@ -1351,17 +1352,43 @@ async function settlePendingPnpmPermissions(
 		printWarning("Approving pnpm package permissions failed");
 		return;
 	}
-	printSuccess(
-		`Approved pnpm package permissions: ${
-			pending.map((entry) => entry.package).join(", ")
-		}`,
-	);
+
+	// pnpm replaces the runtime workspace symlink when it writes approvals.
+	// Copy the approved manifest back to the tracked source before the sync
+	// recreates the symlink, otherwise the approval is discarded.
+	if (!await persistApprovedPnpmWorkspace(runtimeDir, sourceDir)) {
+		printWarning(
+			"Approved permissions in the runtime project, but could not persist them to the tracked pnpm workspace",
+		);
+		return;
+	}
 
 	printInfo("Re-syncing managed pnpm global packages");
 	const sync = await runCommand(["bash", "-lc", "pnpm:global:sync"]);
 	if (!sync.success) {
 		printWarning("Managed pnpm global re-sync after approval failed");
+		return;
 	}
+
+	const remaining = await listPendingPnpmPermissions(pnpm, runtimeDir);
+	if (remaining === null) {
+		printWarning("Could not verify the pnpm approval after re-syncing");
+		return;
+	}
+	if (remaining.length > 0) {
+		printWarning(
+			`pnpm still reports pending permissions: ${
+				remaining.map((entry) => entry.package).join(", ")
+			}`,
+		);
+		return;
+	}
+
+	printSuccess(
+		`Approved pnpm package permissions: ${
+			pending.map((entry) => entry.package).join(", ")
+		}`,
+	);
 }
 
 async function maybeUpdateBrew(opts: RebuildOptions) {

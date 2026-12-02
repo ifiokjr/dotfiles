@@ -10,6 +10,7 @@
  * into the tracked file.
  */
 
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { runCommand } from "./config.ts";
 
@@ -139,6 +140,34 @@ export async function approveAllPnpmPermissions(
 			stdin: "null",
 		});
 		return result.success;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Copy the approved runtime workspace manifest back to the tracked source.
+ *
+ * pnpm writes approvals by atomically replacing `pnpm-workspace.yaml`, which
+ * turns the runtime's symlink to the repo manifest into a regular file. The
+ * source keeps the old content, and `pnpm:global:sync` deletes the regular
+ * file and recreates the symlink, silently discarding the approval. Persist
+ * the approved content before the next sync.
+ */
+export async function persistApprovedPnpmWorkspace(
+	runtimeDir: string,
+	sourceDir: string,
+): Promise<boolean> {
+	const runtimePath = join(runtimeDir, "pnpm-workspace.yaml");
+	const sourcePath = join(sourceDir, "pnpm-workspace.yaml");
+
+	try {
+		const approved = await readFile(runtimePath, "utf8");
+		const current = await readFile(sourcePath, "utf8").catch(() => null);
+		if (current !== approved) {
+			await writeFile(sourcePath, approved, "utf8");
+		}
+		return true;
 	} catch {
 		return false;
 	}
