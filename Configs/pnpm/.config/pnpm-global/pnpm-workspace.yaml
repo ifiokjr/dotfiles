@@ -53,3 +53,6 @@ minimumReleaseAgeExclude:
   - "@anthropic-ai/claude-code-win32-arm64@2.1.328"
   - "@anthropic-ai/claude-code-win32-x64@2.1.328"
   - "@anthropic-ai/claude-code@2.1.328"
+permissions:
+  "@playwright/cli":
+    skills: true
