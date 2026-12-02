@@ -7,6 +7,7 @@ import {
 	DETERMINATE_NIX_VERSION_PATH,
 	determinateNixVersionPath,
 	determinateTargetVersion,
+	determinateUpgradeNeedsConfirmation,
 	normalizeDeterminateVersion,
 	parseDeterminateCurrentVersion,
 	parseDeterminateVersions,
@@ -126,6 +127,30 @@ test("determinateNixVersionPath points at the tracked repo file", () => {
 	expect(determinateNixVersionPath("/repo")).toBe(
 		join("/repo", DETERMINATE_NIX_VERSION_PATH),
 	);
+});
+
+test("determinateUpgradeNeedsConfirmation gates only --update changes", () => {
+	expect(
+		determinateUpgradeNeedsConfirmation({ update: true }, "3.24.3", "3.25.0"),
+	).toBe(true);
+	expect(
+		determinateUpgradeNeedsConfirmation(
+			{ update: true, approve: true },
+			"3.24.3",
+			"3.25.0",
+		),
+	).toBe(false);
+	expect(
+		determinateUpgradeNeedsConfirmation(
+			{ update: true },
+			"3.25.0",
+			"3.25.0",
+		),
+	).toBe(false);
+	// Non-update flows (notably --latest) express intent by other means.
+	expect(
+		determinateUpgradeNeedsConfirmation({}, "3.24.3", "3.25.0"),
+	).toBe(false);
 });
 
 test("readDeterminateNixPin handles missing, valid, and invalid pins", async () => {
