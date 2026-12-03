@@ -9,14 +9,14 @@ importers:
   .:
     dependencies:
       '@anthropic-ai/claude-code':
-        specifier: 2.1.333
-        version: 2.1.333
+        specifier: 2.1.334
+        version: 2.1.334
       '@earendil-works/pi-coding-agent':
         specifier: 1.7.0
         version: 1.7.0(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1(supports-color@11.0.0))(supports-color@11.0.0)(ws@8.23.1)(zod@4.6.7)
       '@openai/codex':
-        specifier: 0.172.0
-        version: 0.172.0
+        specifier: 0.173.0
+        version: 0.173.0
       '@opencode/browse':
         specifier: 0.1.5
         version: 0.1.5
@@ -27,8 +27,8 @@ importers:
         specifier: 0.1.25
         version: 0.1.25
       '@xai-official/grok':
-        specifier: 1.0.98
-        version: 1.0.98
+        specifier: 1.0.100
+        version: 1.0.100
       agent-desktop:
         specifier: 1.4.0
         version: 1.4.0
@@ -42,60 +42,60 @@ importers:
         specifier: 2.0.15
         version: 2.0.15
       vercel:
-        specifier: 68.0.0
-        version: 68.0.0(@emnapi/core@1.11.3)(@emnapi/runtime@1.11.3)(supports-color@11.0.0)
+        specifier: 68.2.0
+        version: 68.2.0(@emnapi/core@1.11.3)(@emnapi/runtime@1.11.3)(supports-color@11.0.0)
       vite-plus:
         specifier: 1.8.0
         version: 1.8.0(@edge-runtime/vm@3.2.0)(@opentelemetry/api@1.9.1)(@types/node@26.6.11)(@vitest/ui@5.1.1)(esbuild@0.28.1)(jiti@2.7.0)(tsx@4.21.0)(typescript@5.9.3)(yaml@2.9.1)
 
 packages:
 
-  '@anthropic-ai/claude-code-darwin-arm64@2.1.333':
-    resolution: {integrity: sha512-sMGTBVBBJXhUzyKtuIH5kOoUafns3PgJN8vZ++JEWqd9IGX4RnfD3yKocUMrS4un/YjeXikIZzfr5t2JruAl+Q==}
+  '@anthropic-ai/claude-code-darwin-arm64@2.1.334':
+    resolution: {integrity: sha512-azMyWQtTR4f3I5rdlTHXu++Uj/4R0uW6hyZO/S1gD/b2EmTJAOb42wg9kD0ForO8kJJ7quGueTYv9s+sIDGUNw==}
     cpu: [arm64]
     os: [darwin]
 
-  '@anthropic-ai/claude-code-darwin-x64@2.1.333':
-    resolution: {integrity: sha512-giIufr5vP4Ut3YchqfWH1o3/40VNUU38ENsQdPU6SRH/lpv8oeObBfZS37r8EWdQrBILVNDqTLc0Vx5AHWxFXw==}
+  '@anthropic-ai/claude-code-darwin-x64@2.1.334':
+    resolution: {integrity: sha512-qTPUABFnIlOutg+ZBZV7efU9CRpYxfj27aLEn/lkC7SGTZOexHZ9U6tM2MsYg2QveWo3HO4ubXtTQTdfUaqsuw==}
     cpu: [x64]
     os: [darwin]
 
-  '@anthropic-ai/claude-code-linux-arm64-musl@2.1.333':
-    resolution: {integrity: sha512-uJFVT/aA+KJ74XU7LF2G1uBBRo2dx72x3NntdbkqeOmT45mtVHH0+YRHmdFM47tK39oJbBUNIUUrGWDv6YB8Pg==}
+  '@anthropic-ai/claude-code-linux-arm64-musl@2.1.334':
+    resolution: {integrity: sha512-/nexhNfS4K+UtLJn033H1rr1e8nwnk47XMu7yLpRgGB6/8tWoiKqqf6HWlDYBjVXFPVlo0DyOGbqJjnzMw3rdA==}
     cpu: [arm64]
     os: [linux]
     libc: [musl]
 
-  '@anthropic-ai/claude-code-linux-arm64@2.1.333':
-    resolution: {integrity: sha512-6ybiw7R7AhNUhPQfP43Y6Q2Mk4FDSY4paqppqr7gt29C4g8N1OQVHlJXtDna55KugMOn0WDlBZ9cmtcx/oMYmw==}
+  '@anthropic-ai/claude-code-linux-arm64@2.1.334':
+    resolution: {integrity: sha512-usyLSi9ubwuQgJJTG6yJ0jJZ4V6eGT/13gBTf+eSch45BN6FuF/WbFxr4ZKlT6YWFOctwAm7YApglGWXHuIheQ==}
     cpu: [arm64]
     os: [linux]
     libc: [glibc]
 
-  '@anthropic-ai/claude-code-linux-x64-musl@2.1.333':
-    resolution: {integrity: sha512-wqUhg6JU3B50NNpJ3m8VsLXZthOQX4kF3woh9LPA2YdFnThI0j3xTpKmsgOsPC9Kju5wfP3xDoXbCFkUUiFrqA==}
+  '@anthropic-ai/claude-code-linux-x64-musl@2.1.334':
+    resolution: {integrity: sha512-yl1r5yCXkKHDez2KKizduMaQ/fw2N+zmK8bNxG5bzxiV968rZ+FbQrBRuBs/EOx+oTOEMt/Cn6sl2dj3n4JW+g==}
     cpu: [x64]
     os: [linux]
     libc: [musl]
 
-  '@anthropic-ai/claude-code-linux-x64@2.1.333':
-    resolution: {integrity: sha512-DX5OhLe/2KSF8RhNE+qHfgksGAT4Cn8r9dpq1PNxNcQIg/6XPoOivqOTm3qjHOp0DDJPA01S9xeqSqvD5rV7ig==}
+  '@anthropic-ai/claude-code-linux-x64@2.1.334':
+    resolution: {integrity: sha512-yTE0god52MSUmvLiIasNaY2H3ZRaeP5Utdke0WhmmrZA4QrekCh8ZvzYCDRaYSBNFCwbsAOtz4i7cWrbQH5EHw==}
     cpu: [x64]
     os: [linux]
     libc: [glibc]
 
-  '@anthropic-ai/claude-code-win32-arm64@2.1.333':
-    resolution: {integrity: sha512-7rF7R1exk+ASHatZWgVIlyB8vu2tc1kkgG7VrAMiGLTd444ATfXQut95gbOjWPGNYX9WcHhHvMN1LJ3x7W559g==}
+  '@anthropic-ai/claude-code-win32-arm64@2.1.334':
+    resolution: {integrity: sha512-b9ziq1KlzU+xRVtxU0d3GffloGn451VKTt9jEjFy4/3Tptu9m39v1yqqAj9D0JNd/ed18bFHf35jsTV5mGRtVg==}
     cpu: [arm64]
     os: [win32]
 
-  '@anthropic-ai/claude-code-win32-x64@2.1.333':
-    resolution: {integrity: sha512-Emn/3fIolv9Ym8Ij7WTcE7uv9wX7HsAvDy4GSUU479eD/I8fi2VYC7pwYFZaI0nNjOYSoFTQnzY9C8SnmFz/kg==}
+  '@anthropic-ai/claude-code-win32-x64@2.1.334':
+    resolution: {integrity: sha512-/hAjnTrT9cs5+J33ElJMArNXa/mL0oh+FrccrkkIiN62gPXpvfqi9zOGLmdiLq0sm6ObY6lT7+6UMuOdnPbD+Q==}
     cpu: [x64]
     os: [win32]
 
-  '@anthropic-ai/claude-code@2.1.333':
-    resolution: {integrity: sha512-bJ3mSNv5ggNvqiR0aYAwx+cydq4eMogq81K85JROPJxY9JUdGSZWu5y2PKFjKnvPqQMD3t7TIDGHcNaMTiR4JA==}
+  '@anthropic-ai/claude-code@2.1.334':
+    resolution: {integrity: sha512-yMCkuvXBNicF9La9cXZyo2J1Szz1tbiihk5Bu9bGf5+QkC+xvd7ECx5UEuHVFY/f8w+pVN90HRKyWYtyMZuHRw==}
     engines: {node: '>=22.0.0'}
     hasBin: true
 
@@ -677,8 +677,8 @@ packages:
     cpu: [x64]
     os: [win32]
 
-  '@fastify/accept-negotiator@2.1.2':
-    resolution: {integrity: sha512-LV7MZqTwXTEt3GxBT6BU8ACztWnv++hSkMEsP3usIHiI0tA4F5EO4THhDCOr5J/ginM9DCnLCmZ6u3JLA9x8Iw==}
+  '@fastify/accept-negotiator@2.1.3':
+    resolution: {integrity: sha512-2TWaq8g+pFyA9qttbRVuYTV+sMmjqvGJo3aFjxatkq4eWE7RhoACHyymaa2ij+sceSAbxrp6+nNLb1obcTj+Qg==}
 
   '@fastify/ajv-compiler@4.0.8':
     resolution: {integrity: sha512-xYcAFYoyP/NELMgj6I7LmMAmiqeXMal0wsM2SgueN9OyMr6bVKHomO9OxuStC7bIAEl4Z3JXBbDPwpXRp59NPQ==}
@@ -1413,8 +1413,8 @@ packages:
     engines: {node: '>=22.12.0'}
     hasBin: true
 
-  '@netlify/build@37.8.0':
-    resolution: {integrity: sha512-lWSIPu10hl71nmTyDxBd+J5lMkFe0mtoKm2GNXp11zwMw8g+wP0T+oDHmvjsIyDPB2nahfjsMbR6KHftzyN1+A==}
+  '@netlify/build@37.9.0':
+    resolution: {integrity: sha512-hqOqCuH1dnBosOgDeviEw7Zb8TarjdBwTlK7XyfnuDnZ7gi4f0tPKm4M39vFJh0EBVAdesbcfUkHC8I0kpI2Cw==}
     engines: {node: '>=22.12.0'}
     hasBin: true
     peerDependencies:
@@ -1658,43 +1658,43 @@ packages:
     resolution: {integrity: sha512-oGB+UxlgWcgQkgwo8GcEGwemoTFt3FIO9ababBmaGwXIoBKZ+GTy0pP185beGg7Llih/NSHSV2XAs1lnznocSg==}
     engines: {node: '>= 8'}
 
-  '@openai/codex@0.172.0':
-    resolution: {integrity: sha512-yHf/6wbw4Zvha2M2ylDhDrU9FgfKLYgV6xSzSjlz3gxQNsiVLkXo+fPGwBqvP0A5geLtZs9wAbq+1v7+ZVWJ0g==}
+  '@openai/codex@0.173.0':
+    resolution: {integrity: sha512-DmeLXq5gNEktKqi4k3/VolB8oS5g36gtGbd5Oovuwj7wk5pRbtRb90KOvtUz4+2nZPh2GKC0apNxkVyYz/OD1A==}
     engines: {node: '>=16'}
     hasBin: true
 
-  '@openai/codex@0.172.0-darwin-arm64':
-    resolution: {integrity: sha512-B239wE7pGeOmjylfqLymDIwuL4QgQR7pQZc5phHpZ3t8UVkno9AS3dNPEprm7AzZHw3kf2I6Uf+uOFfjGegELQ==}
+  '@openai/codex@0.173.0-darwin-arm64':
+    resolution: {integrity: sha512-9Xiqrm1bVDOBQUfJudKTVQZDVZeCtiDUuShI0donyHGffi6aGMZZsf/FnSkvLyg6sL5SoVCBXpQ4dKremESHPw==}
     engines: {node: '>=16'}
     cpu: [arm64]
     os: [darwin]
 
-  '@openai/codex@0.172.0-darwin-x64':
-    resolution: {integrity: sha512-hrL9NQwH9E0WqK8Yofqe6fipE1XDSXx/C2fwSOagXdTRcjYXOrfQ9fSCKaKZXr/xm43ATdsRSjGGAn8IJhGmhA==}
+  '@openai/codex@0.173.0-darwin-x64':
+    resolution: {integrity: sha512-P1FTVNIIQKrl5scKxTnpuUIrZUoCnIV9LdoL2I2vB83SUeebFATu/5M+BrZg8bnvR5IoXuu5KSv4kaDKUkgVXg==}
     engines: {node: '>=16'}
     cpu: [x64]
     os: [darwin]
 
-  '@openai/codex@0.172.0-linux-arm64':
-    resolution: {integrity: sha512-qLH5VdeTkPlknWgKkU11IlGMyyxKXp9vcj65libT3Zp4P3Kt7gEbK4YDXlDBqWtA09+fGnIUpWERs6BaNo86DA==}
+  '@openai/codex@0.173.0-linux-arm64':
+    resolution: {integrity: sha512-OBxW5N8u2/HvI7NPfcZbT7xivaOZhaM53CYtbzsK/V4iSAKd9YndG72gZNuP9hUFm9bDyj5Zk+uUALxaV/NB7g==}
     engines: {node: '>=16'}
     cpu: [arm64]
     os: [linux]
 
-  '@openai/codex@0.172.0-linux-x64':
-    resolution: {integrity: sha512-YJq6Wz3PFXV5LZ0OQc3/o+gpM3pLmQ/8n8uM2zF/m0O/8zED+uSPT8Ln1KGRrqR8Q6eon9YdWlhueAunVTZ+eg==}
+  '@openai/codex@0.173.0-linux-x64':
+    resolution: {integrity: sha512-1iXZmfXdp3fWRIAeqrExaXVubw695SpJS/HEMM7dfwTVkUdbGK1fVLkQIFT68HNwOAUkHZpvjEDargiRzNfBAg==}
     engines: {node: '>=16'}
     cpu: [x64]
     os: [linux]
 
-  '@openai/codex@0.172.0-win32-arm64':
-    resolution: {integrity: sha512-lO+hS8rLV3xS5ZZZCBVfPTAqpI1VENId12qhzZ1jNPUBSzKQBOGKs+GHNplak1RHXXXpgK9UHkPQ3A2IvQ8lJg==}
+  '@openai/codex@0.173.0-win32-arm64':
+    resolution: {integrity: sha512-Q/em3nB73EnJJqu2ODtbOtP/D41SYa+H+0GCQt3N6GYN142yKcquyLvqgk4cHJCecZt7Xk14vdoCvJQkf0JRyw==}
     engines: {node: '>=16'}
     cpu: [arm64]
     os: [win32]
 
-  '@openai/codex@0.172.0-win32-x64':
-    resolution: {integrity: sha512-48pULjlTwpBZ/TfbOnpnmloHaTQAYELbaiKHEX7qmrtLFIcnPigaNN3omyetPdAuvrRXrmNFRlKfvQme19ZmRA==}
+  '@openai/codex@0.173.0-win32-x64':
+    resolution: {integrity: sha512-17keDGye1/cshxAZrRfFaiJObm6WaEjzXw91Knp/l4G2RMQIsFSch35sG2Sz5YXFAkiFDV37KNrsU5rqkQ/w7g==}
     engines: {node: '>=16'}
     cpu: [x64]
     os: [win32]
@@ -2595,8 +2595,8 @@ packages:
     resolution: {integrity: sha512-yzr2S9HyAIdhz2/6qHgbs665Q7PKVcDF05vsOlHPxG1mo36gKVesdYVeDLnXgfjJ03CrKRk08knc6+E/9m8v2Q==}
     engines: {node: '>=18'}
 
-  '@testing-library/user-event@14.6.13':
-    resolution: {integrity: sha512-2LVZGptuB5un1Cu/u31o9adkCwbsUTMp4B4p04xupI7uobvTIpgKidSdShqZiReo/mQmvR9xjgdgTgge4oAbYA==}
+  '@testing-library/user-event@14.6.14':
+    resolution: {integrity: sha512-N2IuJHrFLa4uEpVzOqMjwoFJ26PLjbEZnX+8ogaDKRcKyKGb5WviZW4IZ1zOQZJzIZGpB0ESkG4QTjJ4ViiYtA==}
     engines: {node: '>=12', npm: '>=6'}
     peerDependencies:
       '@testing-library/dom': '>=7.21.4'
@@ -2775,27 +2775,19 @@ packages:
     resolution: {integrity: sha512-g9XerViJ/paZujufXYcu5XYI2vU2rtB4sgdpjUHde5RnOkdmpu0ngH46LCFGHoPXO/C+qDPSczIHIRN+8Q2YKQ==}
     engines: {node: '>= 18'}
 
-  '@vercel/cli-support@68.0.0':
-    resolution: {integrity: sha512-g8VMRFJ7smEmCT2+6GShj0e/akYGbQM17ev0BJ87pTu6V8g2fM3P7XjeVMDNhVEeFb0pqBW44bU2XHlpO/WRNQ==}
+  '@vercel/cli-support@68.2.0':
+    resolution: {integrity: sha512-ThuOdah/Ijk5nfJZjooUe4zlQo9fPuznpkCTH26Lsawb3/zfo1+XdUIbykbvpIANJdMR2iEH2/NEdzMq8JkiBA==}
     engines: {node: '>= 20'}
     os: [aix, android, cloudabi, cygwin, freebsd, haiku, ios, netbsd, openbsd, openharmony, os390, os400, sunos]
 
-  '@vercel/container@29.0.0':
-    resolution: {integrity: sha512-WRY8mKKKtxC2tw8KYo1RE87ndTN8qUgJvG8vXQKTNWlbyw3M4O4DMPtk/CzWxX7xGMLxTQ3QBv4cFQgYuPlSIQ==}
+  '@vercel/container@29.1.0':
+    resolution: {integrity: sha512-D+m4emyTFZa/92J9QR+gjpRuoV6iKxl7r6Qg2yapqRVm8gjERYHyc6t/HtE76AKi5/ba+1yCtFWtZoEBlzwm2w==}
     peerDependencies:
       '@vercel/build-utils': 15.7.0
-
-  '@vercel/detect-agent@1.2.5':
-    resolution: {integrity: sha512-0krENrjuitlW8s6TJu0MlqCevyCU7K7JK63jZAf7xZ6n17tx+vUEwzHT3sTxawtwZxaW21hu+oFUpoOrm49FsQ==}
-    engines: {node: '>=14'}
 
   '@vercel/detect-agent@1.2.7':
     resolution: {integrity: sha512-5tWaC9V+u4SHcSMKBz9FQb3Dhl/1A2lQ6QqHovu8uQeb8dTyjEevpJMANm/uQEn/usYB63fpdjWYjkJ8/bGtjA==}
     engines: {node: '>=14'}
-
-  '@vercel/drives@1.0.0':
-    resolution: {integrity: sha512-5d/Gqvz5BRtN+klLJ3vMeHHbCFZvJx7pkNaRlyIny5WcA/YEH/TzQTmtXyuQ/1tX2kXDWrr3zKoDbHtaOZtCpA==}
-    engines: {node: '>=22.19.0'}
 
   '@vercel/elysia@29.0.0':
     resolution: {integrity: sha512-ae3sQB3gbRPD5EXNFwZy54faADhNJcYwWr1kJLTdI2aGPDCIZURJeE4ycu3J8ogdGaVTFAf1cTSrvYqJ9aQJNw==}
@@ -2855,8 +2847,8 @@ packages:
     peerDependencies:
       '@vercel/build-utils': 15.7.0
 
-  '@vercel/next@33.0.0':
-    resolution: {integrity: sha512-igZdqlX4vCbZYx3QtPD2HlVzwfhCirYygZdYS4r0cRtNGmRh7s0BAh+A3lh/l2H1PaXQsmHnx36kH8f2A+wcwg==}
+  '@vercel/next@33.0.1':
+    resolution: {integrity: sha512-GW2uL4C3ItrmG/c9JHuWaiTWWbcf8x8weH4HJSgIKl6+DVs2zT2iEKmr2R46Op1NVMuYiHGwqiVLgzpMBBU7IA==}
     peerDependencies:
       '@vercel/build-utils': 15.7.0
 
@@ -2879,22 +2871,14 @@ packages:
     resolution: {integrity: sha512-sPw1kIfQEA6/2dB+zlAJHnhhNBRJ8t/t4HfFvKO+g0EPBA7NbCKyGovuhgAV6Mnl865ka7HqCEguIy596czdAw==}
     engines: {node: '>= 20'}
 
-  '@vercel/oidc@4.0.0':
-    resolution: {integrity: sha512-ko6ATeRUlHZMB5hLFdC7+/Q1dI2f3NX3gZHxtpALdkxurwjD5HFHGWYF+4o+4SF0E47jg6KzcHknmRpHcKgJ5A==}
-    engines: {node: '>= 20'}
-
-  '@vercel/oidc@4.0.9':
-    resolution: {integrity: sha512-LBNEPlKHv3ZAhOX2Dcj1hrxdmqYrdzxukGltouKbyjU8IeJvAFSuOHn5X0ZWg0qG2huANcgrHAb03giWeUyubQ==}
-    engines: {node: '>= 20'}
-
-  '@vercel/prepare-flags-definitions@0.6.1':
-    resolution: {integrity: sha512-0Z4ULrbGwiff425y7R4G+HKkgL/aRDPEzWL/iQvhxHJCO0OONst3d28XWKUIxRUQ1GF36/3K/W79CGzDzd7ovw==}
+  '@vercel/prepare-flags-definitions@0.8.0':
+    resolution: {integrity: sha512-ew2vg7zdeVTi7P2uK4iBmPzOH/SA35PFjagpLMmQxRbxinZ3Uza1R3mVl8I7XJ5koeeVZIa9JN3Y9TCXYU1Muw==}
 
   '@vercel/python-analysis@0.16.0':
     resolution: {integrity: sha512-+Qv8D7lIbVAtZjuR0Ht8Do3qG3xtnb4JAxdij1Tf7owtdsjC1S3+ZMBmQwqdwiJd2ZdGT/6lErCpzB5sIa7LrQ==}
 
-  '@vercel/python@35.0.0':
-    resolution: {integrity: sha512-refxiNO1p1Hzb7sXg0uhkAUAs6CuJvZ2KKGyL/C/aXjrbVpanNhaP1fiAIodv6o6/rSAI2xzjdzp3VfoDnS73g==}
+  '@vercel/python@35.0.1':
+    resolution: {integrity: sha512-HtiqBOnmez73UCkuEAqlWvP8j8yg60ARCp2whpoTbbnO9HTr/FgmIuLG6YgbJ4Gy7YA6fj7EDOw77nRmv58ysw==}
     peerDependencies:
       '@vercel/build-utils': 15.7.0
 
@@ -2918,10 +2902,6 @@ packages:
     peerDependencies:
       '@vercel/build-utils': 15.7.0
 
-  '@vercel/sandbox@5.0.0':
-    resolution: {integrity: sha512-wi7t2wMa7kTRpz27qIyTXig5IhPuExw5a84k6VtrlCLiKKzQnfKw/QqeZKQ3C4skc4OdAJGm7mUTKVphc1u5+Q==}
-    engines: {node: '>=22.19.0'}
-
   '@vercel/static-build@31.0.0':
     resolution: {integrity: sha512-37oTb9iflmrBzjAUGcp/NBNkCSF36Rs5WjqAUXHHUCUJ1dK1+QsZvU4XuzydmWVn+r+du5w06ktwu0jKvY7ZQw==}
     peerDependencies:
@@ -2930,47 +2910,47 @@ packages:
   '@vercel/static-config@3.4.4':
     resolution: {integrity: sha512-WppaPyEKQhO8qo5gVee3mSo1QSCgDZaUcUDHrqICSlt90oYeC/SHTmKCPWY1x1NB9hU+kR2oDzJwAeRKKv5NIw==}
 
-  '@vercel/vc-native-darwin-arm64@68.0.0':
-    resolution: {integrity: sha512-SMk/aHIp25QF0FaoKSfn/KpGaInYezdrABp+HSqsXLfbTbUpuqlibX6lvc5tjpLmm69oxtJEcAAFiKFsqfKU4A==}
+  '@vercel/vc-native-darwin-arm64@68.2.0':
+    resolution: {integrity: sha512-e+EvQEl1BhmOZ14zq4yGKl6TPSplZViN8cJcAgJ3DwZMgYMEJYBYTh9ygw8/mFriTl0Xt8tSUu3sUoaOlR5mLQ==}
     cpu: [arm64]
     os: [darwin]
 
-  '@vercel/vc-native-darwin-x64@68.0.0':
-    resolution: {integrity: sha512-WZcUp+CYSq4mCo3urYAeYSPhwKmOaas8v6J5zm2aJAma1ZhkXfl+tjduv82eMVTct8Ku3Fxe/tXcznwTionp4Q==}
+  '@vercel/vc-native-darwin-x64@68.2.0':
+    resolution: {integrity: sha512-Eoful5RuaUJkBidTR2/Da0jx90VJWCzTPiyR9teKfQdoy913dtaL3J78P5P/NRxapZATbwcRtrMM7jcv/eecOg==}
     cpu: [x64]
     os: [darwin]
 
-  '@vercel/vc-native-linux-arm64-musl@68.0.0':
-    resolution: {integrity: sha512-7ftikD78EjeTOGbLXHdPgBU56XSCJyHt3MvsAZTC9misS3lUIRxTKPJIQNBa4qC2iJaICy7rSnaPqT5y4lJtCQ==}
+  '@vercel/vc-native-linux-arm64-musl@68.2.0':
+    resolution: {integrity: sha512-b3iQ2VZw8mKp3SpoYYpzU0NFqsm9D9W2TOscfeeksYXAf05JmessRNPgOkfX62Ggz4tU13feiY4Zr3E79cVguQ==}
     cpu: [arm64]
     os: [linux]
     libc: [musl]
 
-  '@vercel/vc-native-linux-arm64@68.0.0':
-    resolution: {integrity: sha512-hthZskWyxVC8k4Fcaq+2WCWvIAwoZneOUuWRkfHxZd5/GRxGQpyRL82eJZk0UOajKJPSf3aU2f1V4NYrESyvJw==}
+  '@vercel/vc-native-linux-arm64@68.2.0':
+    resolution: {integrity: sha512-fokfEFQvZaSogBD+yPVfc7pYoMWZFj/hJle0TXl56Hhtw/E8AuX2d8s/mWbvlnG1SL1j3aaVU8yaJevxIz+Cfg==}
     cpu: [arm64]
     os: [linux]
     libc: [glibc]
 
-  '@vercel/vc-native-linux-x64-musl@68.0.0':
-    resolution: {integrity: sha512-1WUkG8G2ZaP1PMS3uMFlItyAspSU4UPtE+t4hniPiTGGyNQYcGDQd1ZA6QbrC6Pa8kmag27IJWdtLX6SMjweQA==}
+  '@vercel/vc-native-linux-x64-musl@68.2.0':
+    resolution: {integrity: sha512-ZAqEnMvilERqis+fbCDFKCYHt6zGTVa4yw7ApGUky64Jnu89MIBjUtEE1mnE2uH9Ak4Z1+wMP3fynMtxXw8OnA==}
     cpu: [x64]
     os: [linux]
     libc: [musl]
 
-  '@vercel/vc-native-linux-x64@68.0.0':
-    resolution: {integrity: sha512-qi+8cXsxyYE0/7lyxXbtbGxZXvYUldLTZfrx6T2jVEKr2y7UkNvDorem7lAr2O1QBgg5MqAy6lhuYE9A7k9XRA==}
+  '@vercel/vc-native-linux-x64@68.2.0':
+    resolution: {integrity: sha512-CbANfBy1LPapMfpbQCu5g8Y9Ke6g+bNWy7kP2yq06GVZ9DFPCQtnQVv1oHTSv3Gk8IJzNRNFIPF5WrP2nuMt+A==}
     cpu: [x64]
     os: [linux]
     libc: [glibc]
 
-  '@vercel/vc-native-win32-arm64@68.0.0':
-    resolution: {integrity: sha512-EuehXZNWh1KX23PJ24cAq4WDQ08T78IvQatYPrO4oWmuHUwt07dCgQuJg1n69cNK/BxhfLAIkTElVjeays4ckA==}
+  '@vercel/vc-native-win32-arm64@68.2.0':
+    resolution: {integrity: sha512-PTdKh9MQTpFW2mnnPiAh/vwRuIDvLotVkQ7PQ8BbiQZMSAFT+CWWSnrozxt//XX/llDpgvnVruW3Z2cP0rDXUQ==}
     cpu: [arm64]
     os: [win32]
 
-  '@vercel/vc-native-win32-x64@68.0.0':
-    resolution: {integrity: sha512-tatUAEtWYTsRspeoRtp9ZyeLdzouivHVe4OkuJZa+IAZgHUa4p0iDheuRLUBDf2yxeFt1+rHTAl/MYDimLTYzA==}
+  '@vercel/vc-native-win32-x64@68.2.0':
+    resolution: {integrity: sha512-qNJkVnw6UetjOdAxenB6t2j4/v/PKnyjwUK4w596nXSl650rasL4reCR9dTF1MIS+KweMCw2hYBjc8GsLZk0ZQ==}
     cpu: [x64]
     os: [win32]
 
@@ -3168,41 +3148,38 @@ packages:
     resolution: {integrity: sha512-VSdkwnJRr8Yv9UgB2aXB3VUPWwd6Oqnn0hycFwhg9pZgWxJXb7JmhsiXe9tmpMwjHFxli12PGcz9aI63YYloGQ==}
     engines: {node: '>=18.0.0'}
 
-  '@workflow/serde@4.1.0-beta.2':
-    resolution: {integrity: sha512-8kkeoQKLDaKXefjV5dbhBj2aErfKp1Mc4pb6tj8144cF+Em5SPbyMbyLCHp+BVrFfFVCBluCtMx+jjvaFVZGww==}
-
-  '@xai-official/grok-darwin-arm64@1.0.98':
-    resolution: {integrity: sha512-Az+H9tB0x6VBZ14pVtZJctVg/8Xr/rpeLpj3MYWKmBqvuyfLENbenxWbbfyeYmn7N6hLDpPpvnAxTSiemCSzvQ==}
+  '@xai-official/grok-darwin-arm64@1.0.100':
+    resolution: {integrity: sha512-alZBh2O6f1GyOlb3zSDJWAI/QvnBEShy2x/ronMlXUOvHMctw/U94vX1DSwtq5gk6bOoCY44ob9jhQ5vJHs1tg==}
     cpu: [arm64]
     os: [darwin]
 
-  '@xai-official/grok-darwin-x64@1.0.98':
-    resolution: {integrity: sha512-0s5VlC8EUTJ/dMvCAncMQ3nUyTSBM+2ASLM/oUR2lJHWxRdWO7yzzFWS4IUWNp+ibds35FNY05XnNqhkepbVdw==}
+  '@xai-official/grok-darwin-x64@1.0.100':
+    resolution: {integrity: sha512-bJPSQ3UgiiVMZWk3DkxbB4iBW1GSnSkHKVHIc4wg7N6jk2fwwTSFGhqN6uT0u0fnGNRNSTPTxZ6cbJuy1udHQQ==}
     cpu: [x64]
     os: [darwin]
 
-  '@xai-official/grok-linux-arm64@1.0.98':
-    resolution: {integrity: sha512-se1USP5yYCm8na62EPBChB0r4/caiA5r2AzFappUiZhTXtsRf19ZnkwnAVQp74lIfv7qOMxia9C4JKSGojIMQw==}
+  '@xai-official/grok-linux-arm64@1.0.100':
+    resolution: {integrity: sha512-6kGp+1NSaoOgSW/589fhFF5CZ9cy3HlNrKNqLVpS+V67Rgiby5iMGn+9LbGnulMCX6GbzIcwmlOA+hLL2CSR5A==}
     cpu: [arm64]
     os: [linux]
 
-  '@xai-official/grok-linux-x64@1.0.98':
-    resolution: {integrity: sha512-ogXkRNyAuIAMPVkUHGG4RRok60iQbmYu4H7kqXrlYiD26QveisgHh+ImBeiRGwHP9eWGqlJgQs2EPhhVD1KNUg==}
+  '@xai-official/grok-linux-x64@1.0.100':
+    resolution: {integrity: sha512-ClTd5WhtpmPVEaLebxKGWZ+ChvEWYtrxerZcS0BoD2KYiZl2MWv6guseUMP4dd/KeJD8yuZZZc8hbjxrJp++bw==}
     cpu: [x64]
     os: [linux]
 
-  '@xai-official/grok-win32-arm64@1.0.98':
-    resolution: {integrity: sha512-wt+03hPcrgoT7oy/wlley49HKPPgubaYhjUfpC/dTGcxPk1yy/s1vnLAFS0v/VURhkSL/xJHdqVq81t1mqUiiw==}
+  '@xai-official/grok-win32-arm64@1.0.100':
+    resolution: {integrity: sha512-YVyhnyjPu5Gc9m/rChr59+URIZkz8Xx5gh+LDO1Oe62IOn06A91O4hwNvMSFnTJR+05twd8EjcfCRTLer0AVyg==}
     cpu: [arm64]
     os: [win32]
 
-  '@xai-official/grok-win32-x64@1.0.98':
-    resolution: {integrity: sha512-CswQhO0HThtHt3O/NfqGxv1FhjiMBoe4u+XO1i8Y2qL+qDlhhw3qxlnt3f0Url32SgRlT36/HUA60Wxd4LwDxQ==}
+  '@xai-official/grok-win32-x64@1.0.100':
+    resolution: {integrity: sha512-ylYfTTm7U5WHfVOqTiTjl3InZHnOAahdKnx5rFJOkKN0Fl2NBRYLwhiUv4x4jrN5m0xRMX46sBbSHefSt+PjFg==}
     cpu: [x64]
     os: [win32]
 
-  '@xai-official/grok@1.0.98':
-    resolution: {integrity: sha512-QDWCyhntWbElTLWqK1bQmkLFMtaiAI6O92ZyxxCryoEL5ZdJa6rOk1piAHYJqF42aKtAuYxQx3xoAbieiA15vA==}
+  '@xai-official/grok@1.0.100':
+    resolution: {integrity: sha512-gdYxmwNiNAQ7fSvfdcMZ/AXnGthkLrOUncr73jMkqgVeg1/V2BN8q/ZfuvWe2zlSogQ15I8WgZRSz8aAlAKU8g==}
     engines: {node: '>=20'}
     cpu: [arm64, x64]
     os: [darwin, linux, win32]
@@ -4222,8 +4199,8 @@ packages:
   fast-deep-equal@3.1.3:
     resolution: {integrity: sha512-f3qQ9oQy9j2AhBe/H9VC91wLmKBCCU/gDOnKNAYG5hswO7BLKj09Hc5HYNz9cGI++xlpDCIgDaitVs03ATR84Q==}
 
-  fast-equals@5.4.6:
-    resolution: {integrity: sha512-Fct9BhHNYUb/EcfCK9v/+17thDSkIveUASWpUeACQ2mOiCDKrJfjMb2yQLHSYzobH++NWmt3ioJN8tfPvIxb3A==}
+  fast-equals@5.4.7:
+    resolution: {integrity: sha512-32wX5YDaEU+ItZrNqUCbvD4SlZmM4PDlMFy6Wr0KHKTuz3eU3Ux2+ywBmk6YxCSBVqjOT0GMnoiFhaVEGJhmCA==}
     engines: {node: '>=6.0.0'}
 
   fast-fifo@1.3.2:
@@ -4333,8 +4310,8 @@ packages:
     resolution: {integrity: sha512-JGG8pvDi2C+JxidYdIwQDyS/CgcrIdh18cvgxcBge3wSHRQOrooMD3GlFBcmMJAN9M42SAZjDp5zv1dglJjwww==}
     engines: {node: '>=20'}
 
-  flatted@3.5.0:
-    resolution: {integrity: sha512-H1rcmGe7Uf0PeYcuqKoc+/0+b1QX5QEya1kPyJhx4JnZcQateq0R0MGBi6aHSPuptJ/EtnnP94/saw0M3pOJTw==}
+  flatted@3.5.1:
+    resolution: {integrity: sha512-qzp88St5qssOkS6hnWEvsFqE6SGoQtamMc6ghNo2s2idGn3rvHl/mdmLKQr5egZeVcqHfVCXtPoY+DP0flzPTg==}
 
   fn.name@1.1.0:
     resolution: {integrity: sha512-GRnmB5gPyJpAhTQdSZTSp9uaPSvl09KoYcMQtsB9rQoOmzs9dH6ffeccH+Z+cv6P68Hu5bC6JjRh4Ah/mHSNRw==}
@@ -4924,9 +4901,6 @@ packages:
   jose@5.9.6:
     resolution: {integrity: sha512-AMlnetc9+CV9asI19zHmrgS/WYsWUwCn2R7RzlbJWD7F9eWYUTGyBmU9o6PxngtLGOiDGPRu+Uc4fhKzbpteZQ==}
 
-  jose@6.2.3:
-    resolution: {integrity: sha512-YYVDInQKFJfR/xa3ojUTl8c2KoTwiL1R5Wg9YCydwH0x0B9grbzlg5HC7mMjCtUJjbQ/YnGEZIhI5tCgfTb4Hw==}
-
   js-tokens@4.0.0:
     resolution: {integrity: sha512-RdJUflcE3cUzKiMqQgsCu06FPu9UdIJO0beYbPhHN4k6apgJtifcoCtT9bcxOpYBtpD2kCM6Sbzg4CausW/PKQ==}
 
@@ -4955,9 +4929,6 @@ packages:
 
   jsonfile@6.2.1:
     resolution: {integrity: sha512-zwOTdL3rFQ/lRdBnntKVOX6k5cKJwEc1HdilT71BWEu7J41gXIB2MRp+vxduPSwZJPWBxEzv4yH1wYLJGUHX4Q==}
-
-  jsonlines@0.1.1:
-    resolution: {integrity: sha512-ekDrAGso79Cvf+dtm+mL8OBI2bmAOt3gssYs833De/C9NmIpWDWyUO4zPgB5x2/OhY366dkhgfPMYfwZF7yOZA==}
 
   jsonpointer@5.0.1:
     resolution: {integrity: sha512-p/nXbhSEcu3pZRdkW1OfJhpsVtW1gd4Wa1fnQc9YLiTfAjn0312eMKimbdIQzuZl9aa9xUGaRlP9T/CJE/ditQ==}
@@ -6131,10 +6102,6 @@ packages:
   safer-buffer@2.1.2:
     resolution: {integrity: sha512-YZo3K82SD7Riyi0E1EQPojLz7kpepnSQI9IyPbHHg1XXXevb5dJI7tpyN2ADxGcQbHG7vcyRHk0cbwqcQriUtg==}
 
-  sandbox@5.0.0:
-    resolution: {integrity: sha512-2NPWZxRrsaf5Ka4k04caZ/BWehi+8tdunQ7X+hqdfNs3tVGcDixezqbMgC+MYu3DAnlzJyA9A6RO9p+SxlZoqQ==}
-    hasBin: true
-
   secure-json-parse@4.1.1:
     resolution: {integrity: sha512-lnd81MQEZKjhW/Gd2TQqdd4XP6QYNdDW/EP+I7nTrFHP9y2LmaGPIHk9xsnzcOiEr1c39c/e84xFgGviQKBTRw==}
 
@@ -6434,9 +6401,6 @@ packages:
     resolution: {integrity: sha512-yEFYrVhod+hdNyx7g5Bnkkb0G6si8HJurOoOEgC8B/O0uXLHlaey/65KRv6cuWBNhBgHKAROVpc7QyYqE5gFng==}
     engines: {node: '>=20'}
 
-  tar-stream@3.1.7:
-    resolution: {integrity: sha512-qJj60CXt7IU1Ffyc3NJMjh6EkuCFej46zUqJ4J7pqYlThyd9bO0XBTmcOIhSzZJVWfsLks0+nle/j538YAW9RQ==}
-
   tar-stream@3.3.0:
     resolution: {integrity: sha512-rQZZfW2Q4YDCFJyP8KFDG+gfMzcOHaMYq0gb9jzH2gsK0P5qXVpu+UoKE1qaZcs3/R6QVkJr2228nlZoM1V5PA==}
 
@@ -6674,10 +6638,6 @@ packages:
     resolution: {integrity: sha512-8Mx+uNKKER2bA4AdtedkqRbwUCIJFr2nJckXRe5yrDqzePqwLP7VNcctN8/XdmDSbF7mS+jJKIszlL+vbam1VA==}
     engines: {node: '>=22.19.0'}
 
-  undici@8.14.0:
-    resolution: {integrity: sha512-MqM6wqORYo0jb1WFUwFKZTFWFz6VeBMPj9op5Hq+RvlrQjISQCyLEfx5+/iqOLWC/LL1HliJ5t0NP1BgYpXeVQ==}
-    engines: {node: '>=22.19.0'}
-
   unicorn-magic@0.1.0:
     resolution: {integrity: sha512-lRfVq8fE8gz6QMBuDM6a+LO3IAzTi05H6gCVaUpir2E1Rwpo4ZUog45KpNXKC/Mn3Yb9UDuHumeFTo9iV/D9FQ==}
     engines: {node: '>=18'}
@@ -6744,8 +6704,8 @@ packages:
     resolution: {integrity: sha512-BNGbWLfd0eUPabhkXUVm0j8uuvREyTh5ovRa/dyow/BqAbZJyC+5fU+IzQOzmAKzYqYRAISoRhdQr3eIZ/PXqg==}
     engines: {node: '>= 0.8'}
 
-  vercel@68.0.0:
-    resolution: {integrity: sha512-SrT72s7SutWi9uQsT26yzaU/IroE13btvQFNDnYfm+pL401tFu31YbYnJH3q8JQu3tn/a57Jbd68k7FTvrjkZQ==}
+  vercel@68.2.0:
+    resolution: {integrity: sha512-+/Xr8Gy66Y+EWePfEIhIikf2fkgeChbOgug4GoBO/kWHDYcMzg6hETUeXUrqAKoiMTLD8PK9nykuykQy0gqDDw==}
     engines: {node: '>= 20'}
     hasBin: true
 
@@ -7027,40 +6987,40 @@ packages:
 
 snapshots:
 
-  '@anthropic-ai/claude-code-darwin-arm64@2.1.333':
+  '@anthropic-ai/claude-code-darwin-arm64@2.1.334':
     optional: true
 
-  '@anthropic-ai/claude-code-darwin-x64@2.1.333':
+  '@anthropic-ai/claude-code-darwin-x64@2.1.334':
     optional: true
 
-  '@anthropic-ai/claude-code-linux-arm64-musl@2.1.333':
+  '@anthropic-ai/claude-code-linux-arm64-musl@2.1.334':
     optional: true
 
-  '@anthropic-ai/claude-code-linux-arm64@2.1.333':
+  '@anthropic-ai/claude-code-linux-arm64@2.1.334':
     optional: true
 
-  '@anthropic-ai/claude-code-linux-x64-musl@2.1.333':
+  '@anthropic-ai/claude-code-linux-x64-musl@2.1.334':
     optional: true
 
-  '@anthropic-ai/claude-code-linux-x64@2.1.333':
+  '@anthropic-ai/claude-code-linux-x64@2.1.334':
     optional: true
 
-  '@anthropic-ai/claude-code-win32-arm64@2.1.333':
+  '@anthropic-ai/claude-code-win32-arm64@2.1.334':
     optional: true
 
-  '@anthropic-ai/claude-code-win32-x64@2.1.333':
+  '@anthropic-ai/claude-code-win32-x64@2.1.334':
     optional: true
 
-  '@anthropic-ai/claude-code@2.1.333':
+  '@anthropic-ai/claude-code@2.1.334':
     optionalDependencies:
-      '@anthropic-ai/claude-code-darwin-arm64': 2.1.333
-      '@anthropic-ai/claude-code-darwin-x64': 2.1.333
-      '@anthropic-ai/claude-code-linux-arm64': 2.1.333
-      '@anthropic-ai/claude-code-linux-arm64-musl': 2.1.333
-      '@anthropic-ai/claude-code-linux-x64': 2.1.333
-      '@anthropic-ai/claude-code-linux-x64-musl': 2.1.333
-      '@anthropic-ai/claude-code-win32-arm64': 2.1.333
-      '@anthropic-ai/claude-code-win32-x64': 2.1.333
+      '@anthropic-ai/claude-code-darwin-arm64': 2.1.334
+      '@anthropic-ai/claude-code-darwin-x64': 2.1.334
+      '@anthropic-ai/claude-code-linux-arm64': 2.1.334
+      '@anthropic-ai/claude-code-linux-arm64-musl': 2.1.334
+      '@anthropic-ai/claude-code-linux-x64': 2.1.334
+      '@anthropic-ai/claude-code-linux-x64-musl': 2.1.334
+      '@anthropic-ai/claude-code-win32-arm64': 2.1.334
+      '@anthropic-ai/claude-code-win32-x64': 2.1.334
 
   '@anthropic-ai/sdk@0.129.0(zod@4.6.7)':
     dependencies:
@@ -7652,7 +7612,7 @@ snapshots:
   '@esbuild/win32-x64@0.28.1':
     optional: true
 
-  '@fastify/accept-negotiator@2.1.2': {}
+  '@fastify/accept-negotiator@2.1.3': {}
 
   '@fastify/ajv-compiler@4.0.8':
     dependencies:
@@ -7694,7 +7654,7 @@ snapshots:
 
   '@fastify/static@10.1.12':
     dependencies:
-      '@fastify/accept-negotiator': 2.1.2
+      '@fastify/accept-negotiator': 2.1.3
       '@fastify/error': 4.3.0
       '@fastify/send': 4.2.1
       content-disposition: 3.1.0
@@ -8235,7 +8195,7 @@ snapshots:
       yaml: 2.9.1
       yargs: 17.7.3
 
-  '@netlify/build@37.8.0(@opentelemetry/api@1.9.1)(@types/node@26.6.11)(bare-buffer@3.7.4)(picomatch@4.0.7)':
+  '@netlify/build@37.9.0(@opentelemetry/api@1.9.1)(@types/node@26.6.11)(bare-buffer@3.7.4)(picomatch@4.0.7)':
     dependencies:
       '@bugsnag/js': 9.1.0
       '@netlify/blobs': 11.1.12(supports-color@11.0.0)
@@ -8645,31 +8605,31 @@ snapshots:
       '@nodelib/fs.scandir': 2.1.5
       fastq: 1.20.3
 
-  '@openai/codex@0.172.0':
+  '@openai/codex@0.173.0':
     optionalDependencies:
-      '@openai/codex-darwin-arm64': '@openai/codex@0.172.0-darwin-arm64'
-      '@openai/codex-darwin-x64': '@openai/codex@0.172.0-darwin-x64'
-      '@openai/codex-linux-arm64': '@openai/codex@0.172.0-linux-arm64'
-      '@openai/codex-linux-x64': '@openai/codex@0.172.0-linux-x64'
-      '@openai/codex-win32-arm64': '@openai/codex@0.172.0-win32-arm64'
-      '@openai/codex-win32-x64': '@openai/codex@0.172.0-win32-x64'
+      '@openai/codex-darwin-arm64': '@openai/codex@0.173.0-darwin-arm64'
+      '@openai/codex-darwin-x64': '@openai/codex@0.173.0-darwin-x64'
+      '@openai/codex-linux-arm64': '@openai/codex@0.173.0-linux-arm64'
+      '@openai/codex-linux-x64': '@openai/codex@0.173.0-linux-x64'
+      '@openai/codex-win32-arm64': '@openai/codex@0.173.0-win32-arm64'
+      '@openai/codex-win32-x64': '@openai/codex@0.173.0-win32-x64'
 
-  '@openai/codex@0.172.0-darwin-arm64':
+  '@openai/codex@0.173.0-darwin-arm64':
     optional: true
 
-  '@openai/codex@0.172.0-darwin-x64':
+  '@openai/codex@0.173.0-darwin-x64':
     optional: true
 
-  '@openai/codex@0.172.0-linux-arm64':
+  '@openai/codex@0.173.0-linux-arm64':
     optional: true
 
-  '@openai/codex@0.172.0-linux-x64':
+  '@openai/codex@0.173.0-linux-x64':
     optional: true
 
-  '@openai/codex@0.172.0-win32-arm64':
+  '@openai/codex@0.173.0-win32-arm64':
     optional: true
 
-  '@openai/codex@0.172.0-win32-x64':
+  '@openai/codex@0.173.0-win32-x64':
     optional: true
 
   '@opencode/browse-darwin-arm64@0.1.5':
@@ -9254,7 +9214,7 @@ snapshots:
       picocolors: 1.1.1
       pretty-format: 27.5.1
 
-  '@testing-library/user-event@14.6.13(@testing-library/dom@10.4.2)':
+  '@testing-library/user-event@14.6.14(@testing-library/dom@10.4.2)':
     dependencies:
       '@testing-library/dom': 10.4.2
 
@@ -9454,14 +9414,14 @@ snapshots:
       execa: 5.1.1
     optional: true
 
-  '@vercel/cli-support@68.0.0(@emnapi/core@1.11.3)(@emnapi/runtime@1.11.3)(supports-color@11.0.0)':
+  '@vercel/cli-support@68.2.0(@emnapi/core@1.11.3)(@emnapi/runtime@1.11.3)(supports-color@11.0.0)':
     dependencies:
       '@vercel/backends': 29.0.0(@emnapi/core@1.11.3)(@emnapi/runtime@1.11.3)(@vercel/build-utils@15.7.0)(supports-color@11.0.0)
       '@vercel/blob': 2.9.0
       '@vercel/build-utils': 15.7.0
       '@vercel/cli-auth': 0.4.3
       '@vercel/cli-config': 0.4.0
-      '@vercel/container': 29.0.0(@vercel/build-utils@15.7.0)
+      '@vercel/container': 29.1.0(@vercel/build-utils@15.7.0)
       '@vercel/detect-agent': 1.2.7
       '@vercel/elysia': 29.0.0(@emnapi/core@1.11.3)(@emnapi/runtime@1.11.3)(@vercel/build-utils@15.7.0)(supports-color@11.0.0)
       '@vercel/express': 29.0.0(@emnapi/core@1.11.3)(@emnapi/runtime@1.11.3)(@vercel/build-utils@15.7.0)(supports-color@11.0.0)
@@ -9473,10 +9433,10 @@ snapshots:
       '@vercel/hydrogen': 30.0.0(@emnapi/core@1.11.3)(@emnapi/runtime@1.11.3)(@vercel/build-utils@15.7.0)
       '@vercel/koa': 29.0.0(@emnapi/core@1.11.3)(@emnapi/runtime@1.11.3)(@vercel/build-utils@15.7.0)(supports-color@11.0.0)
       '@vercel/nestjs': 29.0.0(@emnapi/core@1.11.3)(@emnapi/runtime@1.11.3)(@vercel/build-utils@15.7.0)(supports-color@11.0.0)
-      '@vercel/next': 33.0.0(@vercel/build-utils@15.7.0)(supports-color@11.0.0)
+      '@vercel/next': 33.0.1(@vercel/build-utils@15.7.0)(supports-color@11.0.0)
       '@vercel/node': 34.0.0(@emnapi/core@1.11.3)(@emnapi/runtime@1.11.3)(@vercel/build-utils@15.7.0)(supports-color@11.0.0)
-      '@vercel/prepare-flags-definitions': 0.6.1
-      '@vercel/python': 35.0.0(@vercel/build-utils@15.7.0)
+      '@vercel/prepare-flags-definitions': 0.8.0
+      '@vercel/python': 35.0.1(@vercel/build-utils@15.7.0)
       '@vercel/python-analysis': 0.16.0
       '@vercel/redwood': 31.0.0(@emnapi/core@1.11.3)(@emnapi/runtime@1.11.3)(@vercel/build-utils@15.7.0)(supports-color@11.0.0)
       '@vercel/remix-builder': 34.0.0(@emnapi/core@1.11.3)(@emnapi/runtime@1.11.3)(@vercel/build-utils@15.7.0)(supports-color@11.0.0)
@@ -9484,11 +9444,11 @@ snapshots:
       '@vercel/rust': 30.0.0(@vercel/build-utils@15.7.0)
       '@vercel/static-build': 31.0.0(@emnapi/core@1.11.3)(@emnapi/runtime@1.11.3)(@vercel/build-utils@15.7.0)
       chokidar: 4.0.0
+      debug: 4.4.3(supports-color@11.0.0)
       esbuild: 0.27.0
       jose: 5.9.6
       jsonc-parser: 3.3.1
       luxon: 3.7.2
-      sandbox: 5.0.0(supports-color@11.0.0)
       smol-toml: 1.5.2
       undici: 5.29.0
       uuid: 14.0.1
@@ -9496,40 +9456,20 @@ snapshots:
     transitivePeerDependencies:
       - '@emnapi/core'
       - '@emnapi/runtime'
-      - bare-abort-controller
-      - bufferutil
       - encoding
       - koffi
-      - react-native-b4a
       - rollup
       - supports-color
-      - utf-8-validate
     optional: true
 
-  '@vercel/container@29.0.0(@vercel/build-utils@15.7.0)':
+  '@vercel/container@29.1.0(@vercel/build-utils@15.7.0)':
     dependencies:
       '@vercel/build-utils': 15.7.0
       smol-toml: 1.5.2
       tar: 7.5.11
     optional: true
 
-  '@vercel/detect-agent@1.2.5':
-    optional: true
-
   '@vercel/detect-agent@1.2.7':
-    optional: true
-
-  '@vercel/drives@1.0.0':
-    dependencies:
-      '@vercel/cli-config': 0.4.0
-      '@vercel/detect-agent': 1.2.7
-      '@vercel/oidc': 4.0.9
-      '@workflow/serde': 4.1.0-beta.2
-      async-retry: 1.3.3
-      ms: 2.1.3
-      picocolors: 1.1.1
-      undici: 8.14.0
-      zod: 4.6.7
     optional: true
 
   '@vercel/elysia@29.0.0(@emnapi/core@1.11.3)(@emnapi/runtime@1.11.3)(@vercel/build-utils@15.7.0)(supports-color@11.0.0)':
@@ -9687,10 +9627,10 @@ snapshots:
       - supports-color
     optional: true
 
-  '@vercel/next@33.0.0(@vercel/build-utils@15.7.0)(supports-color@11.0.0)':
+  '@vercel/next@33.0.1(@vercel/build-utils@15.7.0)(supports-color@11.0.0)':
     dependencies:
       '@vercel/build-utils': 15.7.0
-      '@vercel/container': 29.0.0(@vercel/build-utils@15.7.0)
+      '@vercel/container': 29.1.0(@vercel/build-utils@15.7.0)
       '@vercel/nft': 1.10.0(supports-color@11.0.0)
     transitivePeerDependencies:
       - encoding
@@ -9776,21 +9716,7 @@ snapshots:
       jose: 5.9.6
     optional: true
 
-  '@vercel/oidc@4.0.0':
-    dependencies:
-      '@vercel/cli-config': 0.3.1
-      '@vercel/cli-exec': 1.0.1
-      jose: 5.9.6
-    optional: true
-
-  '@vercel/oidc@4.0.9':
-    dependencies:
-      '@vercel/cli-config': 0.4.0
-      '@vercel/cli-exec': 1.0.1
-      jose: 5.9.6
-    optional: true
-
-  '@vercel/prepare-flags-definitions@0.6.1':
+  '@vercel/prepare-flags-definitions@0.8.0':
     optional: true
 
   '@vercel/python-analysis@0.16.0':
@@ -9803,7 +9729,7 @@ snapshots:
       zod: 4.6.7
     optional: true
 
-  '@vercel/python@35.0.0(@vercel/build-utils@15.7.0)':
+  '@vercel/python@35.0.1(@vercel/build-utils@15.7.0)':
     dependencies:
       '@vercel/build-utils': 15.7.0
       '@vercel/python-analysis': 0.16.0
@@ -9854,27 +9780,6 @@ snapshots:
       smol-toml: 1.5.2
     optional: true
 
-  '@vercel/sandbox@5.0.0':
-    dependencies:
-      '@vercel/detect-agent': 1.2.5
-      '@vercel/drives': 1.0.0
-      '@vercel/oidc': 4.0.0
-      '@workflow/serde': 4.1.0-beta.2
-      async-retry: 1.3.3
-      jose: 6.2.3
-      jsonlines: 0.1.1
-      lru-cache: 10.4.3
-      ms: 2.1.3
-      picocolors: 1.1.1
-      tar-stream: 3.1.7
-      undici: 8.14.0
-      xdg-app-paths: 5.1.0
-      zod: 4.6.7
-    transitivePeerDependencies:
-      - bare-abort-controller
-      - react-native-b4a
-    optional: true
-
   '@vercel/static-build@31.0.0(@emnapi/core@1.11.3)(@emnapi/runtime@1.11.3)(@vercel/build-utils@15.7.0)':
     dependencies:
       '@vercel/build-utils': 15.7.0
@@ -9898,34 +9803,34 @@ snapshots:
       - '@emnapi/runtime'
     optional: true
 
-  '@vercel/vc-native-darwin-arm64@68.0.0':
+  '@vercel/vc-native-darwin-arm64@68.2.0':
     optional: true
 
-  '@vercel/vc-native-darwin-x64@68.0.0':
+  '@vercel/vc-native-darwin-x64@68.2.0':
     optional: true
 
-  '@vercel/vc-native-linux-arm64-musl@68.0.0':
+  '@vercel/vc-native-linux-arm64-musl@68.2.0':
     optional: true
 
-  '@vercel/vc-native-linux-arm64@68.0.0':
+  '@vercel/vc-native-linux-arm64@68.2.0':
     optional: true
 
-  '@vercel/vc-native-linux-x64-musl@68.0.0':
+  '@vercel/vc-native-linux-x64-musl@68.2.0':
     optional: true
 
-  '@vercel/vc-native-linux-x64@68.0.0':
+  '@vercel/vc-native-linux-x64@68.2.0':
     optional: true
 
-  '@vercel/vc-native-win32-arm64@68.0.0':
+  '@vercel/vc-native-win32-arm64@68.2.0':
     optional: true
 
-  '@vercel/vc-native-win32-x64@68.0.0':
+  '@vercel/vc-native-win32-x64@68.2.0':
     optional: true
 
   '@vitest/browser-preview@5.1.1(@voidzero-dev/vite-plus-core@8.3.8001(@types/node@26.6.11)(esbuild@0.28.1)(jiti@2.7.0)(tsx@4.21.0)(typescript@5.9.3)(yaml@2.9.1))(vitest@5.1.1)':
     dependencies:
       '@testing-library/dom': 10.4.2
-      '@testing-library/user-event': 14.6.13(@testing-library/dom@10.4.2)
+      '@testing-library/user-event': 14.6.14(@testing-library/dom@10.4.2)
       '@vitest/browser': 5.1.1(@voidzero-dev/vite-plus-core@8.3.8001(@types/node@26.6.11)(esbuild@0.28.1)(jiti@2.7.0)(tsx@4.21.0)(typescript@5.9.3)(yaml@2.9.1))(vitest@5.1.1)
       vitest: 5.1.1(@edge-runtime/vm@3.2.0)(@opentelemetry/api@1.9.1)(@types/node@26.6.11)(@vitest/browser-preview@5.1.1)(@vitest/ui@5.1.1)(@voidzero-dev/vite-plus-core@8.3.8001(@types/node@26.6.11)(esbuild@0.28.1)(jiti@2.7.0)(tsx@4.21.0)(typescript@5.9.3)(yaml@2.9.1))
     transitivePeerDependencies:
@@ -9978,7 +9883,7 @@ snapshots:
     dependencies:
       '@vitest/utils': 5.1.1
       fflate: 0.8.3
-      flatted: 3.5.0
+      flatted: 3.5.1
       pathe: 2.0.3
       sirv: 3.0.2
       tinyrainbow: 3.2.0
@@ -10099,37 +10004,34 @@ snapshots:
       '@whatwg-node/promise-helpers': 1.3.2
       tslib: 2.9.1
 
-  '@workflow/serde@4.1.0-beta.2':
+  '@xai-official/grok-darwin-arm64@1.0.100':
     optional: true
 
-  '@xai-official/grok-darwin-arm64@1.0.98':
+  '@xai-official/grok-darwin-x64@1.0.100':
     optional: true
 
-  '@xai-official/grok-darwin-x64@1.0.98':
+  '@xai-official/grok-linux-arm64@1.0.100':
     optional: true
 
-  '@xai-official/grok-linux-arm64@1.0.98':
+  '@xai-official/grok-linux-x64@1.0.100':
     optional: true
 
-  '@xai-official/grok-linux-x64@1.0.98':
+  '@xai-official/grok-win32-arm64@1.0.100':
     optional: true
 
-  '@xai-official/grok-win32-arm64@1.0.98':
+  '@xai-official/grok-win32-x64@1.0.100':
     optional: true
 
-  '@xai-official/grok-win32-x64@1.0.98':
-    optional: true
-
-  '@xai-official/grok@1.0.98':
+  '@xai-official/grok@1.0.100':
     dependencies:
       '@iarna/toml': 3.0.0
     optionalDependencies:
-      '@xai-official/grok-darwin-arm64': 1.0.98
-      '@xai-official/grok-darwin-x64': 1.0.98
-      '@xai-official/grok-linux-arm64': 1.0.98
-      '@xai-official/grok-linux-x64': 1.0.98
-      '@xai-official/grok-win32-arm64': 1.0.98
-      '@xai-official/grok-win32-x64': 1.0.98
+      '@xai-official/grok-darwin-arm64': 1.0.100
+      '@xai-official/grok-darwin-x64': 1.0.100
+      '@xai-official/grok-linux-arm64': 1.0.100
+      '@xai-official/grok-linux-x64': 1.0.100
+      '@xai-official/grok-win32-arm64': 1.0.100
+      '@xai-official/grok-win32-x64': 1.0.100
 
   '@yuku-core/binding-android-arm64@0.19.0':
     optional: true
@@ -11207,7 +11109,7 @@ snapshots:
 
   fast-deep-equal@3.1.3: {}
 
-  fast-equals@5.4.6: {}
+  fast-equals@5.4.7: {}
 
   fast-fifo@1.3.2: {}
 
@@ -11338,7 +11240,7 @@ snapshots:
       locate-path: 8.0.0
       unicorn-magic: 0.3.0
 
-  flatted@3.5.0: {}
+  flatted@3.5.1: {}
 
   fn.name@1.1.0: {}
 
@@ -11905,9 +11807,6 @@ snapshots:
   jose@5.9.6:
     optional: true
 
-  jose@6.2.3:
-    optional: true
-
   js-tokens@4.0.0: {}
 
   js-yaml@4.1.1:
@@ -11943,9 +11842,6 @@ snapshots:
       universalify: 2.0.1
     optionalDependencies:
       graceful-fs: 4.2.12
-    optional: true
-
-  jsonlines@0.1.1:
     optional: true
 
   jsonpointer@5.0.1: {}
@@ -12180,7 +12076,7 @@ snapshots:
 
   micro-memoize@5.2.3:
     dependencies:
-      fast-equals: 5.4.6
+      fast-equals: 5.4.7
       fast-stringify: 4.0.3
 
   micro@9.3.5-canary.3:
@@ -12315,7 +12211,7 @@ snapshots:
       '@netlify/ai': 1.0.4
       '@netlify/api': 15.1.6
       '@netlify/blobs': 11.1.12(supports-color@11.0.0)
-      '@netlify/build': 37.8.0(@opentelemetry/api@1.9.1)(@types/node@26.6.11)(bare-buffer@3.7.4)(picomatch@4.0.7)
+      '@netlify/build': 37.9.0(@opentelemetry/api@1.9.1)(@types/node@26.6.11)(bare-buffer@3.7.4)(picomatch@4.0.7)
       '@netlify/build-info': 11.3.1
       '@netlify/config': 25.7.0
       '@netlify/dev': 5.2.5(@types/node@26.6.11)(bare-buffer@3.7.4)(supports-color@11.0.0)
@@ -13288,21 +13184,6 @@ snapshots:
 
   safer-buffer@2.1.2: {}
 
-  sandbox@5.0.0(supports-color@11.0.0):
-    dependencies:
-      '@vercel/sandbox': 5.0.0
-      async-retry: 1.3.3
-      debug: 4.4.3(supports-color@11.0.0)
-      ws: 8.23.1
-      zod: 4.6.7
-    transitivePeerDependencies:
-      - bare-abort-controller
-      - bufferutil
-      - react-native-b4a
-      - supports-color
-      - utf-8-validate
-    optional: true
-
   secure-json-parse@4.1.1: {}
 
   semver@6.3.1:
@@ -13672,16 +13553,6 @@ snapshots:
 
   tagged-tag@1.0.0: {}
 
-  tar-stream@3.1.7:
-    dependencies:
-      b4a: 1.9.0
-      fast-fifo: 1.3.2
-      streamx: 2.28.1
-    transitivePeerDependencies:
-      - bare-abort-controller
-      - react-native-b4a
-    optional: true
-
   tar-stream@3.3.0(bare-buffer@3.7.4):
     dependencies:
       b4a: 1.9.0
@@ -13949,9 +13820,6 @@ snapshots:
 
   undici@8.12.4: {}
 
-  undici@8.14.0:
-    optional: true
-
   unicorn-magic@0.1.0: {}
 
   unicorn-magic@0.3.0: {}
@@ -14013,28 +13881,24 @@ snapshots:
 
   vary@1.1.2: {}
 
-  vercel@68.0.0(@emnapi/core@1.11.3)(@emnapi/runtime@1.11.3)(supports-color@11.0.0):
+  vercel@68.2.0(@emnapi/core@1.11.3)(@emnapi/runtime@1.11.3)(supports-color@11.0.0):
     optionalDependencies:
-      '@vercel/cli-support': 68.0.0(@emnapi/core@1.11.3)(@emnapi/runtime@1.11.3)(supports-color@11.0.0)
-      '@vercel/vc-native-darwin-arm64': 68.0.0
-      '@vercel/vc-native-darwin-x64': 68.0.0
-      '@vercel/vc-native-linux-arm64': 68.0.0
-      '@vercel/vc-native-linux-arm64-musl': 68.0.0
-      '@vercel/vc-native-linux-x64': 68.0.0
-      '@vercel/vc-native-linux-x64-musl': 68.0.0
-      '@vercel/vc-native-win32-arm64': 68.0.0
-      '@vercel/vc-native-win32-x64': 68.0.0
+      '@vercel/cli-support': 68.2.0(@emnapi/core@1.11.3)(@emnapi/runtime@1.11.3)(supports-color@11.0.0)
+      '@vercel/vc-native-darwin-arm64': 68.2.0
+      '@vercel/vc-native-darwin-x64': 68.2.0
+      '@vercel/vc-native-linux-arm64': 68.2.0
+      '@vercel/vc-native-linux-arm64-musl': 68.2.0
+      '@vercel/vc-native-linux-x64': 68.2.0
+      '@vercel/vc-native-linux-x64-musl': 68.2.0
+      '@vercel/vc-native-win32-arm64': 68.2.0
+      '@vercel/vc-native-win32-x64': 68.2.0
     transitivePeerDependencies:
       - '@emnapi/core'
       - '@emnapi/runtime'
-      - bare-abort-controller
-      - bufferutil
       - encoding
       - koffi
-      - react-native-b4a
       - rollup
       - supports-color
-      - utf-8-validate
 
   vite-plus@1.8.0(@edge-runtime/vm@3.2.0)(@opentelemetry/api@1.9.1)(@types/node@26.6.11)(@vitest/ui@5.1.1)(esbuild@0.28.1)(jiti@2.7.0)(tsx@4.21.0)(typescript@5.9.3)(yaml@2.9.1):
     dependencies:
