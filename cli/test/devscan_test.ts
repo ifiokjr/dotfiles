@@ -1,13 +1,21 @@
 import { expect, test } from "bun:test";
 import { readdirSync, utimesSync } from "node:fs";
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import {
+	mkdir,
+	mkdtemp,
+	realpath,
+	rm,
+	symlink,
+	writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { runCommand } from "../lib/config.ts";
 import {
 	ARTIFACT_DIR_NAMES,
-	developerRoot,
 	discoverWorktrees,
+	duBytes,
+	existingProjectRoots,
 	isArtifactDirName,
 	isDirtyWorktree,
 	isGitIgnored,
@@ -15,6 +23,7 @@ import {
 	newestSourceMtime,
 	parseWorktreeList,
 	planStaleArtifacts,
+	projectRoots,
 	scanArtifactTree,
 } from "../lib/devscan.ts";
 import { isNotFoundError } from "../lib/fs.ts";
@@ -81,9 +90,72 @@ function ageDirAndContents(path: string): void {
 	}
 }
 
-test("developerRoot is ~/Developer", () => {
-	const home = process.env.HOME ?? "/tmp";
-	expect(developerRoot()).toBe(`${home}/Developer`);
+test("projectRoots lists per-platform defaults", () => {
+	const home = "/Users/me";
+	expect(projectRoots({ HOME: home }, "darwin")).toEqual([
+		join(home, "Developer"),
+		join(home, "code"),
+	]);
+	expect(projectRoots({ HOME: home }, "linux")).toEqual([
+		join(home, "code"),
+		join(home, "Developer"),
+		join(home, "Projects"),
+		join(home, "src"),
+	]);
+	expect(projectRoots({ HOME: home }, "win32")).toEqual([
+		join(home, "code"),
+		join(home, "Developer"),
+		join(home, "source/repos"),
+	]);
+	// Windows falls back to USERPROFILE when HOME is unset.
+	const profile = "C:\\Users\\me";
+	expect(projectRoots({ USERPROFILE: profile }, "win32")).toEqual([
+		join(profile, "code"),
+		join(profile, "Developer"),
+		join(profile, "source/repos"),
+	]);
+});
+
+test("projectRoots honors DOTFILES_PROJECT_ROOTS with trimming and dedupe", () => {
+	const override = [
+		" /work/alpha ",
+		"/work/beta",
+		"",
+		"/work/alpha/",
+		"   ",
+	].join(delimiter);
+	expect(
+		projectRoots({
+			HOME: "/Users/me",
+			DOTFILES_PROJECT_ROOTS: override,
+		}, "linux"),
+	).toEqual(["/work/alpha", "/work/beta"]);
+	// An override made only of separators falls back to the defaults.
+	expect(
+		projectRoots({
+			HOME: "/Users/me",
+			DOTFILES_PROJECT_ROOTS: `${delimiter}${delimiter}`,
+		}, "darwin"),
+	).toEqual([join("/Users/me", "Developer"), join("/Users/me", "code")]);
+});
+
+test("existingProjectRoots keeps only directories that exist", async () => {
+	const root = await mkdtemp(join(tmpdir(), "devscan-roots-"));
+	try {
+		const present = `${root}/present`;
+		const missing = `${root}/missing`;
+		await mkdir(present, { recursive: true });
+		await writeFile(`${root}/file`, "x", "utf8");
+		const env = {
+			HOME: root,
+			DOTFILES_PROJECT_ROOTS: [present, missing, `${root}/file`].join(
+				delimiter,
+			),
+		};
+		expect(await existingProjectRoots(env, "linux")).toEqual([present]);
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
 });
 
 test("artifact names cover the common toolchains but not shipped output", () => {
@@ -115,6 +187,45 @@ test("artifact names cover the common toolchains but not shipped output", () => 
 	expect(isArtifactDirName("vendor")).toBe(false);
 	expect(isArtifactDirName("src")).toBe(false);
 	expect(ARTIFACT_DIR_NAMES.includes("node_modules")).toBe(true);
+});
+
+test("duBytes falls back to a recursive lstat walk on Windows", async () => {
+	const root = await mkdtemp(join(tmpdir(), "devscan-du-"));
+	const outside = await mkdtemp(join(tmpdir(), "devscan-du-outside-"));
+	try {
+		await mkdir(`${root}/nested`, { recursive: true });
+		await writeFile(`${root}/a.bin`, "12345", "utf8");
+		await writeFile(`${root}/nested/b.bin`, "1234567890", "utf8");
+		// Symlinks are never followed or counted, even when they point at data.
+		await writeFile(`${outside}/big.bin`, "x".repeat(10_000), "utf8");
+		await symlink(`${outside}/big.bin`, `${root}/link.bin`);
+		await symlink(outside, `${root}/linked-dir`);
+
+		expect(await duBytes(root, "win32")).toBe(15);
+		expect(await duBytes(`${root}/a.bin`, "win32")).toBe(5);
+		expect(await duBytes(`${root}/missing`, "win32")).toBeNull();
+		// A symlinked root is not measured through the link.
+		expect(await duBytes(`${root}/linked-dir`, "win32")).toBeNull();
+	} finally {
+		await rm(root, { recursive: true, force: true });
+		await rm(outside, { recursive: true, force: true });
+	}
+});
+
+test("duBytes falls back when du is not installed", async () => {
+	const root = await mkdtemp(join(tmpdir(), "devscan-du-path-"));
+	const emptyBin = `${root}/bin`;
+	const originalPath = process.env.PATH;
+	try {
+		await mkdir(emptyBin, { recursive: true });
+		await writeFile(`${root}/payload.bin`, "1234567", "utf8");
+		// With no du on PATH, the recursive walk must measure the tree.
+		process.env.PATH = emptyBin;
+		expect(await duBytes(root, "linux")).toBe(7);
+	} finally {
+		process.env.PATH = originalPath;
+		await rm(root, { recursive: true, force: true });
+	}
 });
 
 test("scanArtifactTree collects artifacts without descending into them", async () => {
@@ -321,7 +432,7 @@ test("discoverWorktrees finds and dedupes worktrees under a root", async () => {
 
 		// The main checkout and the linked worktree both appear as checkouts;
 		// both report the same worktree set, which must dedupe to two entries.
-		const discovered = await discoverWorktrees(root);
+		const discovered = await discoverWorktrees([root]);
 		expect(discovered.map((wt) => wt.path).toSorted()).toEqual([
 			`${root}/repo`,
 			`${root}/wt-old`,
@@ -338,6 +449,47 @@ test("discoverWorktrees finds and dedupes worktrees under a root", async () => {
 		expect(await isDirtyWorktree(`${root}/wt-old`)).toBe(false);
 		await writeFile(`${root}/wt-old/scratch.txt`, "wip", "utf8");
 		expect(await isDirtyWorktree(`${root}/wt-old`)).toBe(true);
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("discoverWorktrees aggregates multiple roots and duplicates", async () => {
+	const root = await realpath(
+		await mkdtemp(join(tmpdir(), "devscan-wt-roots-")),
+	);
+	try {
+		const alpha = `${root}/alpha`;
+		const beta = `${root}/beta`;
+		const repo = `${alpha}/repo`;
+		await initRepo(repo, old);
+		await git(repo, ["worktree", "add", "-b", "feat/beta", `${beta}/wt`]);
+
+		const discovered = await discoverWorktrees([alpha, beta, alpha]);
+		expect(discovered.map((wt) => wt.path).toSorted()).toEqual([
+			`${alpha}/repo`,
+			`${beta}/wt`,
+		]);
+		expect(discovered.every((wt) => wt.main === repo)).toBe(true);
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("duBytes measures files and dirs without following symlinks", async () => {
+	const root = await mkdtemp(join(tmpdir(), "devscan-du-"));
+	try {
+		await writeFile(`${root}/a`, "12345", "utf8");
+		await mkdir(`${root}/nested`);
+		await writeFile(`${root}/nested/b`, "1234567", "utf8");
+		await symlink(root, `${root}/link`);
+
+		// win32 forces the recursive lstat walk regardless of the host.
+		expect(await duBytes(`${root}/a`, "win32")).toBe(5);
+		expect(await duBytes(root, "win32")).toBe(12);
+		// A symlink is never measured through to its target.
+		expect(await duBytes(`${root}/link`, "win32")).toBeNull();
+		expect(await duBytes(`${root}/missing`, "win32")).toBeNull();
 	} finally {
 		await rm(root, { recursive: true, force: true });
 	}

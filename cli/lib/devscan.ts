@@ -1,6 +1,7 @@
 /**
- * Scans development trees (`~/Developer`) for regenerable build artifacts and
- * stale git worktrees — the two things that quietly consume tens of GB there.
+ * Scans development trees (the project roots returned by `projectRoots`, e.g.
+ * `~/Developer` and `~/code`) for regenerable build artifacts and stale git
+ * worktrees — the two things that quietly consume tens of GB there.
  *
  * Safety rules that hold the whole module together:
  *
@@ -17,12 +18,53 @@
 
 import type { Dirent } from "node:fs";
 import { lstat, readdir } from "node:fs/promises";
+import { delimiter, join } from "node:path";
 import { runCommand } from "./config.ts";
+import { exists } from "./fs.ts";
+import { dedupe, homeDir, type PlatformEnv } from "./platform.ts";
 
-/** Default root scanned for projects and worktrees. */
-export function developerRoot(): string {
-	const home = process.env.HOME ?? "/tmp";
-	return `${home}/Developer`;
+/**
+ * Roots scanned for projects and worktrees.
+ *
+ * `DOTFILES_PROJECT_ROOTS` overrides the defaults with a path list split on
+ * the platform's path delimiter. Defaults cover the conventional per-platform
+ * layouts; roots that do not exist are ignored by `existingProjectRoots`.
+ */
+export function projectRoots(
+	env: PlatformEnv = process.env,
+	platform: NodeJS.Platform = process.platform,
+): string[] {
+	const override = env.DOTFILES_PROJECT_ROOTS;
+	if (override) {
+		const roots = dedupe(
+			override.split(delimiter).map((root) => root.trim()).filter(Boolean),
+		);
+		if (roots.length > 0) return roots;
+	}
+
+	const home = homeDir(env, platform);
+	const names = platform === "darwin"
+		? ["Developer", "code"]
+		: platform === "win32"
+		? ["code", "Developer", "source/repos"]
+		: ["code", "Developer", "Projects", "src"];
+	return names.map((name) => join(home, name));
+}
+
+/** Project roots that exist as directories on this machine. */
+export async function existingProjectRoots(
+	env: PlatformEnv = process.env,
+	platform: NodeJS.Platform = process.platform,
+): Promise<string[]> {
+	const roots: string[] = [];
+	for (const root of projectRoots(env, platform)) {
+		try {
+			if (await exists(root, { isDirectory: true })) roots.push(root);
+		} catch {
+			// Unreadable root: treat it like a missing one.
+		}
+	}
+	return roots;
 }
 
 /**
@@ -78,17 +120,6 @@ export interface ArtifactScan {
 	rootNewest: number | null;
 }
 
-/** `du -sk`, returning bytes or null when the path is missing. */
-export async function duBytes(path: string): Promise<number | null> {
-	const { success, stdout } = await runCommand(["du", "-sk", path], {
-		stdout: "piped",
-		stderr: "null",
-	});
-	if (!success || !stdout) return null;
-	const kb = Number.parseInt(stdout.split("\t")[0], 10);
-	return Number.isFinite(kb) ? kb * 1024 : null;
-}
-
 /** Whether a path exists; verifies that a privileged removal really landed. */
 export async function pathExists(path: string): Promise<boolean> {
 	try {
@@ -97,6 +128,81 @@ export async function pathExists(path: string): Promise<boolean> {
 	} catch {
 		return false;
 	}
+}
+
+/**
+ * Recursively sum regular-file sizes below `path`, skipping symlinks and never
+ * following them. Returns null when the path itself is missing or a symlink.
+ */
+async function treeBytes(path: string): Promise<number | null> {
+	let info;
+	try {
+		info = await lstat(path);
+	} catch {
+		return null;
+	}
+	if (info.isSymbolicLink()) return null;
+	if (!info.isDirectory()) return info.size;
+
+	let bytes = 0;
+	let entries: Dirent[];
+	try {
+		entries = await readdir(path, { withFileTypes: true });
+	} catch {
+		return bytes;
+	}
+	for (const entry of entries) {
+		if (entry.isSymbolicLink()) continue;
+		const child = join(path, entry.name);
+		if (entry.isDirectory()) {
+			bytes += (await treeBytes(child)) ?? 0;
+		} else if (entry.isFile()) {
+			try {
+				bytes += (await lstat(child)).size;
+			} catch {
+				// Vanished mid-walk.
+			}
+		}
+	}
+	return bytes;
+}
+
+/**
+ * Directory size in bytes, or null when the path is missing.
+ *
+ * POSIX prefers `du -sk` (fast, and it understands sparse files); Windows has
+ * no `du`, and a machine missing it falls back to a recursive `lstat` walk.
+ * Symlinks are skipped either way. `platform` is injectable so the fallback is
+ * testable from any host.
+ */
+export async function duBytes(
+	path: string,
+	platform: NodeJS.Platform = process.platform,
+): Promise<number | null> {
+	let info;
+	try {
+		info = await lstat(path);
+	} catch {
+		return null;
+	}
+	// Never measure through a symlink: the target may live outside the tree.
+	if (info.isSymbolicLink()) return null;
+
+	if (platform !== "win32") {
+		try {
+			const { success, stdout } = await runCommand(["du", "-sk", path], {
+				stdout: "piped",
+				stderr: "null",
+			});
+			if (success && stdout) {
+				const kb = Number.parseInt(stdout.split("\t")[0], 10);
+				if (Number.isFinite(kb)) return kb * 1024;
+			}
+		} catch {
+			// `du` is not installed; fall through to the recursive walk.
+		}
+	}
+	return treeBytes(path);
 }
 
 /**
@@ -283,18 +389,25 @@ async function findGitCheckouts(root: string): Promise<string[]> {
 }
 
 /**
- * Every git worktree registered by any checkout under `root`, deduplicated by
- * path. Repos under `root` can register worktrees anywhere on disk, and a
- * linked worktree can itself live under `root` for a repo elsewhere, so this
- * discovers from both directions.
+ * Every git worktree registered by any checkout under the given roots,
+ * deduplicated by path. Repos under a root can register worktrees anywhere on
+ * disk, a linked worktree can itself live under a root for a repo elsewhere,
+ * and two roots may overlap, so this discovers from both directions and
+ * dedupes both the checkouts and their worktree sets.
  */
 export async function discoverWorktrees(
-	root: string,
+	roots: readonly string[],
 ): Promise<ParsedWorktree[]> {
 	const seen = new Set<string>();
 	const worktrees: ParsedWorktree[] = [];
+	const checkouts = new Set<string>();
+	for (const root of dedupe(roots)) {
+		for (const checkout of await findGitCheckouts(root)) {
+			checkouts.add(checkout);
+		}
+	}
 
-	for (const checkout of await findGitCheckouts(root)) {
+	for (const checkout of checkouts) {
 		const { success, stdout } = await runCommand(
 			["git", "-C", checkout, "worktree", "list", "--porcelain"],
 			{ stdout: "piped", stderr: "null" },

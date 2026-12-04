@@ -4,8 +4,9 @@
  * Agent and PR workflows create worktrees per task and clean them up when
  * they merge, but abandoned work is common enough that dozens of checkouts
  * (each carrying node_modules and build output) pile up for months. This
- * sweeps every worktree registered by a repo under ~/Developer and removes
- * the ones neither committed nor touched within --days.
+ * sweeps every worktree registered by a repo under the project roots
+ * (`~/Developer`, `~/code`, and their platform equivalents) and removes the
+ * ones neither committed nor touched within --days.
  *
  * Staleness uses two signals — last commit AND last source-file change:
  * a worktree taken yesterday from a branch whose tip is months old still
@@ -31,15 +32,17 @@ import {
 	runCommand,
 } from "../lib/config.ts";
 import {
-	developerRoot,
 	discoverWorktrees,
 	duBytes,
+	existingProjectRoots,
 	isDirtyWorktree,
 	lastCommitMs,
 	newestSourceMtime,
 	type ParsedWorktree,
 	pathExists,
+	projectRoots,
 } from "../lib/devscan.ts";
+import { displayPath } from "../lib/platform.ts";
 import { fmtBytes } from "./clean.ts";
 
 interface WorktreesOptions {
@@ -146,7 +149,7 @@ export async function removeWorktree(
 
 export const worktreesCommand = new Command()
 	.description(
-		"Remove stale git worktrees under ~/Developer. Dry-run by default; pass --apply to delete. Branches are left alone.",
+		"Remove stale git worktrees under your project roots (~/Developer, ~/code, …). Dry-run by default; pass --apply to delete. Branches are left alone.",
 	)
 	.option("--apply", "Actually delete worktrees (default is a dry-run report)")
 	.option(
@@ -162,10 +165,13 @@ export const worktreesCommand = new Command()
 		const apply = options.apply ?? false;
 		const days = options.days ?? 30;
 		const force = options.force ?? false;
-		const root = developerRoot();
+		const roots = await existingProjectRoots();
+		const displayRoots = (roots.length > 0 ? roots : projectRoots()).map((
+			root,
+		) => displayPath(root)).join(", ");
 
 		printHeader(
-			`Stale git worktrees under ~/Developer${
+			`Stale git worktrees under ${displayRoots}${
 				apply ? "" : " (dry run — pass --apply to delete)"
 			}`,
 		);
@@ -174,13 +180,13 @@ export const worktreesCommand = new Command()
 			printError("git not found; nothing to do");
 			return;
 		}
-		if (!(await pathExists(root))) {
-			printInfo("No ~/Developer; nothing to do");
+		if (roots.length === 0) {
+			printInfo(`No project roots found (${displayRoots}); nothing to do`);
 			return;
 		}
 
 		const { stale, active, prunable } = await findStaleWorktrees(
-			await discoverWorktrees(root),
+			await discoverWorktrees(roots),
 			process.cwd(),
 			days,
 		);

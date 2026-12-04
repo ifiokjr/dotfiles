@@ -18,8 +18,15 @@
 
 import { Command } from "@jsr/cliffy__command";
 import type { Dirent } from "node:fs";
-import { lstat, readdir, readFile, realpath, unlink } from "node:fs/promises";
-import { normalize } from "node:path";
+import {
+	lstat,
+	readdir,
+	readFile,
+	realpath,
+	statfs,
+	unlink,
+} from "node:fs/promises";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
 	commandExists,
 	printError,
@@ -32,14 +39,23 @@ import {
 } from "../lib/config.ts";
 import {
 	type ArtifactHit,
-	developerRoot,
 	duBytes,
+	existingProjectRoots,
 	pathExists,
 	planStaleArtifacts,
+	projectRoots,
 } from "../lib/devscan.ts";
 import { isPermissionError, removeTree } from "../lib/fs.ts";
+import {
+	cacheHome,
+	dataHome,
+	displayPath,
+	homeDir,
+	privilegedRmPath,
+	trashRoots,
+} from "../lib/platform.ts";
 
-const HOME = process.env.HOME ?? "/tmp";
+const HOME = homeDir();
 
 interface CleanOptions {
 	apply?: boolean;
@@ -80,33 +96,64 @@ export function parseDfAvailableKilobytes(stdout: string): number | null {
 	return Number.isFinite(kb) ? kb * 1024 : null;
 }
 
-/** Bytes still available on the volume containing `path`, or null. */
-export async function freeBytes(path = "/"): Promise<number | null> {
-	const { success, stdout } = await runCommand(["df", "-k", path], {
-		stdout: "piped",
-	});
-	if (!success || !stdout) return null;
-	return parseDfAvailableKilobytes(stdout);
+/** Default path whose volume is reported: the system drive on Windows. */
+function freeSpacePath(): string {
+	if (process.platform !== "win32") return "/";
+	const drive = process.env.SystemDrive;
+	if (!drive) return process.cwd();
+	return /[\\/]$/.test(drive) ? drive : `${drive}/`;
+}
+
+/**
+ * Bytes still available on the volume containing `path`, or null.
+ *
+ * `statfs` is the portable first choice and works on Windows too; `df -k` is
+ * the fallback for POSIX systems where the syscall is unavailable (and is
+ * absent on Windows, where the result is simply null).
+ */
+export async function freeBytes(
+	path = freeSpacePath(),
+): Promise<number | null> {
+	try {
+		const stats = await statfs(path);
+		const bytes = stats.bavail * stats.bsize;
+		if (Number.isFinite(bytes) && bytes >= 0) return bytes;
+	} catch {
+		// Fall through to df.
+	}
+	if (process.platform === "win32") return null;
+	try {
+		const { success, stdout } = await runCommand(["df", "-k", path], {
+			stdout: "piped",
+			stderr: "null",
+		});
+		if (!success || !stdout) return null;
+		return parseDfAvailableKilobytes(stdout);
+	} catch {
+		// `df` is not installed; statfs was already unavailable.
+		return null;
+	}
 }
 
 /**
  * Build the `cargo-clean-all` invocation. The tool deletes every `target/`
  * directory under a root; `--yes` skips its confirmation prompt, `--keep-days`
  * protects projects that were built recently, and `--skip` avoids scanning
- * macOS system/app dirs that never contain source projects.
+ * system/app dirs that never contain source projects.
  */
-export function cargoCleanAllArgs(keepDays: number, home: string): string[] {
+export function cargoCleanAllArgs(
+	keepDays: number,
+	home: string,
+	platform: NodeJS.Platform = process.platform,
+): string[] {
 	const args = ["cargo-clean-all", "--yes"];
 	if (keepDays > 0) args.push("--keep-days", String(keepDays));
-	for (
-		const dir of [
-			`${home}/Library`,
-			`${home}/Downloads`,
-			`${home}/.Trash`,
-		]
-	) {
-		args.push("--skip", dir);
-	}
+	const skipDirs = platform === "darwin"
+		? ["Library", "Downloads", ".Trash"]
+		: platform === "win32"
+		? ["AppData", "Downloads", "$Recycle.Bin"]
+		: [".cache", ".local/share", "Downloads", ".Trash"];
+	for (const dir of skipDirs) args.push("--skip", join(home, dir));
 	args.push(home);
 	return args;
 }
@@ -240,24 +287,25 @@ async function chromeCloneDir(): Promise<string | null> {
 	return base ? `${base}/X/com.google.Chrome.code_sign_clone` : null;
 }
 
-/** Drop a trailing slash without turning the filesystem root into an empty string. */
-function withoutTrailingSlash(path: string): string {
-	return path.length > 1 ? path.replace(/\/+$/, "") : path;
-}
-
 /**
  * Whether a path may be removed with sudo: strictly inside HOME, and not HOME
- * itself. `..` segments are collapsed first, so `/home/me/../../etc` does not
- * count as inside HOME. The privileged fallback refuses anything else, so a
- * bad value from `pnpm store path` or a platform lookup can never reach
- * `sudo rm -rf`.
+ * itself. Paths are resolved first, so `/home/me/../../etc` does not count as
+ * inside HOME and a sibling sharing the HOME prefix (`/Users/megan` for
+ * `/Users/me`) is rejected. Windows has no sudo path here, so it always
+ * refuses.
  */
-export function isSudoRemovablePath(path: string, home: string): boolean {
-	const root = withoutTrailingSlash(normalize(home));
-	const candidate = withoutTrailingSlash(normalize(path));
-	if (!root.startsWith("/") || !candidate.startsWith("/")) return false;
-	if (candidate === root) return false;
-	return candidate.startsWith(`${root}/`);
+export function isSudoRemovablePath(
+	path: string,
+	home: string,
+	platform: NodeJS.Platform = process.platform,
+): boolean {
+	if (platform === "win32") return false;
+	if (!isAbsolute(path) || !isAbsolute(home)) return false;
+	const root = resolve(home);
+	const candidate = resolve(path);
+	const rel = relative(root, candidate);
+	return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) &&
+		!isAbsolute(rel);
 }
 
 /**
@@ -266,9 +314,11 @@ export function isSudoRemovablePath(path: string, home: string): boolean {
  * Lexical normalization is not enough when an intermediate component is a
  * symlink (`~/store` -> `/`). `rm -rf` follows that link. Resolve the real
  * path and apply the same HOME check to it. Returns null when the path
- * cannot be proven to stay inside HOME.
+ * cannot be proven to stay inside HOME, or on Windows where this privileged
+ * fallback does not exist.
  */
 async function sudoRemovalTarget(target: string): Promise<string | null> {
+	if (process.platform === "win32") return null;
 	if (!isSudoRemovablePath(target, HOME)) return null;
 	let real: string;
 	try {
@@ -276,8 +326,7 @@ async function sudoRemovalTarget(target: string): Promise<string | null> {
 	} catch {
 		return null;
 	}
-	const resolved = withoutTrailingSlash(normalize(real));
-	return isSudoRemovablePath(resolved, HOME) ? resolved : null;
+	return isSudoRemovablePath(real, HOME) ? real : null;
 }
 
 /**
@@ -294,7 +343,7 @@ async function sudoRemovalTarget(target: string): Promise<string | null> {
  */
 export async function removeCachePath(path: string): Promise<boolean> {
 	// A trailing slash would make `rm -rf` follow a symlink into its target.
-	const target = path.replace(/\/+$/, "");
+	const target = path.replace(/[\\/]+$/, "");
 	try {
 		await removeTree(target);
 		return false;
@@ -312,7 +361,7 @@ export async function removeCachePath(path: string): Promise<boolean> {
 		// rm deletes, including when an earlier component was a symlink.
 		const { success } = await runCommand([
 			"sudo",
-			"/bin/rm",
+			privilegedRmPath(),
 			"-rf",
 			removable,
 		]);
@@ -328,40 +377,69 @@ const viaSudo = (privileged: boolean) =>
 /** Extract a dated nightly's date string, e.g. `2026-09-05`. */
 const nightlyDate = (name: string) => name.match(/\d{4}-\d{2}-\d{2}/);
 
-const cacheTargets = (): Target[] => [
-	{
-		label: "Xcode DerivedData",
-		path: `${HOME}/Library/Developer/Xcode/DerivedData`,
-	},
-	{
-		label: "Xcode iOS DeviceSupport",
-		path: `${HOME}/Library/Developer/Xcode/iOS DeviceSupport`,
-	},
-	{
-		label: "Simulator caches",
-		path: `${HOME}/Library/Developer/CoreSimulator/Caches`,
-	},
-	{ label: "npm cache", path: `${HOME}/.npm/_cacache` },
-	{ label: "cargo registry", path: `${HOME}/.cargo/registry` },
-	{ label: "uv cache", path: `${HOME}/.cache/uv` },
-	{ label: "deno cache", path: `${HOME}/.cache/deno` },
-	{
-		label: "deno cache (macOS)",
-		path: `${HOME}/Library/Caches/deno`,
-	},
-	{ label: "gradle caches", path: `${HOME}/.gradle/caches` },
-	{ label: "flutter pub cache", path: `${HOME}/.pub-cache` },
-	{ label: "dart analysis cache", path: `${HOME}/.dartServer` },
-	{ label: "puppeteer browsers", path: `${HOME}/.cache/puppeteer` },
-	{
-		label: "Playwright browsers",
-		path: `${HOME}/Library/Caches/ms-playwright`,
-	},
-	{ label: "Solana build cache", path: `${HOME}/.cache/solana` },
-	{ label: "Nix fetch cache", path: `${HOME}/.cache/nix` },
-	{ label: "gh clone cache", path: `${HOME}/.cache/gh` },
-	{ label: "Codex runtimes cache", path: `${HOME}/.cache/codex-runtimes` },
-];
+/**
+ * Regenerable cache directories for the current platform, deduplicated by
+ * path. macOS-only tool locations (Xcode, Simulator) stay gated to darwin;
+ * everything else hangs off the platform cache home so Linux and Windows get
+ * their own `~/.cache` / `%LOCALAPPDATA%` equivalents.
+ */
+export function cacheTargets(
+	home = HOME,
+	env = process.env,
+	platform: NodeJS.Platform = process.platform,
+): Target[] {
+	const cache = cacheHome(home, env, platform);
+	const targets: Target[] = [];
+	if (platform === "darwin") {
+		targets.push(
+			{
+				label: "Xcode DerivedData",
+				path: join(home, "Library/Developer/Xcode/DerivedData"),
+			},
+			{
+				label: "Xcode iOS DeviceSupport",
+				path: join(home, "Library/Developer/Xcode/iOS DeviceSupport"),
+			},
+			{
+				label: "Simulator caches",
+				path: join(home, "Library/Developer/CoreSimulator/Caches"),
+			},
+		);
+	}
+
+	targets.push(
+		{ label: "npm cache", path: join(home, ".npm/_cacache") },
+		{ label: "cargo registry", path: join(home, ".cargo/registry") },
+		{ label: "uv cache", path: join(cache, "uv") },
+		{ label: "deno cache", path: join(cache, "deno") },
+		{ label: "gradle caches", path: join(home, ".gradle/caches") },
+		{ label: "flutter pub cache", path: join(home, ".pub-cache") },
+		{ label: "dart analysis cache", path: join(home, ".dartServer") },
+		{ label: "puppeteer browsers", path: join(cache, "puppeteer") },
+		{ label: "Playwright browsers", path: join(cache, "ms-playwright") },
+		{ label: "Solana build cache", path: join(cache, "solana") },
+		{ label: "Nix fetch cache", path: join(cache, "nix") },
+		{ label: "gh clone cache", path: join(cache, "gh") },
+		{ label: "Codex runtimes cache", path: join(cache, "codex-runtimes") },
+	);
+
+	if (platform === "win32") {
+		const localAppData = env.LOCALAPPDATA?.trim().replace(/[\\/]+$/, "") ||
+			join(home, "AppData/Local");
+		targets.push({
+			label: "npm cache (Windows)",
+			path: join(localAppData, "npm-cache"),
+		});
+	}
+
+	const seen = new Set<string>();
+	return targets.filter((target) => {
+		const key = target.path.replace(/[\\/]+$/, "");
+		if (seen.has(key)) return false;
+		seen.add(key);
+		return true;
+	});
+}
 
 async function cleanSessions(
 	days: number,
@@ -595,15 +673,22 @@ async function pnpmStorePath(): Promise<string | null> {
 
 /**
  * Directories a pnpm global install can live in: the dotfiles-managed
- * `pnpm-global` workspace and pnpm's own `PNPM_HOME`.
+ * `pnpm-global` workspace and pnpm's own home. pnpm's default home is
+ * `~/Library/pnpm` on macOS and the platform data home (`~/.local/share/pnpm`
+ * or `%LOCALAPPDATA%/pnpm`) elsewhere; `PNPM_HOME` wins on every platform.
  */
-export function pnpmGlobalInstallRoots(home: string): string[] {
-	const dataHome = process.env.XDG_DATA_HOME?.replace(/\/+$/, "");
-	const pnpmHome = process.env.PNPM_HOME?.replace(/\/+$/, "");
-	return [
-		`${dataHome || `${home}/.local/share`}/pnpm-global`,
-		pnpmHome || `${home}/Library/pnpm`,
-	];
+export function pnpmGlobalInstallRoots(
+	home: string,
+	env = process.env,
+	platform: NodeJS.Platform = process.platform,
+): string[] {
+	const managedData = env.XDG_DATA_HOME?.replace(/[\\/]+$/, "") ||
+		join(home, ".local/share");
+	const pnpmHome = env.PNPM_HOME?.replace(/[\\/]+$/, "");
+	const fallback = platform === "darwin"
+		? join(home, "Library/pnpm")
+		: join(dataHome(home, env, platform), "pnpm");
+	return [join(managedData, "pnpm-global"), pnpmHome || fallback];
 }
 
 /**
@@ -746,7 +831,7 @@ async function cleanMbx(apply: boolean): Promise<number> {
 
 /**
  * Delete regenerable build artifacts (node_modules, build, Pods, .dart_tool, …)
- * from dormant projects under ~/Developer.
+ * from dormant projects under every existing project root.
  *
  * A project counts as active — and every artifact in it is kept — when its
  * source (anything that is not an artifact dir or `.git`) changed within the
@@ -758,9 +843,14 @@ async function cleanProjects(
 	apply: boolean,
 	keepDays: number,
 ): Promise<number> {
-	const root = developerRoot();
-	if (!(await pathExists(root))) {
-		printInfo(`No ~/Developer; skipping project build artifacts`);
+	const roots = await existingProjectRoots();
+	if (roots.length === 0) {
+		const configured = projectRoots().map((root) => displayPath(root));
+		printInfo(
+			`No project roots found (${
+				configured.join(", ")
+			}); skipping project build artifacts`,
+		);
 		return 0;
 	}
 	if (!(await commandExists("git"))) {
@@ -771,19 +861,31 @@ async function cleanProjects(
 	const cutoff = keepDays > 0
 		? Date.now() - keepDays * 24 * 60 * 60 * 1000
 		: Number.POSITIVE_INFINITY;
-	const plan = await planStaleArtifacts(root, cutoff);
-	if (plan.keptActive > 0) {
+	const stale: ArtifactHit[] = [];
+	const seen = new Set<string>();
+	let keptActive = 0;
+	for (const root of roots) {
+		const plan = await planStaleArtifacts(root, cutoff);
+		keptActive += plan.keptActive;
+		for (const hit of plan.stale) {
+			// Roots may overlap; never plan the same artifact twice.
+			if (seen.has(hit.path)) continue;
+			seen.add(hit.path);
+			stale.push(hit);
+		}
+	}
+	if (keptActive > 0) {
 		printInfo(
-			`${plan.keptActive} artifact dirs kept in projects touched within the last ${keepDays} days`,
+			`${keptActive} artifact dirs kept in projects touched within the last ${keepDays} days`,
 		);
 	}
-	if (plan.stale.length === 0) {
+	if (stale.length === 0) {
 		printInfo("No stale project artifacts");
 		return 0;
 	}
 
 	const sized: { hit: ArtifactHit; bytes: number }[] = [];
-	for (const hit of plan.stale) {
+	for (const hit of stale) {
 		sized.push({ hit, bytes: (await duBytes(hit.path)) ?? 0 });
 	}
 	sized.sort((a, b) => b.bytes - a.bytes);
@@ -879,21 +981,27 @@ async function cleanNix(apply: boolean): Promise<number> {
 }
 
 async function cleanTrash(apply: boolean): Promise<number> {
-	const trash = `${HOME}/.Trash`;
+	const removals: string[] = [];
 	let bytes = 0;
-	try {
-		for (const name of await readdir(trash)) {
-			const path = `${trash}/${name}`;
-			bytes += (await duBytes(path)) ?? 0;
+	for (const trash of trashRoots(HOME, process.env, process.platform)) {
+		let names: string[];
+		try {
+			names = await readdir(trash);
+		} catch {
+			// Missing trash directory: not an error, just nothing to empty.
+			continue;
 		}
-	} catch {
-		return 0;
+		for (const name of names) {
+			const path = join(trash, name);
+			bytes += (await duBytes(path)) ?? 0;
+			removals.push(path);
+		}
 	}
-	if (bytes === 0) return 0;
+	if (removals.length === 0 || bytes === 0) return 0;
 	if (apply) {
 		try {
-			for (const name of await readdir(trash)) {
-				await removeTree(`${trash}/${name}`);
+			for (const path of removals) {
+				await removeTree(path);
 			}
 			printInfo(`Trash: emptied ${fmtBytes(bytes)}`);
 		} catch (error) {
@@ -972,8 +1080,9 @@ async function cleanRustup(apply: boolean): Promise<number> {
 }
 
 /** Big items that need human judgment; never auto-deleted. */
-function printManualReviewTargets(): void {
+async function printManualReviewTargets(): Promise<void> {
 	printHeader("Also worth reviewing manually (not auto-deleted)");
+	const roots = await existingProjectRoots();
 	const notes: [string, string][] = [
 		[
 			"~/Downloads — installers, archives, torrents",
@@ -996,34 +1105,47 @@ function printManualReviewTargets(): void {
 			"`avdmanager delete avd -n <name>` for unused devices",
 		],
 		[
-			"~/Library/Application Support/MobileSync/Backup — iPhone/iPad backups",
-			"delete old device backups in Finder → Devices or Settings → General → Storage",
-		],
-		[
 			"~/.ollama — downloaded models",
 			"`ollama list`, then `ollama rm <model>`",
-		],
-		[
-			"~/Library/Android/sdk — SDK + emulator system images",
-			"`sdkmanager --uninstall` unused platforms/system-images",
-		],
-		[
-			"~/Library/Developer/CoreSimulator/Devices",
-			"`xcrun simctl delete <udid>` or erase unused device types",
-		],
-		[
-			"~/Library/Application Support/Steam — game files",
-			"uninstall unused games in Steam",
-		],
-		[
-			"~/Developer — build output that is deliberately kept",
-			"`dot clean --only projects --apply` removes node_modules/build/Pods in dormant projects; `dist` folders stay — prune those per project when unwanted",
 		],
 		[
 			"~/.codex/thread_history_1.sqlite + logs_2.sqlite — Codex chat DBs",
 			"delete manually only while no Codex session is running",
 		],
 	];
+	if (process.platform === "darwin") {
+		notes.push(
+			[
+				"~/Library/Application Support/MobileSync/Backup — iPhone/iPad backups",
+				"delete old device backups in Finder → Devices or Settings → General → Storage",
+			],
+			[
+				"~/Library/Android/sdk — SDK + emulator system images",
+				"`sdkmanager --uninstall` unused platforms/system-images",
+			],
+			[
+				"~/Library/Developer/CoreSimulator/Devices",
+				"`xcrun simctl delete <udid>` or erase unused device types",
+			],
+			[
+				"~/Library/Application Support/Steam — game files",
+				"uninstall unused games in Steam",
+			],
+		);
+	}
+	if (process.platform === "linux") {
+		notes.push([
+			"~/.cache — regenerable caches not listed above",
+			"`du -sh ~/.cache/*`, then remove large entries you recognise",
+		]);
+	}
+	const rootList = roots.length > 0
+		? roots.map((root) => displayPath(root)).join(", ")
+		: "project roots";
+	notes.push([
+		`${rootList} — build output that is deliberately kept`,
+		"`dot clean --only projects --apply` removes node_modules/build/Pods in dormant projects; `dist` folders stay — prune those per project when unwanted",
+	]);
 	for (const [path, hint] of notes) {
 		printWarning(`${path} — ${hint}`);
 	}
@@ -1098,8 +1220,12 @@ export const cleanCommand = new Command()
 			freed += await cleanMbx(apply);
 		}
 		if (wants("projects")) {
+			const roots = await existingProjectRoots();
+			const displayRoots = (roots.length > 0 ? roots : projectRoots())
+				.map((root) => displayPath(root))
+				.join(", ");
 			printInfo(
-				`Project build artifacts under ~/Developer (keeping projects touched in the last ${projectsKeepDays} days):`,
+				`Project build artifacts in ${displayRoots} (keeping projects touched in the last ${projectsKeepDays} days):`,
 			);
 			freed += await cleanProjects(apply, projectsKeepDays);
 		}
@@ -1114,7 +1240,7 @@ export const cleanCommand = new Command()
 			freed += await cleanTrash(apply);
 		}
 
-		if (!apply) printManualReviewTargets();
+		if (!apply) await printManualReviewTargets();
 		printSummary(freed, apply);
 
 		if (apply) {
