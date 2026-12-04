@@ -475,3 +475,22 @@ test("discoverWorktrees aggregates multiple roots and duplicates", async () => {
 		await rm(root, { recursive: true, force: true });
 	}
 });
+
+test("duBytes measures files and dirs without following symlinks", async () => {
+	const root = await mkdtemp(join(tmpdir(), "devscan-du-"));
+	try {
+		await writeFile(`${root}/a`, "12345", "utf8");
+		await mkdir(`${root}/nested`);
+		await writeFile(`${root}/nested/b`, "1234567", "utf8");
+		await symlink(root, `${root}/link`);
+
+		// win32 forces the recursive lstat walk regardless of the host.
+		expect(await duBytes(`${root}/a`, "win32")).toBe(5);
+		expect(await duBytes(root, "win32")).toBe(12);
+		// A symlink is never measured through to its target.
+		expect(await duBytes(`${root}/link`, "win32")).toBeNull();
+		expect(await duBytes(`${root}/missing`, "win32")).toBeNull();
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
