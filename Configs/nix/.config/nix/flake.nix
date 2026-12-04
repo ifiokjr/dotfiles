@@ -67,6 +67,8 @@
       homebrew-bundle,
     }:
     let
+      lib = nixpkgs.lib;
+
       supportedSystems = [
         "aarch64-darwin"
         "x86_64-darwin"
@@ -552,20 +554,24 @@
       # The configuration is read from machine.nix in NIX_USER_CONFIG_DIR.
       # --impure flag is required to read gitignored machine.nix via env var.
 
-      # Default configuration loaded from machine.nix
-      darwinConfigurations.default =
+      # Default configuration loaded from machine.nix, exposed only on Darwin.
+      # On Linux `machineConfig.system` is a Linux platform, and a Darwin system
+      # built with it trips nix-homebrew's Apple-only assertions.
+      darwinConfigurations =
         let
           machineConfig = loadMachineConfig;
         in
-        mkDarwinConfig {
-          system = machineConfig.system;
-          username = machineConfig.username;
-          hostname = machineConfig.hostname or null;
-          lite = machineConfig.lite or false;
-          isDesktop = machineConfig.isDesktop or false;
-          alwaysOn = machineConfig.alwaysOn or false;
-          unattendedSudo = machineConfig.unattendedSudo or false;
-          presets = machineConfig.presets or [ ];
+        lib.optionalAttrs (lib.hasSuffix "-darwin" machineConfig.system) {
+          default = mkDarwinConfig {
+            system = machineConfig.system;
+            username = machineConfig.username;
+            hostname = machineConfig.hostname or null;
+            lite = machineConfig.lite or false;
+            isDesktop = machineConfig.isDesktop or false;
+            alwaysOn = machineConfig.alwaysOn or false;
+            unattendedSudo = machineConfig.unattendedSudo or false;
+            presets = machineConfig.presets or [ ];
+          };
         };
 
       # Standalone home-manager configuration (for Linux or non-Darwin use)
