@@ -49,6 +49,18 @@ let
   # not wrapped here: the pnpm group already manages `@opencode/cli` globally,
   # and a second install would just be another version to drift.
   agentApps = builtins.elem "agent-apps" presets;
+
+  # 1Password SSH agent socket path by platform. Headless Linux hosts (such as
+  # cloud VMs and CI) do not run the 1Password desktop app, so omit
+  # IdentityAgent there instead of pointing OpenSSH at a macOS-only Group
+  # Containers socket that does not exist.
+  sshIdentityAgent =
+    if pkgs.stdenv.hostPlatform.isDarwin then
+      ''"~/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock"''
+    else if pkgs.stdenv.hostPlatform.isLinux && isDesktop then
+      "~/.1password/agent.sock"
+    else
+      null;
 in
 {
   # Home Manager configuration for nix-darwin integration
@@ -367,7 +379,6 @@ in
             ProxyCommand ${tailscaleSshProxy} %h %p
             UserKnownHostsFile ~/.ssh/known_hosts.tailscale
             StrictHostKeyChecking accept-new
-            IdentityAgent "~/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock"
 
         Host mini02
             HostName mini02.tailbfc6bf.ts.net
@@ -376,7 +387,6 @@ in
             ProxyCommand ${tailscaleSshProxy} %h %p
             UserKnownHostsFile ~/.ssh/known_hosts.tailscale
             StrictHostKeyChecking accept-new
-            IdentityAgent "~/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock"
 
         Host mini03
             HostName mini03.tailbfc6bf.ts.net
@@ -385,7 +395,6 @@ in
             ProxyCommand ${tailscaleSshProxy} %h %p
             UserKnownHostsFile ~/.ssh/known_hosts.tailscale
             StrictHostKeyChecking accept-new
-            IdentityAgent "~/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock"
 
         # GCP cloud VM (Spot e2-standard-8) via Tailscale SSH.
         Host agy01
@@ -395,7 +404,6 @@ in
             ProxyCommand ${tailscaleSshProxy} %h %p
             UserKnownHostsFile ~/.ssh/known_hosts.tailscale
             StrictHostKeyChecking accept-new
-            IdentityAgent "~/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock"
 
         # GitHub uses the normal on-disk key. The headless Minis do not run
         # 1Password, so an agent-only identity fails there with
@@ -407,8 +415,9 @@ in
             IdentityAgent none
 
         Host *
-            IdentityAgent "~/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock"
-            # Tailscale falls back to DERP relays when no direct path is
+        ${
+          lib.optionalString (sshIdentityAgent != null) "    IdentityAgent ${sshIdentityAgent}\n"
+        }    # Tailscale falls back to DERP relays when no direct path is
             # available, and relayed connections can silently drop during long
             # commands. Keep sessions alive across those hiccups.
             ServerAliveInterval 15
