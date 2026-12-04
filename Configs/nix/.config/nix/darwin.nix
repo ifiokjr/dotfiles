@@ -90,7 +90,8 @@ in
   # This ensures proper privilege handling during activation (no TTY issues).
   nix-homebrew = {
     enable = true;
-    enableRosetta = true;
+    # Rosetta only exists on Apple Silicon; Intel Macs and Linux reject it.
+    enableRosetta = pkgs.stdenv.hostPlatform.isAarch64;
     user = username;
     autoMigrate = true;
     taps = {
