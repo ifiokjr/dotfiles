@@ -92,7 +92,7 @@ test("findStaleWorktrees partitions by commits, file changes, cwd, and liveness"
 		ageDirAndContents(`${root}/wt-edited`);
 		await writeFile(`${root}/wt-edited/scratch.dart`, "// wip", "utf8");
 
-		const discovered = await discoverWorktrees(root);
+		const discovered = await discoverWorktrees([root]);
 
 		const fromOutside = await findStaleWorktrees(discovered, root, 30);
 		expect(fromOutside.stale.map((wt) => wt.path)).toEqual([`${root}/wt-old`]);
@@ -137,7 +137,7 @@ test("removeWorktree removes clean trees and forces dirty ones on demand", async
 		ageDirAndContents(`${root}/wt-dirty`);
 
 		const clean = (await findStaleWorktrees(
-			await discoverWorktrees(root),
+			await discoverWorktrees([root]),
 			root,
 			30,
 		)).stale.find((wt) => wt.path === `${root}/wt-clean`)!;
@@ -146,7 +146,7 @@ test("removeWorktree removes clean trees and forces dirty ones on demand", async
 
 		// Git refuses to remove a dirty worktree without --force.
 		const dirty = (await findStaleWorktrees(
-			await discoverWorktrees(root),
+			await discoverWorktrees([root]),
 			root,
 			30,
 		)).stale.find((wt) => wt.path === `${root}/wt-dirty`)!;
@@ -175,7 +175,7 @@ test("locked worktrees are flagged so deletion can be skipped", async () => {
 		await git(repo, ["worktree", "lock", `${root}/wt-locked`]);
 
 		const stale = (await findStaleWorktrees(
-			await discoverWorktrees(root),
+			await discoverWorktrees([root]),
 			root,
 			30,
 		)).stale;

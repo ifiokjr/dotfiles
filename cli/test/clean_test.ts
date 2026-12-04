@@ -13,8 +13,10 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+	cacheTargets,
 	cargoCleanAllArgs,
 	fmtBytes,
+	freeBytes,
 	isSudoRemovablePath,
 	mbxGcArgs,
 	parseDfAvailableKilobytes,
@@ -25,6 +27,12 @@ import {
 	selectPnpmStoresToRemove,
 } from "../commands/clean.ts";
 import { isPermissionError } from "../lib/fs.ts";
+import {
+	cacheHome,
+	dataHome,
+	privilegedRmPath,
+	trashRoots,
+} from "../lib/platform.ts";
 
 test("fmtBytes formats human-readable sizes", () => {
 	expect(fmtBytes(0)).toBe("0 B");
@@ -57,6 +65,48 @@ test("parseDfAvailableKilobytes returns null on bad input", () => {
 		.toBeNull();
 });
 
+test("freeBytes reads available space through statfs", async () => {
+	const bytes = await freeBytes(tmpdir());
+	expect(bytes).not.toBeNull();
+	expect(bytes ?? 0).toBeGreaterThan(0);
+});
+
+test("freeBytes returns null when statfs and df both fail", async () => {
+	expect(await freeBytes(join(tmpdir(), "dot-clean-no-such-path"))).toBeNull();
+});
+
+test("cacheHome and dataHome follow XDG then platform defaults", () => {
+	expect(cacheHome("/Users/me", {}, "darwin")).toBe(
+		join("/Users/me", "Library/Caches"),
+	);
+	expect(dataHome("/Users/me", {}, "darwin")).toBe(
+		join("/Users/me", "Library/Application Support"),
+	);
+	expect(cacheHome("/home/me", {}, "linux")).toBe(join("/home/me", ".cache"));
+	expect(dataHome("/home/me", {}, "linux")).toBe(
+		join("/home/me", ".local/share"),
+	);
+	expect(cacheHome("/home/me", { XDG_CACHE_HOME: "/cache/" }, "linux")).toBe(
+		"/cache",
+	);
+	expect(dataHome("/home/me", { XDG_DATA_HOME: "/data/" }, "linux")).toBe(
+		"/data",
+	);
+	expect(
+		cacheHome(
+			"C:\\Users\\me",
+			{ LOCALAPPDATA: "C:\\Users\\me\\AppData\\Local" },
+			"win32",
+		),
+	).toBe("C:\\Users\\me\\AppData\\Local");
+});
+
+test("privilegedRmPath picks the absolute rm per platform", () => {
+	expect(privilegedRmPath("darwin")).toBe("/bin/rm");
+	expect(privilegedRmPath("linux")).toBe("/usr/bin/rm");
+	expect(privilegedRmPath("freebsd")).toBe("/usr/bin/rm");
+});
+
 test("cargoCleanAllArgs skips confirmation by default", () => {
 	const args = cargoCleanAllArgs(0, "/home/test");
 	expect(args[0]).toBe("cargo-clean-all");
@@ -65,14 +115,27 @@ test("cargoCleanAllArgs skips confirmation by default", () => {
 	expect(args[args.length - 1]).toBe("/home/test");
 });
 
-test("cargoCleanAllArgs keeps recent projects and skips system dirs", () => {
-	const args = cargoCleanAllArgs(7, "/Users/test");
-	expect(args.includes("--keep-days")).toBe(true);
-	expect(args.includes("7")).toBe(true);
-	expect(args.filter((arg) => arg === "--skip").length).toBe(3);
-	expect(args.includes("/Users/test/Library")).toBe(true);
-	expect(args.includes("/Users/test/Downloads")).toBe(true);
-	expect(args.includes("/Users/test/.Trash")).toBe(true);
+test("cargoCleanAllArgs keeps recent projects and skips platform dirs", () => {
+	const darwin = cargoCleanAllArgs(7, "/Users/test", "darwin");
+	expect(darwin.includes("--keep-days")).toBe(true);
+	expect(darwin.includes("7")).toBe(true);
+	expect(darwin.filter((arg) => arg === "--skip").length).toBe(3);
+	expect(darwin.includes(join("/Users/test", "Library"))).toBe(true);
+	expect(darwin.includes(join("/Users/test", "Downloads"))).toBe(true);
+	expect(darwin.includes(join("/Users/test", ".Trash"))).toBe(true);
+
+	const linux = cargoCleanAllArgs(7, "/home/test", "linux");
+	expect(linux.filter((arg) => arg === "--skip").length).toBe(4);
+	expect(linux.includes(join("/home/test", ".cache"))).toBe(true);
+	expect(linux.includes(join("/home/test", ".local/share"))).toBe(true);
+	expect(linux.includes(join("/home/test", "Downloads"))).toBe(true);
+	expect(linux.includes(join("/home/test", ".Trash"))).toBe(true);
+
+	const win32 = cargoCleanAllArgs(7, "C:\\Users\\test", "win32");
+	expect(win32.filter((arg) => arg === "--skip").length).toBe(3);
+	expect(win32.includes(join("C:\\Users\\test", "AppData"))).toBe(true);
+	expect(win32.includes(join("C:\\Users\\test", "Downloads"))).toBe(true);
+	expect(win32.includes(join("C:\\Users\\test", "$Recycle.Bin"))).toBe(true);
 });
 
 test("mbxGcArgs previews with dry-run and reads JSON", () => {
@@ -209,7 +272,21 @@ test("isSudoRemovablePath allows only paths inside HOME", () => {
 	).toBe(false);
 	// A `..` that stays inside HOME is still removable.
 	expect(isSudoRemovablePath("/Users/me/foo/../.npm", "/Users/me")).toBe(true);
+	// Only the `..` entry itself escapes; a name that merely starts with dots
+	// is still inside HOME.
+	expect(isSudoRemovablePath("/Users/me/..cache", "/Users/me")).toBe(true);
 	expect(isSudoRemovablePath("etc", "/Users/me")).toBe(false);
+	// There is no sudo fallback on Windows.
+	expect(isSudoRemovablePath("/Users/me/.npm", "/Users/me", "win32")).toBe(
+		false,
+	);
+	expect(
+		isSudoRemovablePath(
+			"C:\\Users\\me\\AppData\\Local\\npm-cache",
+			"C:\\Users\\me",
+			"win32",
+		),
+	).toBe(false);
 });
 
 test("removeCachePath removes a user-owned cache without sudo", async () => {
@@ -229,7 +306,7 @@ test("removeCachePath retries with sudo for root-owned entries", async () => {
 			expect(await removeCachePath(dir)).toBe(true);
 			expect(await pathExists(dir)).toBe(false);
 			expect((await readFile(logPath, "utf8")).trim()).toBe(
-				`/bin/rm -rf ${dir}`,
+				`${privilegedRmPath()} -rf ${dir}`,
 			);
 		});
 	} finally {
@@ -333,27 +410,96 @@ test("selectPnpmStoresToRemove keeps stores global installs reference", () => {
 	expect(selectPnpmStoresToRemove(root, ["v11"], [])).toEqual([`${root}/v11`]);
 });
 
-test("pnpmGlobalInstallRoots covers the managed and PNPM_HOME layouts", () => {
-	const previousData = process.env.XDG_DATA_HOME;
-	const previousPnpm = process.env.PNPM_HOME;
-	try {
-		delete process.env.XDG_DATA_HOME;
-		delete process.env.PNPM_HOME;
-		expect(pnpmGlobalInstallRoots("/Users/me")).toEqual([
-			"/Users/me/.local/share/pnpm-global",
-			"/Users/me/Library/pnpm",
-		]);
+test("trashRoots follows each platform's trash layout", () => {
+	expect(trashRoots("/Users/me", {}, "darwin")).toEqual([
+		join("/Users/me", ".Trash"),
+	]);
+	expect(trashRoots("/home/me", {}, "linux")).toEqual([
+		join("/home/me", ".local/share/Trash/files"),
+		join("/home/me", ".Trash"),
+	]);
+	expect(
+		trashRoots("/home/me", { XDG_DATA_HOME: "/data/" }, "linux"),
+	).toEqual([join("/data", "Trash/files"), join("/home/me", ".Trash")]);
+	// The Recycle Bin is not a plain directory, so Windows empties nothing.
+	expect(trashRoots("C:\\Users\\me", {}, "win32")).toEqual([]);
+});
 
-		process.env.XDG_DATA_HOME = "/Users/me/.data/";
-		process.env.PNPM_HOME = "/Users/me/.pnpm/";
-		expect(pnpmGlobalInstallRoots("/Users/me")).toEqual([
-			"/Users/me/.data/pnpm-global",
-			"/Users/me/.pnpm",
-		]);
-	} finally {
-		if (previousData === undefined) delete process.env.XDG_DATA_HOME;
-		else process.env.XDG_DATA_HOME = previousData;
-		if (previousPnpm === undefined) delete process.env.PNPM_HOME;
-		else process.env.PNPM_HOME = previousPnpm;
-	}
+test("cacheTargets gates macOS entries and dedupes paths", () => {
+	const home = "/Users/me";
+	const darwin = cacheTargets(home, {}, "darwin");
+	const darwinPaths = darwin.map((target) => target.path);
+	expect(darwinPaths).toContain(
+		join(home, "Library/Developer/Xcode/DerivedData"),
+	);
+	expect(darwinPaths).toContain(join(home, "Library/Caches/ms-playwright"));
+	expect(darwinPaths).not.toContain(join(home, "npm-cache"));
+	// `~/.cache/deno` and `~/Library/Caches/deno` used to be separate entries;
+	// the platform cache home now collapses them.
+	expect(
+		darwinPaths.filter((path) => path === join(home, "Library/Caches/deno")),
+	)
+		.toHaveLength(1);
+	expect(darwin.length).toBe(new Set(darwinPaths).size);
+
+	const linux = cacheTargets(home, { XDG_CACHE_HOME: "/cache" }, "linux");
+	const linuxPaths = linux.map((target) => target.path);
+	expect(linuxPaths).toContain(join("/cache", "deno"));
+	expect(linuxPaths).toContain(join("/cache", "ms-playwright"));
+	expect(linuxPaths).not.toContain(
+		join(home, "Library/Developer/Xcode/DerivedData"),
+	);
+	expect(linux.length).toBe(new Set(linuxPaths).size);
+
+	const win32 = cacheTargets(
+		"C:\\Users\\me",
+		{ LOCALAPPDATA: "C:\\Users\\me\\AppData\\Local" },
+		"win32",
+	);
+	const win32Paths = win32.map((target) => target.path);
+	expect(win32Paths).toContain(
+		join("C:\\Users\\me\\AppData\\Local", "npm-cache"),
+	);
+	expect(win32Paths).not.toContain(
+		join("C:\\Users\\me\\Library/Developer/Xcode/DerivedData"),
+	);
+	expect(win32.length).toBe(new Set(win32Paths).size);
+});
+
+test("pnpmGlobalInstallRoots covers the managed and platform layouts", () => {
+	expect(pnpmGlobalInstallRoots("/Users/me", {}, "darwin")).toEqual([
+		join("/Users/me", ".local/share/pnpm-global"),
+		join("/Users/me", "Library/pnpm"),
+	]);
+	expect(
+		pnpmGlobalInstallRoots("/Users/me", {
+			XDG_DATA_HOME: "/Users/me/.data/",
+			PNPM_HOME: "/Users/me/.pnpm/",
+		}, "darwin"),
+	).toEqual([
+		join("/Users/me/.data", "pnpm-global"),
+		"/Users/me/.pnpm",
+	]);
+	expect(pnpmGlobalInstallRoots("/home/me", {}, "linux")).toEqual([
+		join("/home/me", ".local/share/pnpm-global"),
+		join("/home/me", ".local/share/pnpm"),
+	]);
+	expect(
+		pnpmGlobalInstallRoots(
+			"/home/me",
+			{ PNPM_HOME: "/home/me/.pnpm" },
+			"linux",
+		),
+	).toEqual([
+		join("/home/me", ".local/share/pnpm-global"),
+		"/home/me/.pnpm",
+	]);
+	expect(
+		pnpmGlobalInstallRoots("/home/me", {
+			LOCALAPPDATA: "/home/me/AppData/Local",
+		}, "win32"),
+	).toEqual([
+		join("/home/me", ".local/share/pnpm-global"),
+		join("/home/me/AppData/Local", "pnpm"),
+	]);
 });
