@@ -387,6 +387,16 @@ in
             StrictHostKeyChecking accept-new
             IdentityAgent "~/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock"
 
+        # GCP cloud VM (Spot e2-standard-8) via Tailscale SSH.
+        Host agy01
+            HostName agy01.tailbfc6bf.ts.net
+            User ifiokjr
+            IdentityFile ~/.ssh/google_compute_engine
+            ProxyCommand ${tailscaleSshProxy} %h %p
+            UserKnownHostsFile ~/.ssh/known_hosts.tailscale
+            StrictHostKeyChecking accept-new
+            IdentityAgent "~/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock"
+
         # GitHub uses the normal on-disk key. The headless Minis do not run
         # 1Password, so an agent-only identity fails there with
         # "Permission denied (publickey)".
