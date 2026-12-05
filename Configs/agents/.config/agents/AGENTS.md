@@ -75,6 +75,22 @@ Match each subagent's intelligence to the task, and check live provider usage be
 - **Tri-provider council (`dot models council`):** for high-stakes reviews across independent providers, use `antigravity` / `gemini-4-neon`, `claudeAgent` / `claude-opus-5-5`, and `codex` / `gpt-6.2-sol` at `high` reasoning.
 - **Climb only when the rung below actually fails.** Give an implementation child that will commit `isolation: "worktree"`, never the parent checkout.
 
+## T3 Code environments: remote-first
+
+T3 Code work runs on linked environments. Prefer the remote machines; `bring-the-heat-yo` is the orchestrator, not the default build box.
+
+| Environment                                     | Role                                                                                   | Guardrails                                                    |
+| ----------------------------------------------- | -------------------------------------------------------------------------------------- | ------------------------------------------------------------- |
+| `agy01` (Linux, ~500 GB)                        | Default workhorse for coding, builds, tests, and long-running work                     | Keep `/` under 100 GB used                                    |
+| `bring-the-heat-yo` (main Mac)                  | Orchestration, review, and work that needs macOS: Xcode, simulators, devices, Keychain | Keep more than 500 GB free; routine fleet jobs never clean it |
+| `mini01`, `mini02`, `mini03` (256 GB Mac minis) | Light, well-scoped tasks only                                                          | At most 2 live threads per mini; keep more than 50 GB free    |
+
+- **Default to `agy01`.** Start new work there unless it genuinely needs macOS hardware or I name another machine. When delegating, set `target.environmentId` to `agy01` explicitly; a child inherits the parent's machine otherwise. Move a thread that outgrows a mini or the main Mac with `t3_thread_handoff`.
+- **Treat two live threads per mini as the ceiling.** A live thread is running, queued, starting, or waiting on a turn; settled, completed, and archived threads do not count. Before starting a thread on a mini, check its live threads and free space. At the cap, under elevated memory pressure, or below 50 GB free, use `agy01` or wait instead of starting a third.
+- **Every mini thread cleans up after itself before its last turn.** Stop the dev servers, watchers, test runners, and simulators it started. Commit and push its work. Remove worktrees it created once their work is merged or abandoned, and delete regenerable build output it produced (`mbx gc` for Rust; `flutter clean` only when no preview needs the build). Never remove another thread's worktree or uncommitted work. If cleanup is unsafe, say what remains and where.
+- **Regular fleet cleanup is already scheduled.** The `Daily fleet check and cleanup` and `Hourly environment health and disk check` jobs own routine cleanup of the four remotes. Do not duplicate them in an ordinary thread. They may stop builds and delete regenerable caches, but never another thread's work.
+- **Never clean `bring-the-heat-yo` as part of routine fleet work.** It has the headroom; the remotes do not. Clean it only when I ask.
+
 ## Orchestrating work
 
 A session is the project's working memory, not a per-task scratchpad. Keep one long-running thread per project, let it accumulate decisions and context, and start a new thread only when I ask or when the work needs a separate checkout.
