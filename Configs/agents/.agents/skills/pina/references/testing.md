@@ -2,11 +2,13 @@
 
 ## Choose the smallest useful layer
 
-- Pure parsing, arithmetic, and state-transition logic: ordinary Rust unit tests.
+- Pure parsing, arithmetic, and state-transition logic: ordinary Rust unit tests and stateful `proptest` suites.
 - Account metadata, instruction execution, and expected `ProgramError` values: Mollusk or the project's established VM harness.
 - Entrypoint, deployment, linker, or serialized-program behavior: an SBF build plus an integration test.
 - Public macro or IDL changes: fixture tests and generated-artifact drift checks.
 - Layout or borrowing invariants: focused boundary tests; use Miri only when the repository already supports it or the task specifically warrants it.
+- Bit-precise guard, checked-math, and compact-sizing invariants: `#[cfg(kani)]` proof harnesses (scaffolded with `pina spec --format kani`).
+- Compiled sBPF v3 bytecode proofs: export logical-PC traces via `pina profile trace --export-pcs <DIR>` and scaffold overlays via `pina spec --format qedoverlay` (or `--format cvlr` for out-of-tree Certora CVLR). Keep external verifiers out-of-tree and never claim a proof covers properties outside its TCB or replaces an audit.
 
 Test the rejected path as well as the successful path for authorization and validation changes. Verify that failed instructions leave relevant account data and lamports unchanged.
 
@@ -45,11 +47,11 @@ Prefer the project-aware build, which uses the discovered program, pinned toolch
 pina build
 ```
 
-`pina build` runs the Agave `cargo build-sbf` driver with the `bpf-entrypoint` feature (plus `--lto` for a `cdylib`-only crate) and then refreshes the IDL. The scaffold's `cargo build-program` alias runs the same driver without the IDL step. Use them when diagnosing a compiler or linker invocation; do not substitute a hand-rolled `--target bpfel-unknown-none` build, which the scaffold configures no linker for.
+`pina build` runs the Agave `cargo build-sbf` driver with `--arch v3` and the `bpf-entrypoint` feature (plus `--lto` for a `cdylib`-only crate) and then refreshes the IDL. The scaffold's `cargo build-program` alias passes `--arch v3` without the IDL step. Confirm `readelf -h program.so` reports `Flags: 0x3`. Use them when diagnosing a compiler or linker invocation; do not substitute a hand-rolled `--target bpfel-unknown-none` build, which the scaffold configures no linker for.
 
 Do not silently skip an SBF-dependent test because the artifact is missing. Build it or report the missing prerequisite.
 
-Generated Surfpool tests use the embedded SDK with dynamic ports and explicit teardown. Cargo remains attached to the terminal so test output and interrupts behave normally. Use `pina dev` for a persistent foreground Surfnet; Surfpool owns terminal input, output, errors, prompts, and Ctrl-C for that lifecycle. It is offline unless the user explicitly selects a network or RPC URL. Prefer a named network. An explicit RPC URL must be credential-free HTTP(S) with a host and no user information, query, fragment, or control character. Because Surfpool receives it in child-process arguments, never place a secret anywhere in the URL, including its host or path. The first run requires `pina dev --yes`; inspect and commit the generated `txtx.yml` before ordinary development. Do not replace either workflow with a fixed-port daemon and a readiness sleep.
+Generated Surfpool tests drive the `surfpool` CLI as an isolated offline subprocess with dynamic loopback ports and explicit teardown. Surfpool is resolved explicitly (never auto-downloaded) from `PINA_SURFPOOL`, Pina's managed cache (`pina tools install surfpool` / `pina tools install --all`), and then `PATH` (emitting a warning). Cargo remains attached to the terminal so test output and interrupts behave normally. Use `pina dev` for a persistent foreground Surfnet; Surfpool owns terminal input, output, errors, prompts, and Ctrl-C for that lifecycle. It is offline unless the user explicitly selects a network or RPC URL. Prefer a named network. An explicit RPC URL must be credential-free HTTP(S) with a host and no user information, query, fragment, or control character. Because Surfpool receives it in child-process arguments, never place a secret anywhere in the URL, including its host or path. The first run requires `pina dev --yes`; inspect and commit the generated `txtx.yml` before ordinary development. Do not replace either workflow with a fixed-port daemon and a readiness sleep.
 
 ## Generated contracts
 

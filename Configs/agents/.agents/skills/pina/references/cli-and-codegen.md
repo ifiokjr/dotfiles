@@ -19,6 +19,7 @@ pina init --help
 pina lint --help
 pina locks --help
 pina map --help
+pina spec --help
 pina test --help
 pina dev --help
 pina keys --help
@@ -125,17 +126,32 @@ A writable PDA whose seeds are all constants has one address, so every instructi
 
 `pina map` renders the same analysis as one self-contained HTML page (default `<target>/pina/map.html`; stdout is only the path, so `open "$(pina map)"` works) for a human to explore: a lock chart of instructions against accounts, hotspot plates, conflict tracing, and per-instruction and per-account detail. Agents should read `pina map --json` or `pina locks --json` rather than the HTML.
 
-## Deterministic build artifacts
+## Formal specifications
 
-Use the verified-build backend when you need a deterministic SBF artifact:
+Generate Spec Cards and verifier skeletons from the program's parsed IR, migration envelopes, and static lock analysis:
 
 ```sh
+pina spec
+pina spec --format kani --instruction increment
+pina spec --format qedoverlay --output ./proofs/program.qedoverlay.toml
+pina spec --format cvlr --output ./certora/spec.rs
+pina spec --format json
+```
+
+`pina spec` computes exact PinaPod field byte offsets (including discriminators and migration-version widths), PDA derivations, account constraints, and write-lock hotspots, while leaving economic invariants as explicit `TODO(human)` markers. Never fabricate protocol economics automatically. Keep external GPLv3/AGPL verification tools strictly out-of-tree.
+
+## Deterministic build artifacts
+
+Use Pina's native air-gapped container builder when you need a deterministic SBF artifact:
+
+```sh
+pina verify audit-build
 pina build --verify
 ```
 
-This requires an exact `solana-verify 0.5.1` installation, a working Docker-compatible daemon, a root `Cargo.lock`, the generated Solana CLI workspace metadata, and a completely clean Git worktree. Pina does not install or update these prerequisites.
+This requires Docker or Podman, a tracked workspace `Cargo.lock`, and a completely clean Git worktree. No external `solana-verify` binary is required (pass `--solana-verify` only when opting into the legacy 0.5.2 wrapper). Configure decoupled `anza-xyz/platform-tools` pins under `[verify]` in `pina.toml` or pass `--platform-tools`, `--agave`, `--sbpf-arch`, or a Day-0 `--toolchain-catalog`. Inspect the pinned catalog with `pina verify toolchains`.
 
-The successful command prints the canonical `target/deploy` artifact, the generated IDL, a content-addressed SBF artifact, and its Pina-local build-record path. Keep the printed record and adjacent SBF together; consumers recompute the executable hash before trusting the record.
+The successful command prints the canonical `target/deploy` artifact, the generated IDL, a content-addressed SBF artifact, and its versioned `build-record.v2` (in-toto v1) JSON receipt with Pina-free reproduction steps (`requiresPina: false`). Keep the printed record and adjacent SBF together; consumers recompute the executable hash before trusting the record.
 
 `pina build --verify` creates deterministic build inputs and outputs. It does not compare the artifact with an on-chain program or record an on-chain verification result.
 
@@ -181,7 +197,7 @@ pina idl publish --cluster devnet --file ./idl.json \
 For review, multisig, or DAO signing, export every transaction the official planner requires without submitting any:
 
 ```sh
-pina idl publish --cluster mainnet-beta --file ./idl.json \
+pina idl publish --cluster mainnet --file ./idl.json \
   --export <MULTISIG_ADDRESS> --output ./idl-plan.txt
 ```
 
@@ -242,31 +258,37 @@ pina profile trace
 pina profile trace --filter increment --instruction increment
 pina profile trace --json > trace.json
 pina profile trace --folded > stacks.folded
+pina profile trace --export-pcs ./target/pcs
 ```
 
-The program's `mollusk-svm` dev-dependency must enable `features = ["register-tracing"]`; when no trace is recorded, the error prints the exact line to add. Tests must load the program by name so `SBF_OUT_DIR` can point at the traced build. Every executed SBF instruction costs 1 CU; syscalls are listed by name and call site but their runtime charges are not included. Read the hottest lines and inclusive function costs before changing code, and treat a "debug information changed code generation" warning as a sign that counts are approximate for the deployed build. `--trace-dir <target>/pina/trace/traces` re-analyzes the last run without rebuilding.
+The program's `mollusk-svm` dev-dependency must enable `features = ["register-tracing"]`; when no trace is recorded, the error prints the exact line to add. Tests must load the program by name so `SBF_OUT_DIR` can point at the traced build. Every executed SBF instruction costs 1 CU; syscalls are listed by name and call site but their runtime charges are not included. Read the hottest lines and inclusive function costs before changing code, and treat a "debug information changed code generation" warning as a sign that counts are approximate for the deployed build. `--trace-dir <target>/pina/trace/traces` re-analyzes the last run without rebuilding. `--export-pcs <DIR>` writes one logical-PC `.pcs` file per traced execution path (collapsing two-slot `lddw` instructions through `pina_profile::trace::LogicalPcMap`) plus `manifest.json` for out-of-tree sBPF v3 bytecode verifiers such as `qedsvm`.
 
 # Verified deployments
 
-Use the content-addressed record produced by the deterministic build. Never invent or override its repository, revision, paths, library, or Cargo feature set.
+Use Pina's native verification commands (no external `solana-verify` or Node.js required; pass `--solana-verify` only to opt into the legacy 0.5.2 wrapper). Never invent or override a build record's repository, revision, paths, library, or Cargo feature set. Canonical cluster alias is `mainnet` (`mainnet-beta` is accepted as an alias).
 
 ```bash
+pina verify audit-build --json
 pina build --verify
-pina verify check --program-id <ADDRESS> --cluster devnet
+pina verify check --program-id <ADDRESS> --cluster devnet --json
 pina verify record \
   --program-id <ADDRESS> \
   --cluster devnet \
   --build-record ./target/pina/verifiable/my_program-<HASH>.json \
-  --authority ./upgrade-authority.json
+  --authority ./upgrade-authority.json \
+  --payer ./fee-payer.json
+pina verify program <ADDRESS> --cluster devnet --json
 ```
 
-`pina verify check` is read-only: it compares the local artifact with the deployed executable and returns exit code `2` for a completed hash mismatch. Do not retry that result as an infrastructure failure.
+`pina verify check` is read-only and works natively on both deployed programs (`--program-id`) and pre-deploy buffers (`--buffer`), decoding BPF Loader v2, Upgradeable BPF Loader v3, Buffer, and Loader v4 accounts over JSON-RPC. Exit code `2` is a completed hash mismatch; do not retry it as an infrastructure failure.
 
-`pina verify record` rebuilds the exact repository revision from the validated build record and writes verification metadata on-chain. Review the program, cluster, record, and authority before adding `--yes`; mainnet and unknown remote RPC origins additionally require `--acknowledge-mainnet`.
+`pina verify record` reads and freezes the build record and keypairs, verifies the artifact hash against the deployed program over JSON-RPC, displays the complete non-secret plan before interactive approval, and writes a compact zlib-compressed `pina-verify` witness to Solana's Program Metadata Program (supporting `--payer`, `--priority-fee`, third-party `--non-canonical` witnesses, and `--compat otter-verify` for legacy PDA compatibility). Review the plan before passing `--yes`; submissions to `mainnet` or unknown remote RPC origins additionally require `--acknowledge-mainnet`.
 
-Use `pina verify record --export [AUTHORITY] --output verification.tx` when another signer or multisig must submit the transaction. Export performs Pina's deployed-hash preflight but never submits or rebuilds the repository, does not require `--yes` or `--acknowledge-mainnet`, and writes only the validated base58 or base64 transaction payload. Remote verification begins only after the exported transaction is submitted.
+Use `pina verify record --export [AUTHORITY] --output verification.tx` when a Squads vault or multisig must submit the transaction. Export performs the deployed-hash preflight, never submits, does not require `--yes` or `--acknowledge-mainnet`, and writes only the validated base64 or base58 transaction payload.
 
-`pina verify submit --program-id <ADDRESS> --uploader <ADDRESS>` submits an existing record to the official mainnet remote verifier. `pina verify status --program-id <ADDRESS>` is the corresponding read-only mainnet status query. Never place credentials in an RPC URL; the URL is necessarily visible in child-process arguments.
+`pina verify program <PROGRAM_ID>` (or `--buffer <ADDR>`) evaluates six security dimensions (bytecode, authority, provenance, toolchain, build-time audit, and hermetic reproducibility), emits strict `SemVer` `verdict.v1` JSON (`pina verify schema verdict`) with Pina-free reproduction steps (`requiresPina: false`), and can emit an Ed25519 DSSE-signed SLSA v1.0 VSA (`--emit-vsa`, `--sign-vsa`). Exit codes: `0` (`verified`/`partially_verified`/inspect), `2` (bytecode mismatch), `3` (`unverified`), `1` (operational error).
+
+`pina verify submit --program-id <ADDRESS> --uploader <ADDRESS>` and `pina verify status --program-id <ADDRESS>` call the remote verifier HTTP API directly (`--cluster mainnet|devnet` or `--remote-url`). OtterSec's default endpoints require an `otter-verify` PDA recorded with `--compat otter-verify`. Never place credentials in any RPC or remote-verifier URL.
 
 ## Rehearse an upgrade
 
@@ -299,4 +321,6 @@ The cluster is always explicit. Pina never inherits a Solana CLI target or walle
 
 The plan prints the paths you passed, but the deploy program receives private owner-only copies (`<tmp>/pina-deploy-*/payer.json` and so on) that Pina re-verifies against the plan before running it. `--remote-command` replaces `solana program deploy` with `sh -c <command>` and passes those copies through `PINA_DEPLOY_*` environment variables, never on the command line.
 
-Remote execution requires an interactive `deploy` confirmation or `--yes`. Named mainnet and custom remote endpoints also require `--allow-mainnet`. A loopback URL (`localhost`, `127.0.0.1`, `[::1]`) skips confirmation and records no publication receipt. Pina cannot tell a local validator from an SSH tunnel or proxy to a live cluster on a loopback port, so never deploy to a forwarded remote cluster through a loopback URL; use its real URL instead. Non-loopback deploys record a publication receipt that freezes the deployed migration versions; `--record-publication` opts a loopback deploy into the same lifecycle. Custom URL user information, queries, and fragments are rejected, but accepted hosts and paths remain visible in plan output and process listings. Never put a secret anywhere in the URL; prefer a named cluster. Use `--build` when the canonical artifact must be refreshed before the final plan. Deployment requires the external Agave `solana` executable on `PATH`.
+Remote execution requires an interactive `deploy` confirmation or `--yes`. Named mainnet and custom remote endpoints also require `--allow-mainnet`. A loopback endpoint (`localnet`, or a `localhost`, `127.0.0.1`, or `[::1]` URL) is local only when it identifies as one: before planning, Pina asks it for its genesis hash and version. A devnet, testnet, or mainnet genesis hash gets that cluster's safeguards, because the port may be an SSH tunnel or proxy to a live cluster. Surfpool reports the hash of the cluster it forks but runs transactions locally, so it stays local. An endpoint that does not answer is treated as unknown and needs `--allow-mainnet`; start the validator first. When the initial probe obtained an identity, Pina rechecks that stored identity just before launch and stops if the answer changed (an unidentified endpoint already requires confirmation and `--allow-mainnet` without a stored identity). Local deploys skip confirmation and record no publication receipt. Every other deploy records a publication receipt that freezes the deployed migration versions; `--record-publication` opts a local deploy into the same lifecycle. Custom URL user information, queries, and fragments are rejected, but accepted hosts and paths remain visible in plan output and process listings. Never put a secret anywhere in the URL; prefer a named cluster. Use `--build` when the canonical artifact must be refreshed before the final plan. Deployment requires the external Agave `solana` executable on `PATH`.
+
+For post-quantum upgrade governance, `--upgrade-authority` accepts either a local keypair path or a base58 PDA/multisig address. Pass `--buffer-only` with a PDA upgrade authority to stage the binary via `solana program write-buffer`, print the `set-buffer-authority` handoff command, and emit a ready-to-propose `upgrade_proposal` (`BPFLoaderUpgradeable::Upgrade`, `AwAAAA==`, with the 7 ordered loader accounts including the derived ProgramData PDA) in both text and `--json` plans. Pass `--immutable` on a direct deploy to permanently revoke upgrade authority (`solana program set-upgrade-authority --final`) and verify revocation during publication checks. Both `pina deploy` (for mainnet/unknown targets) and `pina verify program` warn when an upgrade authority is an on-curve Ed25519 key and include an `Ed25519-PoKoS` advisory reminding teams to avoid seedless/MPC Ed25519 custody because recovery requires RFC 8032 seed-derived keys. `pina build` and `pina doctor` also inspect compiled `.so` artifacts and warn when unresolved dynamic `sol_*` syscall relocations appear under SBPF v3 (`SIMD-0178`). Generated Rust, TypeScript, and Dart clients and CLIs (with `solana_kit: ^0.11.2` for Dart), as well as `pina_test::ProgramTest`, default to SIMD-0385 Transaction v1 (4,096-byte wire budget with inline compute budget, with `--tx-version v0|legacy` / `--legacy` / `TransactionFormat::Legacy` available for compatibility); generated CLIs accept `@<path>`, `base64:<value>`, `hex:<value>` / `0x<value>`, and base58 values for byte-array and `Vec<u8, N>` arguments. `pina profile` models `sol_keccak_p1600` (`SIMD-0579`) alongside existing syscalls.
