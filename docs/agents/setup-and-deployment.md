@@ -139,3 +139,13 @@ ssh <host> 'dot rebuild --latest'
 - **Linux**: the home-manager activation installs and keeps `/etc/sudoers.d/10-home-manager-unattended` in sync (validated with `visudo` before install).
 - **Bootstrap**: the rebuild that first enables the flag still needs one interactive authentication. Run it with a TTY (`ssh -t <host> 'dot rebuild --unattended-sudo'`) or at the machine; every later rebuild is fully unattended.
 - **Security**: the flag lets any code running as the primary user escalate to root without a password. Only enable it on machines you administer unattended; leave interactive workstations off (default). Toggle with `dot machine set-unattended-sudo on|off` or `dot rebuild --unattended-sudo` / `--no-unattended-sudo`.
+
+### Nightly fleet rebuild
+
+Every machine except the hosts listed in `autoRebuildExcludedHosts` (`Configs/nix/.config/nix/flake.nix`, currently just `bring-the-heat-yo`) rebuilds itself from `origin/main` at 04:30 local time. The exclusion is data: add a hostname there to stop that machine rebuilding unattended, which is what keeps the interactive workstation from racing the user and their agents.
+
+The schedule is declared in Nix, not in per-machine crontabs. macOS uses the `launchd.agents.dotfiles-daily-rebuild` agent in `darwin.nix`; Linux uses the `systemd.user.timers.dotfiles-daily-rebuild` timer in `home.nix`, which requires `loginctl enable-linger <user>` so the user manager runs without an active login.
+
+Inspect a Mac with `launchctl print gui/$(id -u)/org.nixos.dotfiles-daily-rebuild` and `~/.local/state/dotfiles/rebuild.log`. Inspect Linux with `systemctl --user list-timers dotfiles-daily-rebuild` and `journalctl --user -u dotfiles-daily-rebuild`.
+
+A failed rebuild leaves the previous generation active and the next night retries. A missed 04:30 run is not lost either: `StartCalendarInterval` fires after the Mac wakes, and the Linux timer sets `Persistent = true` so it catches up after power loss too. Unattended runs never approve pnpm permissions: when the log reports approvals pending, run `dot rebuild --approve` on one machine and commit the workspace change it writes.

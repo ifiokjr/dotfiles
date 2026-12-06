@@ -9,6 +9,7 @@
   isDesktop ? false,
   alwaysOn ? false,
   unattendedSudo ? false,
+  dailyRebuild ? false,
   presets ? [ ],
   homebrew-core,
   homebrew-cask,
@@ -329,6 +330,33 @@ in
       KeepAlive = false;
       StandardOutPath = "/tmp/podman-machine-start.log";
       StandardErrorPath = "/tmp/podman-machine-start.log";
+    };
+  };
+
+  # Keep fleet machines on the revision the workstation publishes. The
+  # interactive workstation is excluded in flake.nix, where a nightly rebuild
+  # would race the user and their agents. RunAtLoad must stay false: installing
+  # a new generation reloads this agent, and RunAtLoad would start another
+  # rebuild on every switch.
+  #
+  # The stdout/stderr redirect points at the same file `dot rebuild` appends
+  # to, so unattended and interactive runs share one history and the CLI
+  # detects the redirect instead of logging every line twice.
+  launchd.agents.dotfiles-daily-rebuild = lib.mkIf dailyRebuild {
+    script = ''
+      exec "$HOME/.local/bin/dot" rebuild --latest
+    '';
+    serviceConfig = {
+      StartCalendarInterval = {
+        Hour = 4;
+        Minute = 30;
+      };
+      RunAtLoad = false;
+      KeepAlive = false;
+      ProcessType = "Background";
+      WorkingDirectory = "/Users/${username}";
+      StandardOutPath = "/Users/${username}/.local/state/dotfiles/rebuild.log";
+      StandardErrorPath = "/Users/${username}/.local/state/dotfiles/rebuild.log";
     };
   };
 
