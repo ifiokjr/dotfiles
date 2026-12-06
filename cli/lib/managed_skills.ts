@@ -549,9 +549,20 @@ async function resolveSource(
 ): Promise<ResolvedSource> {
 	if (source.channel === "npm") return await resolveNpmPackage(source);
 
-	const ref = source.channel === "release"
-		? await resolveLatestRelease(source)
-		: source.ref;
+	if (source.channel !== "release") {
+		const sha = await resolveBranchSha(source);
+
+		return {
+			archive: {
+				stripComponents: 1,
+				url: `https://codeload.github.com/${source.repository}/tar.gz/${sha}`,
+			},
+			ref: source.ref,
+			sha,
+		};
+	}
+
+	const ref = await resolveLatestRelease(source);
 	const sha = await resolveSourceSha(source, ref);
 
 	return {
@@ -623,23 +634,98 @@ async function resolveNpmPackage(
 	};
 }
 
+/**
+ * Resolve a branch head with `git ls-remote`.
+ *
+ * Git's Smart HTTP protocol is not the REST API, so a branch source spends
+ * none of the 60 requests an hour GitHub gives an unauthenticated IP. That
+ * quota is shared by every process on the machine, so resolving four branch
+ * sources through it made `dot rebuild --update` fail at random.
+ */
+async function resolveBranchSha(
+	source: ManagedSkillSource,
+): Promise<string> {
+	const ref = `refs/heads/${source.ref}`;
+	const repositoryUrl = `https://github.com/${source.repository}`;
+	const label = `${source.displayName} ${source.repository} ${ref}`;
+	let proc: Bun.Subprocess<"ignore", "pipe", "pipe">;
+
+	try {
+		proc = Bun.spawn(["git", "ls-remote", repositoryUrl, ref], {
+			// Git prompts on /dev/tty for credentials, which stdin "ignore" does
+			// not cover, so a private or renamed repository would hang an
+			// unattended rebuild instead of failing. Make it fail fast.
+			env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+			stdin: "ignore",
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+	} catch (error) {
+		throw new Error(
+			`Failed to resolve ${label}: ${
+				error instanceof Error ? error.message : String(error)
+			}`,
+			{ cause: error },
+		);
+	}
+
+	const [code, stdout, stderr] = await Promise.all([
+		proc.exited,
+		new Response(proc.stdout).text(),
+		new Response(proc.stderr).text(),
+	]);
+
+	if (code !== 0) {
+		const detail = stderr.trim();
+
+		throw new Error(
+			`Failed to resolve ${label}: git ls-remote exited ${code}${
+				detail === "" ? "" : `: ${detail}`
+			}`,
+		);
+	}
+
+	// `git ls-remote` prints `<sha>\t<ref>` one line per match. Other refs are
+	// ignored, so a caller cannot accidentally pin the wrong head.
+	const matches = stdout.split("\n").flatMap((line) => {
+		const [sha, name] = line.trimEnd().split("\t");
+
+		return name === ref && sha ? [sha] : [];
+	});
+
+	if (matches.length === 0) {
+		throw new Error(
+			`Failed to resolve ${label}: git ls-remote found no such branch`,
+		);
+	}
+
+	if (matches.length > 1) {
+		throw new Error(
+			`Failed to resolve ${label}: git ls-remote returned ${matches.length} matching lines`,
+		);
+	}
+
+	assertCommitSha(source, matches[0]);
+
+	return matches[0];
+}
+
 /** Resolve the repository's latest full GitHub release to its tag name. */
 async function resolveLatestRelease(
 	source: ManagedSkillSource,
 ): Promise<string> {
+	const token = await githubToken();
 	const response = await fetch(
 		`https://api.github.com/repos/${source.repository}/releases/latest`,
-		{
-			headers: {
-				Accept: "application/vnd.github+json",
-				"User-Agent": source.userAgent,
-			},
-		},
+		{ headers: githubRequestHeaders(source, token) },
 	);
 
 	if (!response.ok) {
-		throw new Error(
-			`Failed to resolve the latest ${source.displayName} release: HTTP ${response.status}`,
+		throw githubRequestError(
+			source,
+			"latest release",
+			response,
+			token !== undefined,
 		);
 	}
 
@@ -661,20 +747,14 @@ async function resolveSourceSha(
 	source: ManagedSkillSource,
 	ref: string,
 ): Promise<string> {
+	const token = await githubToken();
 	const response = await fetch(
 		`https://api.github.com/repos/${source.repository}/commits/${ref}`,
-		{
-			headers: {
-				Accept: "application/vnd.github+json",
-				"User-Agent": source.userAgent,
-			},
-		},
+		{ headers: githubRequestHeaders(source, token) },
 	);
 
 	if (!response.ok) {
-		throw new Error(
-			`Failed to resolve ${source.displayName} ${source.ref}: HTTP ${response.status}`,
-		);
+		throw githubRequestError(source, ref, response, token !== undefined);
 	}
 
 	const payload: unknown = await response.json();
@@ -690,13 +770,138 @@ async function resolveSourceSha(
 	return payload.sha;
 }
 
+/**
+ * The GitHub token used for REST and codeload requests, or undefined.
+ *
+ * The lookup is cached for the process, except that changing `GITHUB_TOKEN`
+ * or `GH_TOKEN` invalidates it, so a long-lived harness picks up a new value
+ * while repeated syncs spawn `gh` at most once.
+ */
+let githubTokenCache:
+	| { key: string; value: Promise<string | undefined> }
+	| undefined;
+
+async function githubToken(): Promise<string | undefined> {
+	const key = `${process.env.GITHUB_TOKEN ?? ""}\0${
+		process.env.GH_TOKEN ?? ""
+	}`;
+
+	if (githubTokenCache?.key !== key) {
+		// Cache the promise, not the result, so overlapping requests share one
+		// `gh` spawn instead of racing to start several.
+		githubTokenCache = { key, value: resolveGithubToken() };
+	}
+
+	return await githubTokenCache.value;
+}
+
+/** Resolve the token without ever throwing, logging, or spending a quota. */
+async function resolveGithubToken(): Promise<string | undefined> {
+	const configured = process.env.GITHUB_TOKEN?.trim() ||
+		process.env.GH_TOKEN?.trim();
+
+	if (configured) return configured;
+
+	try {
+		const proc = Bun.spawn(["gh", "auth", "token"], {
+			env: { ...process.env },
+			stdin: "ignore",
+			stdout: "pipe",
+			stderr: "ignore",
+		});
+		const [code, stdout] = await Promise.all([
+			proc.exited,
+			new Response(proc.stdout).text(),
+		]);
+
+		return code === 0 ? stdout.trim() || undefined : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/** Headers for a GitHub REST request, authenticated when a token exists. */
+function githubRequestHeaders(
+	source: ManagedSkillSource,
+	token: string | undefined,
+): Record<string, string> {
+	return {
+		Accept: "application/vnd.github+json",
+		"User-Agent": source.userAgent,
+		...(token === undefined ? {} : { Authorization: `Bearer ${token}` }),
+	};
+}
+
+/**
+ * Explain a failed GitHub REST response.
+ *
+ * The unauthenticated quota (60 requests an hour per IP) is shared by every
+ * process on the machine, so `HTTP 403` at rebuild time is usually that
+ * quota rather than a missing repository. Naming the source, the status, the
+ * reset time, and the token that lifts the limit makes the next failure
+ * self-diagnosing.
+ */
+function githubRequestError(
+	source: ManagedSkillSource,
+	ref: string,
+	response: Response,
+	authenticated: boolean,
+): Error {
+	const label = `${source.displayName} ${source.repository} ${ref}`;
+	let detail = "";
+
+	if (response.headers.get("x-ratelimit-remaining") === "0") {
+		const reset = formatRateLimitReset(
+			response.headers.get("x-ratelimit-reset"),
+		);
+
+		detail = `; GitHub API rate limit exhausted${
+			reset === undefined ? "" : `, resets ${reset}`
+		}; ${
+			authenticated
+				? "the request was rejected with the configured GitHub token"
+				: "set GITHUB_TOKEN to authenticate"
+		}`;
+	}
+
+	return new Error(
+		`Failed to resolve ${label}: HTTP ${response.status}${detail}`,
+	);
+}
+
+/** Render an epoch-seconds rate-limit reset as `HH:MM UTC`. */
+function formatRateLimitReset(value: string | null): string | undefined {
+	if (value === null) return undefined;
+
+	const epochSeconds = Number(value);
+
+	if (!Number.isFinite(epochSeconds)) return undefined;
+
+	const reset = new Date(epochSeconds * 1000);
+
+	if (Number.isNaN(reset.getTime())) return undefined;
+
+	const hours = String(reset.getUTCHours()).padStart(2, "0");
+	const minutes = String(reset.getUTCMinutes()).padStart(2, "0");
+
+	return `${hours}:${minutes} UTC`;
+}
+
 async function downloadArchive(
 	source: ManagedSkillSource,
 	archive: SourceArchive,
 	archivePath: string,
 ) {
+	// codeload shares the REST token but is not rate limited; the npm registry
+	// is a different service with its own credentials, so it gets no token.
+	const token = new URL(archive.url).hostname === "codeload.github.com"
+		? await githubToken()
+		: undefined;
 	const response = await fetch(archive.url, {
-		headers: { "User-Agent": source.userAgent },
+		headers: {
+			"User-Agent": source.userAgent,
+			...(token === undefined ? {} : { Authorization: `Bearer ${token}` }),
+		},
 	});
 
 	if (!response.ok) {
