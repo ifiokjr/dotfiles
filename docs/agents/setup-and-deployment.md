@@ -144,7 +144,7 @@ ssh <host> 'dot rebuild --latest'
 
 Every machine except the hosts listed in `autoRebuildExcludedHosts` (`Configs/nix/.config/nix/flake.nix`, currently just `bring-the-heat-yo`) rebuilds itself from `origin/main` at 04:30 local time. The exclusion is data: add a hostname there to stop that machine rebuilding unattended, which is what keeps the interactive workstation from racing the user and their agents.
 
-The schedule is declared in Nix, not in per-machine crontabs. macOS uses the `launchd.agents.dotfiles-daily-rebuild` agent in `darwin.nix`; Linux uses the `systemd.user.timers.dotfiles-daily-rebuild` timer in `home.nix`, which requires `loginctl enable-linger <user>` so the user manager runs without an active login.
+The schedule is declared in Nix, not in per-machine crontabs. macOS uses the `launchd.user.agents.dotfiles-daily-rebuild` agent in `darwin.nix`, which installs into `~/Library/LaunchAgents` so activation loads it through `launchctl asuser` instead of the root-context load that silently skips agents in `/Library/LaunchAgents`. Linux uses the `systemd.user.timers.dotfiles-daily-rebuild` timer in `home.nix`, which requires `loginctl enable-linger <user>` so the user manager runs without an active login.
 
 Inspect a Mac with `launchctl print gui/$(id -u)/org.nixos.dotfiles-daily-rebuild` and `~/.local/state/dotfiles/rebuild.log`. Inspect Linux with `systemctl --user list-timers dotfiles-daily-rebuild` and `journalctl --user -u dotfiles-daily-rebuild`.
 

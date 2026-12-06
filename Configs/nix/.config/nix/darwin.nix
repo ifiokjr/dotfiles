@@ -339,10 +339,17 @@ in
   # a new generation reloads this agent, and RunAtLoad would start another
   # rebuild on every switch.
   #
+  # This must be a per-user agent, not `launchd.agents`. nix-darwin writes
+  # system agents to /Library/LaunchAgents and loads them as root, where
+  # `launchctl load` refuses a LaunchAgents path ("Expecting a LaunchDaemons
+  # path"), so a new timer would stay inert until the next GUI login.
+  # `launchd.user.agents` writes to ~/Library/LaunchAgents and bootstraps it
+  # through `launchctl asuser`, so activation applies the timer immediately.
+  #
   # The stdout/stderr redirect points at the same file `dot rebuild` appends
   # to, so unattended and interactive runs share one history and the CLI
   # detects the redirect instead of logging every line twice.
-  launchd.agents.dotfiles-daily-rebuild = lib.mkIf dailyRebuild {
+  launchd.user.agents.dotfiles-daily-rebuild = lib.mkIf dailyRebuild {
     script = ''
       exec "$HOME/.local/bin/dot" rebuild --latest
     '';
