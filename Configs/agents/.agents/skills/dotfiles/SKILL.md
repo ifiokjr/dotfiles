@@ -15,7 +15,7 @@ These dotfiles manage a cross-platform (macOS/Linux) Nix-based development envir
 
 ## Secrets (Monosecret + 1Password)
 
-Secrets are declared in `~/monosecret.toml` and resolved at runtime via [Monosecret](https://github.com/ifiokjr/monosecret). The default profile reads through a 24h local cache (`~/.env.dotfiles.cache`, mode 600) in front of the 1Password provider, so repeated local commands do not consume 1Password service-account request quota. Secret values must never be committed to a repository.
+Secrets are declared in `~/monosecret.toml` and resolved at runtime via [Monosecret](https://github.com/ifiokjr/monosecret). The profile default is the `op-cached` route: fresh entries are served from a 24h plaintext cache (`~/.env.dotfiles.cache`, mode 600) before 1Password is contacted. A declaration that names its own `providers` route replaces that default, and every 1Password-backed secret in the managed manifest currently names `op-token`, so those reads go straight to 1Password and never touch the cache. Secret values must never be committed to a repository.
 
 The dotfiles provide three Monosecret shortcuts. Each pins the managed `~/monosecret.toml` file. `ms` uses a general management reason, while `msr` and `msload` require a caller-supplied `--reason` that is recorded in Monosecret's audit log:
 
@@ -56,12 +56,22 @@ Both secret-loading commands reject missing or blank reasons. Use a concise, spe
 
 ### Local development cache
 
-The `op-cached` route serves secrets from the plaintext `~/.env.dotfiles.cache` while entries are fresh (24h); on a miss or expiry it reads 1Password and writes the values back. `ms check` never fills the cache. The first `msr`/`msload` run after a miss does. After rotating a value in 1Password with `ms set <NAME>` the cache refreshes automatically; to force a re-read (or wipe plaintext copies from disk) run:
+The `op-cached` route serves secrets from the plaintext `~/.env.dotfiles.cache` while entries are fresh (24h); on a miss or expiry it reads 1Password and writes the values back. It is the profile default for declarations that do not name a route; the current 1Password-backed declarations all name `op-token`, so they bypass it. When a secret does use `op-cached`, `ms check` never fills the cache — the first `msr`/`msload` run after a miss does. For a cached secret, `ms set <NAME>` refreshes the cache automatically; to force a re-read (or wipe plaintext copies from disk) run:
 
 ```nu
 ms cache clear <NAME>   # one secret
 ms cache clear          # every cached secret in the profile
 ```
+
+### npm trusted publishers
+
+`NPM_OTP` is declared alongside `NPM_TOKEN` in the `registries` section of the shared `Dotfiles` item in the `Development` vault, with `type = "otp"` and `ephemeral = true` (Monosecret 0.5.3+). Monosecret fetches the current six-digit code from the 1Password `OTP` field, using the live `?attribute=otp` value (or the batched `totp` field) instead of the stored `otpauth://` seed. The code rotates about every 30 seconds, so request it immediately before the npm command that needs it. The same code satisfies `npm publish` and other npm operations that challenge for an OTP. For example, to list trusted publishers for a package, run:
+
+```nu
+ms run --include "NPM_TOKEN,NPM_OTP" -- sh -c 'NPM_CONFIG_OTP="$NPM_OTP" exec npm trust list "$1"' sh @scope/package
+```
+
+Replace `@scope/package` with the package name. The child receives both named factors; `NPM_CONFIG_OTP` keeps the code out of the npm argv. The provider-independent `ephemeral = true` setting keeps `NPM_OTP` out of default resolution and all Monosecret caches, so ordinary `msr` and `msload` calls skip it and the code is never persisted.
 
 ### Security rules
 
@@ -230,7 +240,7 @@ See `Configs/nushell/.config/nushell/config.nu` for the full list. Most follow t
 
 - `Configs/` holds Tuckr config groups. Each group maps to `~/.config/<group>/` via symlinks.
 - `Configs/nix/` holds the Nix flake, `darwin.nix` (macOS), `home.nix` (packages), and `machine.nix` (per-machine).
-- `Configs/monosecret/` holds `monosecret.toml`, declaring all secrets and their 1Password paths.
+- `Configs/monosecret/` holds `monosecret.toml`, declaring all secrets and their 1Password paths. Tuckr symlinks the file to `~/monosecret.toml`, so an edit in the deployed checkout is live without a rebuild. A feature worktree is a different checkout; its edit reaches the home symlink after the branch lands and the deployed checkout pulls it (or that group is re-deployed from the worktree).
 - `Configs/nushell/` holds the Nushell config, aliases, env, and modules (including `secrets.nu`).
 - `Configs/shell/` holds POSIX shell env (bash/zsh) and aliases.
 - `Hooks/` holds post-deploy scripts per config group (e.g. `Hooks/nix/post.sh` rebuilds).
