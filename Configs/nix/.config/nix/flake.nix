@@ -383,6 +383,11 @@
             fi
           '';
 
+      # Machines that must never rebuild themselves unattended: interactive
+      # workstations where the user and their agents are actively working.
+      # Every other machine rebuilds from origin/main every night.
+      autoRebuildExcludedHosts = [ "bring-the-heat-yo" ];
+
       mkDarwinConfig =
         {
           system ? "aarch64-darwin",
@@ -392,6 +397,7 @@
           isDesktop ? false,
           alwaysOn ? false,
           unattendedSudo ? false,
+          dailyRebuild ? false,
           presets ? [ ],
         }:
         let
@@ -412,6 +418,7 @@
                   isDesktop
                   alwaysOn
                   unattendedSudo
+                  dailyRebuild
                   presets
                   ifiokjr-nixpkgs
                   homebrew-core
@@ -435,6 +442,7 @@
                   isDesktop
                   alwaysOn
                   unattendedSudo
+                  dailyRebuild
                   presets
                   ;
               };
@@ -456,6 +464,7 @@
           isDesktop ? false,
           alwaysOn ? false,
           unattendedSudo ? false,
+          dailyRebuild ? false,
           presets ? [ ],
           homeDirectory ? null,
         }:
@@ -485,6 +494,7 @@
               isDesktop
               alwaysOn
               unattendedSudo
+              dailyRebuild
               presets
               ;
           };
@@ -570,6 +580,7 @@
             isDesktop = machineConfig.isDesktop or false;
             alwaysOn = machineConfig.alwaysOn or false;
             unattendedSudo = machineConfig.unattendedSudo or false;
+            dailyRebuild = !(builtins.elem (machineConfig.hostname or "") autoRebuildExcludedHosts);
             presets = machineConfig.presets or [ ];
           };
         };
@@ -588,6 +599,7 @@
             isDesktop = machineConfig.isDesktop or false;
             alwaysOn = machineConfig.alwaysOn or false;
             unattendedSudo = machineConfig.unattendedSudo or false;
+            dailyRebuild = !(builtins.elem (machineConfig.hostname or "") autoRebuildExcludedHosts);
             presets = machineConfig.presets or [ ];
           };
         };

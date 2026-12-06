@@ -1,4 +1,5 @@
 {
+  config,
   pkgs,
   lib,
   username ? "",
@@ -6,6 +7,7 @@
   isDesktop ? false,
   alwaysOn ? false,
   unattendedSudo ? false,
+  dailyRebuild ? false,
   presets ? [ ],
   ifiokjr-nixpkgs,
   devenv,
@@ -544,4 +546,37 @@ in
     };
     Install.WantedBy = [ "default.target" ];
   };
+
+  # Nightly self-rebuild on standalone Linux fleet machines. The macOS
+  # equivalent is `launchd.agents.dotfiles-daily-rebuild` in darwin.nix.
+  # flake.nix turns this off for interactive workstations.
+  #
+  # Linger must be enabled for the user manager to start the timer without an
+  # active login session (`loginctl enable-linger <user>`); agy01 already has it.
+  systemd.user.services.dotfiles-daily-rebuild =
+    lib.mkIf (pkgs.stdenv.hostPlatform.isLinux && dailyRebuild)
+      {
+        Unit.Description = "Rebuild the dotfiles Nix configuration from origin/main";
+        Service = {
+          Type = "oneshot";
+          ExecStart = "${config.home.homeDirectory}/.local/bin/dot rebuild --latest";
+          WorkingDirectory = config.home.homeDirectory;
+          # A cold first rebuild compiles and substitutes for a long time; the
+          # systemd default for oneshot (90s) would kill it.
+          TimeoutStartSec = "6h";
+          Nice = 10;
+          IOSchedulingClass = "idle";
+        };
+      };
+
+  systemd.user.timers.dotfiles-daily-rebuild =
+    lib.mkIf (pkgs.stdenv.hostPlatform.isLinux && dailyRebuild)
+      {
+        Unit.Description = "Nightly dotfiles rebuild";
+        Timer = {
+          OnCalendar = "*-*-* 04:30:00";
+          Persistent = true;
+        };
+        Install.WantedBy = [ "timers.target" ];
+      };
 }
