@@ -5552,8 +5552,8 @@ packages:
     resolution: {integrity: sha512-wPrq66Llhl7/4AGC6I+cqxT07LhXvWL08LNXz1fENOw0Ap4sRZZ/gZpTTJ5jpurzzzfS2W/Ge9BY3LgLjCShcw==}
     engines: {node: ^12.20.0 || ^14.13.1 || >=16.0.0}
 
-  p-map@7.1.1:
-    resolution: {integrity: sha512-6Lh3jQPLthYujSrlw6ccWXBGZTkoTCz27Hd92g79LH/kjAbgoEu0t442cCCNbegPSJsA0lwDX8z0bcKtkpA32g==}
+  p-map@7.1.2:
+    resolution: {integrity: sha512-pwkZBFsy3HUZPeQjWLqYeSxW7tZS+3sCitdRIaEgnib19IJOsZIlNfsKr7yHr9pYpJQTbTkzboRLvngjgjv7ag==}
     engines: {node: '>=18'}
 
   p-retry@4.6.2:
@@ -8530,7 +8530,7 @@ snapshots:
       merge-options: 3.0.4
       minimatch: 10.2.6
       normalize-path: 3.0.0
-      p-map: 7.1.1
+      p-map: 7.1.2
       path-exists: 5.0.0
       precinct: 12.3.2(supports-color@11.0.0)
       require-package-name: 2.0.1
@@ -12216,7 +12216,7 @@ snapshots:
       normalize-package-data: 7.0.1
       open: 11.0.4
       p-filter: 4.1.0
-      p-map: 7.1.1
+      p-map: 7.1.2
       p-wait-for: 6.0.0
       parallel-transform: 1.2.0
       parse-duration: 2.1.11
@@ -12553,7 +12553,7 @@ snapshots:
 
   p-filter@4.1.0:
     dependencies:
-      p-map: 7.1.1
+      p-map: 7.1.2
 
   p-finally@2.0.1:
     optional: true
@@ -12566,7 +12566,7 @@ snapshots:
     dependencies:
       p-limit: 4.0.0
 
-  p-map@7.1.1: {}
+  p-map@7.1.2: {}
 
   p-retry@4.6.2:
     dependencies:
