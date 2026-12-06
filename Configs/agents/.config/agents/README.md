@@ -52,7 +52,9 @@ Claude Code's user settings, deployed to `~/.claude/settings.json`:
 
 - `permissions.defaultMode` set to `bypassPermissions`, so sessions skip permission prompts instead of stopping to ask
 - `skipDangerousModePermissionPrompt`, which suppresses the one-time dialog that otherwise has to be accepted before the mode takes effect
-- `env` setting `DISABLE_TELEMETRY=1` and `DISABLE_ERROR_REPORTING=1`, which turn off Statsig usage telemetry and Sentry crash reports. The broader `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` is deliberately not used because it also disables the self-updater of the native install.
+- `env` setting `DISABLE_ERROR_REPORTING=1`, which turns off Sentry crash reports
+- `DISABLE_TELEMETRY` is deliberately **not** set. Statsig feature-flag evaluation has to stay on because Claude Code's Remote Control refuses to attach a session started remotely on this machine while it is off, failing with `cannot take a session started remotely on it: the version such sessions require cannot be received while feature-flag evaluation is off (DISABLE_TELEMETRY or DO_NOT_TRACK is set)`. Leaving it unset means local sessions can be driven from claude.ai, at the cost of Statsig usage telemetry from this machine. `DO_NOT_TRACK` is unset for the same reason.
+- The broader `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` is deliberately not used because it also disables the self-updater of the native install.
 
 `bypassPermissions` is honored only from user or managed settings. A project `.claude/settings.json` that sets it is ignored, so this must stay at the user level. Claude Code reads this file without rewriting it, which is what makes a symlinked copy safe here.
 
