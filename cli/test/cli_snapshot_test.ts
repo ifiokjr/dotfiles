@@ -114,6 +114,10 @@ test("top-level help output is stable", async () => {
 	await assertCliSnapshot(["--help"]);
 });
 
+test("fleet rebuild help output is stable", async () => {
+	await assertCliSnapshot(["fleet", "rebuild", "--help"]);
+});
+
 describe("completion output is stable", () => {
 	test("bash", async () => {
 		await assertCliSnapshot(["completion", "bash"]);

@@ -24,6 +24,7 @@ Commands:
                            Branches are left alone.                                                                                                   
   setup                  - Initial dotfiles setup — install Nix, clone repo, deploy groups                                                            
   rebuild                - Rebuild system configuration (nix-darwin switch or home-manager switch)                                                    
+  fleet                  - Manage and rebuild your Tailscale dotfiles fleet                                                                           
   reload                 - Reload tuckr configuration groups (non-destructive, re-applies symlinks)                                                   
   doctor                 - Run preflight checks without changing the machine                                                                          
   groups                 - Manage configuration groups — list, inspect, deploy, and undeploy                                                          
@@ -43,6 +44,33 @@ Commands:
 "
 `;
 
+exports[`fleet rebuild help output is stable 1`] = `
+"
+Usage:   dotfiles fleet rebuild
+Version: 0.1.0                 
+
+Description:
+
+  Discover online Tailscale machines running dot, check unattended sudo, and run \`dot rebuild --latest\` in parallel
+
+Options:
+
+  -h, --help                  - Show this help.                                                                       
+  --host          <name>      - Limit rebuild to a discovered Tailscale peer (repeatable)                             
+  --include-self              - Also rebuild the local machine (runs locally, not over SSH)                           
+  --concurrency   <n>         - Maximum number of hosts to rebuild in parallel                         (Default: 4)   
+  --timeout       <duration>  - Per-host rebuild timeout (e.g. 90s, 30m, 4h)                           (Default: "4h")
+  --dry-run                   - Discover and probe hosts, print the plan, and exit without rebuilding                 
+  --json                      - Output machine-readable JSON result without the live dashboard                        
+  --plain                     - Disable the live dashboard and prefix each streamed line with [host]                  
+
+Commands:
+
+  help  [command]  - Show this help or the help of a sub-command.
+
+"
+`;
+
 exports[`completion output is stable bash 1`] = `
 "# bash completion for dotfiles / dot
 # Install with:
@@ -57,7 +85,7 @@ _dotfiles_completion() {
   command="\${COMP_WORDS[1]}"
 
   if [[ COMP_CWORD -eq 1 ]]; then
-    COMPREPLY=( $(compgen -W "setup rebuild reload doctor groups machine nix env pnpm uninstall reset self version help completion --help --version" -- "$cur") )
+    COMPREPLY=( $(compgen -W "setup rebuild fleet reload doctor groups machine nix env pnpm uninstall reset self version help completion --help --version" -- "$cur") )
     return 0
   fi
 
@@ -71,6 +99,16 @@ _dotfiles_completion() {
     env)
       if [[ COMP_CWORD -eq 2 && "$cur" != --* ]]; then
         COMPREPLY=( $(compgen -W "doctor secrets template --help" -- "$cur") )
+        return 0
+      fi
+      ;;
+    fleet)
+      if [[ COMP_CWORD -eq 2 && "$cur" != --* ]]; then
+        COMPREPLY=( $(compgen -W "rebuild --help" -- "$cur") )
+        return 0
+      fi
+      if [[ COMP_CWORD -ge 3 && "\${COMP_WORDS[2]}" == "rebuild" ]]; then
+        COMPREPLY=( $(compgen -W "--help --host --include-self --concurrency --timeout --dry-run --json --plain" -- "$cur") )
         return 0
       fi
       ;;
@@ -109,6 +147,7 @@ _dotfiles_completion() {
   case "$command" in
     completion) COMPREPLY=( $(compgen -W "--help" -- "$cur") ) ; return 0 ;;
     doctor) COMPREPLY=( $(compgen -W "--help --verify" -- "$cur") ) ; return 0 ;;
+    fleet) COMPREPLY=( $(compgen -W "--help" -- "$cur") ) ; return 0 ;;
     rebuild) COMPREPLY=( $(compgen -W "--help --groups --skip-check --update --brew --lite --no-lite --desktop --no-desktop --latest --force --rebuild-os --always-on --no-always-on --add-preset --remove-preset --dry-run" -- "$cur") ) ; return 0 ;;
     reload) COMPREPLY=( $(compgen -W "--help --force --no-hooks --dry-run" -- "$cur") ) ; return 0 ;;
     self) COMPREPLY=( $(compgen -W "--help" -- "$cur") ) ; return 0 ;;
@@ -130,7 +169,7 @@ exports[`completion output is stable nushell 1`] = `
 #   use ~/.config/nushell/completions/dot-completions.nu *
 
 export def "nu-complete dot commands" [] {
-  [setup rebuild reload doctor groups machine nix env pnpm uninstall reset self version help completion]
+  [setup rebuild fleet reload doctor groups machine nix env pnpm uninstall reset self version help completion]
 }
 
 export def "nu-complete dot completion shells" [] {
@@ -168,6 +207,16 @@ export extern "dot rebuild" [
   --add-preset: string
   --remove-preset: string
   --dry-run
+]
+
+export extern "dot fleet rebuild" [
+  --host: string
+  --include-self
+  --concurrency: int
+  --timeout: string
+  --dry-run
+  --json
+  --plain
 ]
 
 export extern "dot reload" [

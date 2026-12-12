@@ -140,6 +140,25 @@ ssh <host> 'dot rebuild --latest'
 - **Bootstrap**: the rebuild that first enables the flag still needs one interactive authentication. Run it with a TTY (`ssh -t <host> 'dot rebuild --unattended-sudo'`) or at the machine; every later rebuild is fully unattended.
 - **Security**: the flag lets any code running as the primary user escalate to root without a password. Only enable it on machines you administer unattended; leave interactive workstations off (default). Toggle with `dot machine set-unattended-sudo on|off` or `dot rebuild --unattended-sudo` / `--no-unattended-sudo`.
 
+### Live fleet rebuild (`dot fleet rebuild`)
+
+Run `dot fleet rebuild` from any machine on the tailnet to rebuild every online fleet host in parallel with a live per-host dashboard:
+
+```bash
+dot fleet rebuild --dry-run                 # discover + probe only, print plan
+dot fleet rebuild                           # rebuild all ready online peers (concurrency 4)
+dot fleet rebuild --host mini01 --host agy01
+dot fleet rebuild --include-self            # also rebuild the local machine (locally, not over SSH)
+dot fleet rebuild --plain                   # disable dashboard; prefix streamed lines with [host]
+dot fleet rebuild --json                    # machine-readable JSON result, no dashboard
+```
+
+- **Discovery**: runs `tailscale status --json` and selects online `macOS` and `linux` peers (excluding the local machine unless `--include-self` is passed). No machine names are hardcoded; `--host <name>` (repeatable) filters within the discovered set and errors if a named host is not discovered.
+- **Probe & sudo check**: probes candidates in parallel over SSH (`BatchMode=yes`, `ConnectTimeout=5`) using `/bin/sh -s` on stdin so remote login shells such as Nushell work uniformly (self is probed locally). Each probe checks for an executable `dot` (`$HOME/.local/bin/dot` or `command -v dot`, validated as an absolute path) and `sudo -n true`. Peers without `dot` are excluded; peers with `dot` that fail `sudo -n true` are reported as `needs sudo auth` and skipped (enable `unattendedSudo = true` on those hosts first).
+- **Execution & options**: ready remote hosts run `exec "$1" rebuild --latest` via `/bin/sh -s <dotPath>` over SSH (`ServerAliveInterval=15`, `ServerAliveCountMax=8`), while `--include-self` runs locally. Control parallelism with `--concurrency <n>` (default `4`) and per-host timeout with `--timeout <duration>` (default `4h`). Exit code is `0` only if every ready host succeeded, `1` if any host failed or was skipped, and `130` on interrupt.
+- **Logs**: merged stdout/stderr for every rebuilt host is appended to `~/.local/state/dotfiles/fleet/<YYYYMMDD-HHMMSS>/<host>.log` (alongside each machine's own `~/.local/state/dotfiles/rebuild.log`).
+- **Interrupts (Ctrl-C)**: pressing Ctrl-C (`SIGINT`/`SIGTERM`) stops the local `ssh` child processes (`SIGTERM`, escalating to `SIGKILL` after 5s), restores the terminal cursor, prints the summary, and exits `130`. Because `ssh` does not allocate a PTY, killing the local SSH client **does not necessarily stop a remote rebuild** that is already in progress on the target host — inspect that host's `~/.local/state/dotfiles/rebuild.log` before re-running.
+
 ### Nightly fleet rebuild
 
 Every machine except the hosts listed in `autoRebuildExcludedHosts` (`Configs/nix/.config/nix/flake.nix`, currently just `bring-the-heat-yo`) rebuilds itself from `origin/main` at 04:30 local time. The exclusion is data: add a hostname there to stop that machine rebuilding unattended, which is what keeps the interactive workstation from racing the user and their agents.
