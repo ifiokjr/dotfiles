@@ -1,7 +1,7 @@
 {
 	"repository": "https://github.com/leancodepl/patrol",
 	"ref": "master",
-	"resolvedSha": "7e0d175f2373801b9546c4b309539da5b9d30050",
+	"resolvedSha": "94fb6277e1ac67cdd84d6eb76dbbea4e4bd63379",
 	"skills": [
 		"patrol-setup",
 		"patrol-write-test"
