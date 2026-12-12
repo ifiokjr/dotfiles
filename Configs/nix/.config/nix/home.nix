@@ -47,9 +47,9 @@ let
 
   # The agent-apps preset installs ZCode, whose CLI ships inside the app
   # bundle. The wrapper makes it available to any process with ~/.local/bin on
-  # PATH, including non-interactive agent runs. OpenCode's CLI is deliberately
-  # not wrapped here: the pnpm group already manages `@opencode/cli` globally,
-  # and a second install would just be another version to drift.
+  # PATH, including non-interactive agent runs. The pnpm group owns the agent
+  # CLIs themselves, and `pnpm:global:sync` exposes their wrappers on the same
+  # path, so there is only one installed version to keep current.
   agentApps = builtins.elem "agent-apps" presets;
 
   # 1Password SSH agent socket path by platform. Headless Linux hosts (such as
@@ -326,29 +326,6 @@ in
         cli="/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs"
         if [ ! -x "$cli" ]; then
           echo "zcode: $cli is missing; install the ZCode app (agent-apps preset)" >&2
-          exit 127
-        fi
-        exec "$cli" "$@"
-      '';
-    };
-
-    # The Claude Code CLI comes from the pnpm global group, whose shim lives in
-    # ~/.local/share/pnpm-global. That directory is not on the PATH of GUI apps
-    # or non-interactive SSH commands, so T3's Claude provider probe cannot see
-    # it. This wrapper pins the node and pnpm paths and exposes `claude` on the
-    # standard local bin path, matching how zcode is handled above. The native
-    # installer writes its own symlink at this path whenever it updates, so
-    # `force` reclaims the foreign link instead of aborting activation.
-    ".local/bin/claude" = {
-      force = true;
-      executable = true;
-      text = ''
-        #!/bin/sh
-        user="''${USER:-$(id -un)}"
-        export PATH="/etc/profiles/per-user/$user/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:$HOME/.local/share/pnpm-global/node_modules/.bin:$PATH"
-        cli="$HOME/.local/share/pnpm-global/node_modules/.bin/claude"
-        if [ ! -x "$cli" ]; then
-          echo "claude: $cli is missing; run the pnpm global sync (dot rebuild --latest)" >&2
           exit 127
         fi
         exec "$cli" "$@"
