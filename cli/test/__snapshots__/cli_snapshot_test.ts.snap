@@ -34,6 +34,7 @@ Commands:
   nix                    - Manage nix configuration directly                                                                                          
   env                    - Manage environment configuration and secrets                                                                               
   pnpm                   - Manage pnpm global packages managed by dotfiles                                                                            
+  projects               - Converge every machine on the fleet's canonical project layout (status, sync, capture)                                     
   uninstall              - Completely remove dotfiles installation (nix, symlinks, state)                                                             
   reset                  - Uninstall and re-setup dotfiles from scratch                                                                               
   self                   - Manage the dotfiles CLI binary                                                                                             
