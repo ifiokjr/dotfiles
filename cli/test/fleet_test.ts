@@ -1459,6 +1459,15 @@ describe("default local process runners (no SSH/tailscale)", () => {
 		);
 		expect(timedOut.timedOut).toBe(true);
 
+		// A TERM-resistant grandchild must not outlive the timeout and keep the
+		// pipes open. The process-group kill plus bounded drain makes this
+		// deterministic on Linux (dash forks) and macOS.
+		const stubborn = await defaultExecCapture(
+			{ argv: ["/bin/sh", "-c", "trap '' TERM; (sleep 5) & wait"] },
+			{ timeoutMs: 40 },
+		);
+		expect(stubborn.timedOut).toBe(true);
+
 		const aborted = new AbortController();
 		aborted.abort();
 		const abortedRes = await defaultExecCapture(

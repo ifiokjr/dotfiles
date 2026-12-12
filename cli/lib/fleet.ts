@@ -30,6 +30,9 @@ export const DEFAULT_PROBE_TIMEOUT_MS = 15_000;
 /** Grace period between SIGTERM and SIGKILL when stopping a child process. */
 export const INTERRUPT_KILL_GRACE_MS = 5_000;
 
+/** Post-exit grace for draining captured pipes before cancelling them. */
+export const STREAM_DRAIN_GRACE_MS = 2_000;
+
 /** Default live dashboard redraw throttle interval. */
 export const DEFAULT_DASHBOARD_INTERVAL_MS = 250;
 
@@ -1226,6 +1229,10 @@ export async function defaultExecCapture(
 			stdin: spec.stdin !== undefined ? "pipe" : "ignore",
 			stdout: "pipe",
 			stderr: "pipe",
+			// Own process group so a timeout or abort can kill descendants
+			// (ssh, ProxyCommand, shells) that would otherwise hold the pipes
+			// open after the direct child exits.
+			detached: true,
 		});
 	} catch (error) {
 		return {
@@ -1249,9 +1256,13 @@ export async function defaultExecCapture(
 	let timedOut = false;
 	const killChild = () => {
 		try {
-			proc.kill("SIGKILL");
+			process.kill(-proc.pid, "SIGKILL");
 		} catch {
-			// Already exited.
+			try {
+				proc.kill("SIGKILL");
+			} catch {
+				// Already exited.
+			}
 		}
 	};
 
@@ -1265,26 +1276,67 @@ export async function defaultExecCapture(
 	const onAbort = () => killChild();
 	options.signal?.addEventListener("abort", onAbort, { once: true });
 
-	const stdoutPromise =
-		proc.stdout && typeof proc.stdout !== "number"
-			? new Response(proc.stdout).text()
-			: Promise.resolve("");
-	const stderrPromise =
-		proc.stderr && typeof proc.stderr !== "number"
-			? new Response(proc.stderr).text()
-			: Promise.resolve("");
+	const stdoutReader = collectStream(proc.stdout);
+	const stderrReader = collectStream(proc.stderr);
 
 	try {
-		const [exitCode, stdout, stderr] = await Promise.all([
-			proc.exited,
-			stdoutPromise,
-			stderrPromise,
-		]);
+		const exitCode = await proc.exited;
+		// A descendant outside the killed group can still hold the pipe. Bound
+		// the drain after the direct child exits so a probe can never hang on a
+		// leaked writer.
+		const stdout = await settleCapture(stdoutReader);
+		const stderr = await settleCapture(stderrReader);
 		return { exitCode, stdout, stderr, timedOut };
 	} finally {
 		if (timer !== null) clearTimeout(timer);
 		options.signal?.removeEventListener("abort", onAbort);
 	}
+}
+
+/** Collector for one piped stream with an explicit cancel path. */
+function collectStream(
+	stream: ReadableStream<Uint8Array> | null | number | undefined,
+): { cancel: () => void; text: Promise<string> } | null {
+	if (!stream || typeof stream === "number") return null;
+	const reader = stream.getReader();
+	const decoder = new TextDecoder();
+	let text = "";
+	const reading = (async () => {
+		try {
+			while (true) {
+				const { done, value } = await reader.read();
+				if (done) break;
+				text += decoder.decode(value, { stream: true });
+			}
+		} catch {
+			// Cancelled or closed; return what was read.
+		}
+		return text;
+	})();
+	return {
+		cancel: () => {
+			reader.cancel().catch(() => {});
+		},
+		text: reading,
+	};
+}
+
+/** Wait for a stream to finish, cancelling it after a short post-exit grace. */
+async function settleCapture(
+	collector: { cancel: () => void; text: Promise<string> } | null,
+): Promise<string> {
+	if (!collector) return "";
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const timedOut = new Promise<null>((resolve) => {
+		timer = setTimeout(() => resolve(null), STREAM_DRAIN_GRACE_MS);
+	});
+	const result = await Promise.race([collector.text, timedOut]);
+	if (timer !== undefined) clearTimeout(timer);
+	if (result === null) {
+		collector.cancel();
+		return "";
+	}
+	return result;
 }
 
 /** Default `spawnProcess` implementation backed by `Bun.spawn`. */
@@ -1294,6 +1346,9 @@ export function defaultSpawnProcess(spec: ProcessCommandSpec): SpawnedProcess {
 		stdin: spec.stdin !== undefined ? "pipe" : "ignore",
 		stdout: "pipe",
 		stderr: "pipe",
+		// Own process group so interrupt/timeout kills reach ssh, its
+		// ProxyCommand, and any local wrapper children together.
+		detached: true,
 	});
 
 	if (spec.stdin !== undefined && proc.stdin && typeof proc.stdin !== "number") {
@@ -1311,9 +1366,13 @@ export function defaultSpawnProcess(spec: ProcessCommandSpec): SpawnedProcess {
 		exited: proc.exited,
 		kill(signal: "SIGTERM" | "SIGKILL" = "SIGTERM") {
 			try {
-				proc.kill(signal);
+				process.kill(-proc.pid, signal);
 			} catch {
-				// Child already exited.
+				try {
+					proc.kill(signal);
+				} catch {
+					// Child already exited.
+				}
 			}
 		},
 	};
