@@ -8,17 +8,31 @@
  */
 
 import { Command } from "@jsr/cliffy__command";
+import { constants } from "node:fs";
 import {
+	access,
 	lstat,
 	mkdir,
 	open,
 	readFile,
+	readlink,
 	realpath,
+	rename,
+	rm,
+	stat,
+	symlink,
 	unlink,
 	writeFile,
 } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { tmpdir, userInfo } from "node:os";
+import {
+	basename,
+	dirname,
+	isAbsolute,
+	join,
+	relative,
+	sep,
+} from "node:path";
 import {
 	detectArch,
 	findExecutable,
@@ -30,16 +44,33 @@ import {
 	printWarning,
 	privilegedPathEnv,
 	refreshShellIntegrations,
-	resolveCommandPath,
 	resolveDeployedDotfilesDir,
 	resolveDotfilesDir,
 	resolveMachineConfigPath,
 	resolveNixConfigDir,
+	resolveTrustedExecutable,
 	runCommand,
+	SHELL_REFRESH_TIMEOUT_MS,
 	shellCommand,
 	shellQuote,
 } from "../lib/config.ts";
-import { exists } from "../lib/fs.ts";
+import { ensureDir, exists } from "../lib/fs.ts";
+import {
+	installProcessShutdownHandlers,
+	runProcess,
+} from "../lib/process.ts";
+import {
+	clearRebuildLockEnv,
+	prepareLockHandoffForLogging,
+	readLockWorkerPid,
+	runLockedRebuild,
+} from "../lib/rebuild_lock.ts";
+import {
+	type RebuildActivationRecovery,
+	RebuildReporter,
+	type RebuildStepName,
+	type RebuildStepStatus,
+} from "../lib/rebuild_report.ts";
 import {
 	findManagedSkillConflicts,
 	repairAgentSkillDeployment,
@@ -100,7 +131,7 @@ import {
 } from "../lib/slopper.ts";
 import { installDotfilesCli } from "./self.ts";
 
-interface RebuildOptions {
+export interface RebuildOptions {
 	addPreset?: string;
 	alwaysOn?: boolean;
 	approve?: boolean;
@@ -133,7 +164,7 @@ interface MachineConfig {
 	username: string;
 }
 
-interface RebuildContext {
+export interface RebuildContext {
 	dotfilesDir: string;
 	flakeDir: string;
 	nixConfigDir: string;
@@ -144,6 +175,81 @@ interface CommandSpec {
 	args: string[];
 	cwd?: string;
 	env?: Record<string, string>;
+}
+
+/**
+ * Wall-clock budgets for rebuild subprocesses.
+ *
+ * These bound work that can hang indefinitely (network, Nix builds, package
+ * managers) and are deliberately generous: a cold build may legitimately run
+ * for hours. Activation has no budget because interrupting the switch can
+ * leave the system half-activated.
+ */
+export const REBUILD_TIMEOUTS = {
+	brewUpgradeMs: 30 * 60 * 1000,
+	buildMs: 4 * 60 * 60 * 1000,
+	cliInstallMs: 10 * 60 * 1000,
+	determinateUpgradeMs: 15 * 60 * 1000,
+	determinateVersionMs: 30 * 1000,
+	flakeCheckMs: 10 * 60 * 1000,
+	flakeUpdateMs: 10 * 60 * 1000,
+	gitFetchMs: 2 * 60 * 1000,
+	gitLocalMs: 2 * 60 * 1000,
+	pnpmGlobalUpdateMs: 10 * 60 * 1000,
+	shellRefreshMs: SHELL_REFRESH_TIMEOUT_MS,
+} as const;
+
+/** Out-link holding the last successful build's store path. */
+export function rebuildOutputLinkPath(home = process.env.HOME ?? ""): string {
+	return join(home, ".local/state/dotfiles/last-build");
+}
+
+/** One rebuild step's outcome, as reported to the summary and JSON report. */
+export interface StepOutcome {
+	status: RebuildStepStatus;
+	detail?: string;
+	code?: number;
+}
+
+/**
+ * Structured error routed through the single rebuild report finalizer so no
+ * live failure can bypass sudo cleanup or leave yesterday's JSON report intact.
+ */
+export class RebuildStepError extends Error {
+	readonly exitCode: number;
+	readonly step?: RebuildStepName;
+	readonly detail?: string;
+	readonly alreadyPrinted: boolean;
+
+	constructor(
+		message: string,
+		options: {
+			exitCode?: number;
+			step?: RebuildStepName;
+			detail?: string;
+			alreadyPrinted?: boolean;
+		} = {},
+	) {
+		super(message);
+		this.name = "RebuildStepError";
+		this.exitCode = options.exitCode ?? 1;
+		this.step = options.step;
+		this.detail = options.detail;
+		this.alreadyPrinted = options.alreadyPrinted ?? false;
+	}
+}
+
+/** Optional runtime overrides used by resilience tests. */
+export interface RebuildCommandOverrides {
+	dotfilesDir?: string;
+	lockPath?: string;
+	logPath?: string;
+	outputLink?: string;
+	platform?: NodeJS.Platform;
+	reportPath?: string;
+	skipLock?: boolean;
+	skipLogging?: boolean;
+	wrapperPath?: string;
 }
 
 export const rebuildCommand = new Command()
@@ -198,30 +304,102 @@ export const rebuildCommand = new Command()
 	)
 	.option("--dry-run", "Show the rebuild plan without executing")
 	.action(async (opts: RebuildOptions) => {
-		validateOptions(opts);
+		const code = await runRebuildCommand(opts);
+		if (code !== 0) process.exit(code);
+	});
 
-		// Append this rebuild's full output to the rebuild log, success or
-		// failure, so warnings and errors can be diagnosed after the fact.
-		// Inside the already-logged child (and when the log is unavailable)
-		// this returns null and the rebuild proceeds unwrapped below.
-		const loggedExit = await runLoggedRebuild();
-		if (loggedExit !== null) process.exit(loggedExit);
+/**
+ * Execute `dot rebuild` with a guaranteed read-only dry-run path and one
+ * unified report finalizer on every live run.
+ */
+export async function runRebuildCommand(
+	opts: RebuildOptions,
+	overrides: RebuildCommandOverrides = {},
+): Promise<number> {
+	validateOptions(opts);
 
+	// Dry-run returns BEFORE locking, logging, checkout updates, machine.nix
+	// writes, or report persistence — zero filesystem or git writes.
+	if (opts.dryRun) {
+		return await runDryRun(opts, overrides);
+	}
+
+	const platform = overrides.platform ?? process.platform;
+	// Enforce the single primary service account on Darwin: running as root
+	// would acquire `/var/root`'s lock instead of the user's machine lock and
+	// break home-manager user ownership.
+	if (platform === "darwin" && process.getuid?.() === 0) {
+		printError(
+			"Do not run `dot rebuild` as root on macOS; run it as your primary user account so the rebuild lock and user profile stay consistent.",
+		);
+		return 1;
+	}
+
+	// Hold one OS-level lock for the entire rebuild so a nightly run, an SSH
+	// run, and an interactive run can never overlap. The lock is acquired
+	// before the logged re-exec and released by the OS only after the worker
+	// has drained all detached child process groups and exited.
+	if (!overrides.skipLock) {
+		const lockedExit = await runLockedRebuild({
+			lockPath: overrides.lockPath,
+			platform,
+			wrapperPath: overrides.wrapperPath,
+		});
+		if (lockedExit !== null) return lockedExit;
+	}
+
+	// Append this rebuild's full output to the rebuild log, success or failure,
+	// so warnings and errors can be diagnosed after the fact. Inside the
+	// already-logged child (and when the log is unavailable) this returns null
+	// and the rebuild proceeds unwrapped below.
+	if (!overrides.skipLogging) {
+		await prepareLockHandoffForLogging();
+		const loggedExit = await runLoggedRebuild({
+			logPath: overrides.logPath,
+			resolveSignalTargetPid: readLockWorkerPid,
+		});
+		if (loggedExit !== null) return loggedExit;
+	}
+
+	// Finalize lock ownership for this live worker and scrub lock handoff env
+	// vars so build tools, activation scripts, and hooks never inherit them.
+	await clearRebuildLockEnv();
+
+	const report = new RebuildReporter({ path: overrides.reportPath });
+	let keepalive: Bun.Subprocess | null = null;
+	let finalized = false;
+
+	const finalizeOnce = async (code: number, failureDetail?: string) => {
+		if (finalized) return;
+		finalized = true;
+		stopSudoKeepalive(keepalive);
+		keepalive = null;
+		if (failureDetail) report.setFailure(failureDetail);
+		await report.finish(code);
+	};
+
+	const removeShutdownHandlers = installProcessShutdownHandlers(
+		async (signal, signalExitCode) => {
+			await finalizeOnce(signalExitCode, `interrupted by ${signal}`);
+		},
+	);
+
+	let exitCode = 0;
+	try {
 		// Prefer the checkout the deployed ~/.config/nix symlinks point into: on
 		// deployed machines that is the checkout nix builds from, so updating,
 		// evaluating, and compiling all target the same tree even when another
 		// checkout (e.g. ~/Developer/.dotfiles) also exists.
-		const deployedDir = await resolveDeployedDotfilesDir();
-		const dotfilesDir = deployedDir ?? await resolveDotfilesDir();
+		const dotfilesDir = overrides.dotfilesDir ??
+			(await resolveDeployedDotfilesDir()) ??
+			await resolveDotfilesDir();
 		const nixConfigDir = await resolveNixConfigDir(dotfilesDir);
 		const flakeDir = await realpath(nixConfigDir);
 		const machinePath = await resolveMachineConfigPath(nixConfigDir);
 
 		printInfo(`Using dotfiles checkout: ${dotfilesDir}`);
 		prependBootstrapPath();
-
-		prependBootstrapPath();
-		const rootOnlyNix = await isRootOnlyNix();
+		const rootOnlyNix = await isRootOnlyNix(platform);
 		const context: RebuildContext = {
 			dotfilesDir,
 			flakeDir,
@@ -229,14 +407,40 @@ export const rebuildCommand = new Command()
 			rootOnlyNix,
 		};
 
+		await captureCheckout(report, dotfilesDir);
+
 		printHeader("Rebuilding system configuration");
 
 		if (opts.latest) {
-			await updateDotfilesRepo(context, opts);
+			const startedAt = performance.now();
+			const update = await updateDotfilesRepo(context, opts);
+			report.record(
+				"update",
+				update.status,
+				performance.now() - startedAt,
+				update.detail,
+			);
+			if (update.status === "FAILED") {
+				throw new RebuildStepError(
+					update.detail ?? "dotfiles checkout update failed",
+					{
+						alreadyPrinted: true,
+						detail: update.detail,
+						exitCode: update.code ?? 1,
+						step: "update",
+					},
+				);
+			}
+			// A fast-forward changed HEAD and possibly the branch, so refresh
+			// the revision the rest of the run reports.
+			await captureCheckout(report, dotfilesDir);
+		} else {
+			report.record("update", "SKIPPED", 0, "not requested");
 		}
 
 		await updateMachineConfig(machinePath, opts);
 		const config = await readMachineConfig(machinePath);
+		validateMachineIdentity(config);
 		printMachineConfig(config, machinePath);
 
 		const homeMismatch = homeDirectoryMismatch(
@@ -249,46 +453,198 @@ export const rebuildCommand = new Command()
 			printWarning(
 				"home-manager activation requires the account's short name and home directory to match. Recreate the macOS account (System Settings → Users & Groups) so the username and home directory match, or update machine.nix.",
 			);
-			process.exit(1);
+			throw new RebuildStepError(homeMismatch.trim(), {
+				alreadyPrinted: true,
+				detail: "home directory mismatch",
+				exitCode: 1,
+			});
 		}
 
-		if (opts.dryRun) {
-			printPlan(context, config, opts);
-			return;
+		if (!await ensureNixAvailable()) {
+			throw new RebuildStepError("nix not found after bootstrapping PATH", {
+				alreadyPrinted: true,
+				detail: "nix not found",
+				exitCode: 1,
+			});
 		}
 
-		await ensureNixAvailable();
+		keepalive = await ensureSudoSession(platform);
 
-		const keepalive = await ensureSudoSession();
+		await syncDeterminateNixVersion(context, opts);
+		await maybeInstallOsUpdates(opts, platform);
 
+		if (opts.update) {
+			const flakeUpdateStartedAt = performance.now();
+			const flakeUpdate = await maybeUpdateFlake(context, opts, platform);
+			report.record(
+				"flake-update",
+				flakeUpdate.status,
+				performance.now() - flakeUpdateStartedAt,
+				flakeUpdate.detail,
+			);
+		} else {
+			report.record("flake-update", "SKIPPED", 0, "not requested");
+		}
+
+		const checkStartedAt = performance.now();
+		const check = await maybeCheckFlake(context, opts);
+		report.record(
+			"check",
+			check.status,
+			performance.now() - checkStartedAt,
+			check.detail,
+		);
+		if (check.status === "FAILED") {
+			throw new RebuildStepError(check.detail ?? "flake check failed", {
+				alreadyPrinted: true,
+				detail: check.detail,
+				exitCode: check.code ?? 1,
+				step: "check",
+			});
+		}
+
+		await runRebuild(context, config, report, {
+			outputLink: overrides.outputLink,
+			platform,
+		});
+		// `--update` settles pnpm permissions right after the global update;
+		// every other rebuild only reaches this check after the home-manager
+		// activation synced the managed pnpm project.
+		if (!opts.update) {
+			await settlePendingPnpmPermissions(opts);
+		}
+
+		const selfInstallStartedAt = performance.now();
 		try {
-			await syncDeterminateNixVersion(context, opts);
-			await maybeInstallOsUpdates(opts);
-			await maybeUpdateFlake(context, opts);
-			await maybeCheckFlake(context, opts);
-			await runRebuild(context, config);
-			// `--update` settles pnpm permissions right after the global
-			// update; every other rebuild only reaches this check after the
-			// home-manager activation synced the managed pnpm project.
-			if (!opts.update) {
-				await settlePendingPnpmPermissions(opts);
-			}
-			await installDotfilesCli({ dotfilesDir: context.dotfilesDir });
-			// The rebuild may have changed the installed tool set, so regenerate or
-			// clean the shell integrations to match (atuin/starship/...).
-			await refreshShellIntegrations(context.dotfilesDir);
-			await cleanupRemovedScripts();
-			await maybeCommitRebuildChanges(context, opts);
-		} finally {
-			stopSudoKeepalive(keepalive);
+			await installDotfilesCli({
+				dotfilesDir: context.dotfilesDir,
+				manageSignals: false,
+				throwOnError: true,
+				timeoutMs: REBUILD_TIMEOUTS.cliInstallMs,
+			});
+			report.record(
+				"self-install",
+				"OK",
+				performance.now() - selfInstallStartedAt,
+			);
+		} catch (error) {
+			// Activation already succeeded, so a failed self-install is a
+			// degraded rebuild, not a failed one: report it and continue with
+			// shell integrations instead of rolling anything back.
+			const message = error instanceof Error ? error.message : String(error);
+			report.record(
+				"self-install",
+				"DEGRADED",
+				performance.now() - selfInstallStartedAt,
+				message,
+			);
+			printWarning(
+				`CLI self-install failed after activation (${message}); continuing`,
+			);
 		}
+
+		// The rebuild may have changed the installed tool set, so regenerate or
+		// clean the shell integrations to match (atuin/starship/...).
+		const shellStartedAt = performance.now();
+		const refreshed = await refreshShellIntegrations(
+			context.dotfilesDir,
+			REBUILD_TIMEOUTS.shellRefreshMs,
+		);
+		report.record(
+			"shell-integrations",
+			refreshed ? "OK" : "SKIPPED",
+			performance.now() - shellStartedAt,
+			refreshed ? undefined : "refresh script unavailable or failed",
+		);
+		await cleanupRemovedScripts();
+		await maybeCommitRebuildChanges(context, opts);
 
 		if (opts.groups) {
 			printWarning(
 				"Native --groups deployment is not implemented yet; rebuild completed without group redeploy filtering.",
 			);
 		}
+	} catch (error) {
+		if (error instanceof RebuildStepError) {
+			exitCode = error.exitCode;
+			if (!error.alreadyPrinted) printError(error.message);
+			await finalizeOnce(exitCode, error.detail ?? error.message);
+		} else {
+			exitCode = 1;
+			const message = error instanceof Error ? error.message : String(error);
+			printError(`Rebuild failed unexpectedly: ${message}`);
+			await finalizeOnce(exitCode, message);
+		}
+		return exitCode;
+	} finally {
+		removeShutdownHandlers();
+		stopSudoKeepalive(keepalive);
+		keepalive = null;
+	}
+
+	await finalizeOnce(exitCode);
+	return exitCode;
+}
+
+/**
+ * Pure read-only dry-run path. Computes the machine configuration and rebuild
+ * plan in memory without acquiring locks, opening logs, running git mutations,
+ * generating `machine.nix`, or writing `last-rebuild.json`.
+ */
+async function runDryRun(
+	opts: RebuildOptions,
+	overrides: RebuildCommandOverrides = {},
+): Promise<number> {
+	const platform = overrides.platform ?? process.platform;
+	const dotfilesDir = overrides.dotfilesDir ??
+		(await resolveDeployedDotfilesDir()) ??
+		await resolveDotfilesDir();
+	const nixConfigDir = await resolveNixConfigDir(dotfilesDir);
+	const flakeDir = await realpath(nixConfigDir).catch(() => nixConfigDir);
+	const machinePath = await resolveMachineConfigPath(nixConfigDir);
+
+	printInfo(`Using dotfiles checkout: ${dotfilesDir}`);
+	const rootOnlyNix = await isRootOnlyNix(platform);
+	const context: RebuildContext = {
+		dotfilesDir,
+		flakeDir,
+		nixConfigDir,
+		rootOnlyNix,
+	};
+
+	printHeader("Rebuilding system configuration (dry run)");
+
+	const planned = await planMachineConfig(machinePath, opts, platform);
+	if (!planned.ok) {
+		printError(planned.error);
+		return 1;
+	}
+
+	printMachineConfig(
+		planned.config,
+		planned.wouldGenerate
+			? `${machinePath} (in-memory defaults; file does not exist yet)`
+			: machinePath,
+	);
+
+	const homeMismatch = homeDirectoryMismatch(
+		planned.config.system,
+		planned.config.username,
+		process.env.HOME,
+	);
+	if (homeMismatch) {
+		printWarning(
+			`Dry-run warning — live rebuild would abort: ${homeMismatch.trim()}`,
+		);
+	}
+
+	printPlan(context, planned.config, opts, {
+		outputLink: overrides.outputLink,
+		plannedMachineChanges: planned.plannedChanges,
+		platform,
 	});
+	return 0;
+}
 
 function validateOptions(opts: RebuildOptions) {
 	if (opts.force && !opts.latest) {
@@ -327,81 +683,304 @@ function validateOptions(opts: RebuildOptions) {
 	}
 }
 
-async function updateDotfilesRepo(
-	context: RebuildContext,
-	opts: RebuildOptions,
-) {
-	if (opts.force) {
-		printInfo("Hard-resetting dotfiles to origin/main (--force)");
-		await runRequired({
-			args: ["git", "fetch", "origin"],
-			cwd: context.dotfilesDir,
-		});
-		await runRequired({
-			args: ["git", "checkout", "main"],
-			cwd: context.dotfilesDir,
-		});
-		await runRequired({
-			args: ["git", "reset", "--hard", "origin/main"],
-			cwd: context.dotfilesDir,
-		});
-		await runRequired({
-			args: ["git", "clean", "-fd"],
-			cwd: context.dotfilesDir,
-		});
-		return;
-	}
-
-	const originalBranch = await captureCommand([
-		"git",
-		"branch",
-		"--show-current",
-	], context.dotfilesDir);
-	const hasChanges = (await captureCommand(
-		["git", "status", "--porcelain"],
-		context.dotfilesDir,
-	)).trim() !== "";
-	let stashed = false;
-
-	try {
-		if (hasChanges) {
-			printInfo("Stashing local changes in dotfiles repo");
-			await runRequired({
-				args: ["git", "stash", "push", "-m", "dot rebuild --latest auto-stash"],
-				cwd: context.dotfilesDir,
-			});
-			stashed = true;
-		}
-
-		printInfo("Resetting dotfiles to latest from origin/main");
-		await runRequired({
-			args: ["git", "fetch", "origin"],
-			cwd: context.dotfilesDir,
-		});
-		await runRequired({
-			args: ["git", "checkout", "main"],
-			cwd: context.dotfilesDir,
-		});
-		await runRequired({
-			args: ["git", "reset", "--hard", "origin/main"],
-			cwd: context.dotfilesDir,
-		});
-	} finally {
-		if (stashed) {
-			printInfo("Restoring stashed changes");
-			await runCommand(["git", "stash", "pop"], { cwd: context.dotfilesDir });
-		}
-
-		if (originalBranch && originalBranch !== "main") {
-			printInfo(`Switching back to branch ${originalBranch}`);
-			await runCommand(["git", "checkout", originalBranch], {
-				cwd: context.dotfilesDir,
-			});
-		}
-	}
+/** Record the current checkout revision and branch on the report. */
+async function captureCheckout(
+	report: RebuildReporter,
+	dotfilesDir: string,
+): Promise<void> {
+	const [rev, ref] = await Promise.all([
+		runGitCapture(["git", "rev-parse", "HEAD"], dotfilesDir),
+		runGitCapture(["git", "branch", "--show-current"], dotfilesDir),
+	]);
+	report.setCheckout(
+		rev.ok && rev.stdout ? rev.stdout : null,
+		ref.ok && ref.stdout ? ref.stdout : null,
+	);
 }
 
-async function updateMachineConfig(machinePath: string, opts: RebuildOptions) {
+/** Optional hooks for deterministic race testing in `updateDotfilesRepo`. */
+export interface UpdateDotfilesHooks {
+	/** Called after pre-checks pass and immediately before pre-merge revalidation. */
+	beforeMerge?: () => Promise<void> | void;
+	/** Override the `git` binary path (used by tests simulating git failures). */
+	gitBin?: string;
+}
+
+interface GitCaptureResult {
+	ok: boolean;
+	code: number;
+	stdout: string;
+	stderr: string;
+	timedOut: boolean;
+}
+
+async function runGitCapture(
+	args: string[],
+	cwd: string,
+	timeoutMs = REBUILD_TIMEOUTS.gitLocalMs,
+): Promise<GitCaptureResult> {
+	const result = await runProcess(args, {
+		cwd,
+		stdin: "ignore",
+		stdout: "pipe",
+		stderr: "pipe",
+		timeoutMs,
+	});
+	return {
+		code: result.code,
+		ok: result.success,
+		stderr: result.stderr.trim(),
+		stdout: result.stdout.trim(),
+		timedOut: result.timedOut,
+	};
+}
+
+/**
+ * Update the dotfiles checkout for `--latest` without destroying local work.
+ *
+ * The safe path fails closed on any git inspection error and only fast-forwards
+ * a clean `main` that is an ancestor of the fetched `origin/main`. Anything
+ * else (dirty tree including all untracked files, another branch, detached
+ * HEAD, local commits, or diverged history) skips the update, says why, and
+ * lets the rebuild continue on the current checkout. Branch, HEAD, and working
+ * tree cleanliness are revalidated immediately before merging with
+ * `--ff-only --no-autostash --no-overwrite-ignore`. Only `--force` may reset
+ * and clean, and that is announced.
+ */
+export async function updateDotfilesRepo(
+	context: RebuildContext,
+	opts: RebuildOptions,
+	hooks: UpdateDotfilesHooks = {},
+): Promise<StepOutcome> {
+	const git = hooks.gitBin ?? "git";
+	if (opts.force) return await forceUpdateDotfilesRepo(context, git);
+
+	const fetched = await runProcess([git, "fetch", "origin"], {
+		cwd: context.dotfilesDir,
+		timeoutMs: REBUILD_TIMEOUTS.gitFetchMs,
+	});
+	if (!fetched.success) {
+		return skipUpdate(
+			fetched.timedOut
+				? `git fetch timed out after ${
+					REBUILD_TIMEOUTS.gitFetchMs / 1000
+				}s`
+				: `git fetch failed (exit ${fetched.code})`,
+		);
+	}
+
+	const branchRes = await runGitCapture(
+		[git, "branch", "--show-current"],
+		context.dotfilesDir,
+	);
+	if (!branchRes.ok) {
+		return failUpdate(
+			`git branch --show-current failed (${
+				branchRes.timedOut ? "timed out" : `exit ${branchRes.code}`
+			})`,
+			branchRes.code || 1,
+		);
+	}
+	if (branchRes.stdout !== "main") {
+		return skipUpdate(
+			branchRes.stdout ? `on branch ${branchRes.stdout}` : "detached HEAD",
+		);
+	}
+
+	// `--untracked-files=all` reports individual untracked files inside
+	// directories; a failed status command MUST fail closed rather than looking
+	// like empty (clean) output.
+	const statusRes = await runGitCapture(
+		[git, "status", "--porcelain", "--untracked-files=all"],
+		context.dotfilesDir,
+	);
+	if (!statusRes.ok) {
+		return failUpdate(
+			`git status failed (${
+				statusRes.timedOut ? "timed out" : `exit ${statusRes.code}`
+			})`,
+			statusRes.code || 1,
+		);
+	}
+	if (statusRes.stdout !== "") {
+		return skipUpdate("working tree has local changes");
+	}
+
+	const targetRes = await runGitCapture(
+		[git, "rev-parse", "--verify", "refs/remotes/origin/main"],
+		context.dotfilesDir,
+	);
+	if (!targetRes.ok || !targetRes.stdout) {
+		return failUpdate("origin/main is unresolvable after fetching", 1);
+	}
+	const target = targetRes.stdout;
+
+	const headRes = await runGitCapture(
+		[git, "rev-parse", "HEAD"],
+		context.dotfilesDir,
+	);
+	if (!headRes.ok || !headRes.stdout) {
+		return failUpdate(
+			`git rev-parse HEAD failed (${
+				headRes.timedOut ? "timed out" : `exit ${headRes.code}`
+			})`,
+			headRes.code || 1,
+		);
+	}
+	const head = headRes.stdout;
+
+	if (head === target) {
+		return { detail: "already up to date", status: "OK" };
+	}
+
+	const ancestorRes = await runGitCapture(
+		[git, "merge-base", "--is-ancestor", head, target],
+		context.dotfilesDir,
+	);
+	if (ancestorRes.timedOut || (ancestorRes.code !== 0 && ancestorRes.code !== 1)) {
+		return failUpdate(
+			`git merge-base --is-ancestor failed (${
+				ancestorRes.timedOut ? "timed out" : `exit ${ancestorRes.code}`
+			})`,
+			ancestorRes.code || 1,
+		);
+	}
+	if (ancestorRes.code === 1) {
+		const aheadRes = await runGitCapture(
+			[git, "merge-base", "--is-ancestor", target, head],
+			context.dotfilesDir,
+		);
+		if (aheadRes.timedOut || (aheadRes.code !== 0 && aheadRes.code !== 1)) {
+			return failUpdate(
+				`git merge-base --is-ancestor failed (${
+					aheadRes.timedOut ? "timed out" : `exit ${aheadRes.code}`
+				})`,
+				aheadRes.code || 1,
+			);
+		}
+		return skipUpdate(
+			aheadRes.code === 0
+				? "local main is ahead of origin/main"
+				: "local main and origin/main diverged",
+		);
+	}
+
+	await hooks.beforeMerge?.();
+
+	// Revalidate branch, HEAD, and working tree immediately before merging so a
+	// concurrent checkout change cannot make `--ff-only` update the wrong ref.
+	const [branchNow, headNow, statusNow] = await Promise.all([
+		runGitCapture([git, "branch", "--show-current"], context.dotfilesDir),
+		runGitCapture([git, "rev-parse", "HEAD"], context.dotfilesDir),
+		runGitCapture(
+			[git, "status", "--porcelain", "--untracked-files=all"],
+			context.dotfilesDir,
+		),
+	]);
+	if (!branchNow.ok || !headNow.ok || !statusNow.ok) {
+		return failUpdate("pre-merge git validation failed", 1);
+	}
+	if (branchNow.stdout !== "main") {
+		return skipUpdate(
+			`checkout changed before merge (${
+				branchNow.stdout ? `now on branch ${branchNow.stdout}` : "detached HEAD"
+			})`,
+		);
+	}
+	if (headNow.stdout !== head) {
+		return skipUpdate("HEAD moved before merge");
+	}
+	if (statusNow.stdout !== "") {
+		return skipUpdate("working tree changed before merge");
+	}
+
+	const shortSha = target.slice(0, 12);
+	printInfo(`Fast-forwarding dotfiles to ${shortSha}`);
+	// `--no-autostash` prevents user merge.autoStash from hiding dirty files;
+	// `--no-overwrite-ignore` prevents newly tracked upstream files from
+	// silently overwriting local gitignored files.
+	const merged = await runProcess(
+		[
+			git,
+			"merge",
+			"--ff-only",
+			"--no-autostash",
+			"--no-overwrite-ignore",
+			target,
+		],
+		{
+			cwd: context.dotfilesDir,
+			timeoutMs: REBUILD_TIMEOUTS.gitLocalMs,
+		},
+	);
+	if (!merged.success) {
+		return failUpdate(
+			merged.timedOut
+				? `git merge --ff-only ${shortSha} timed out`
+				: `git merge --ff-only ${shortSha} failed (exit ${merged.code})`,
+			merged.code || 1,
+		);
+	}
+	return { detail: `fast-forwarded to ${shortSha}`, status: "OK" };
+}
+
+/** Announce a skipped update and let the rebuild continue on this checkout. */
+function skipUpdate(reason: string): StepOutcome {
+	printWarning(`update skipped (${reason}); preserving local work`);
+	return { detail: reason, status: "SKIPPED" };
+}
+
+/** Announce a failed update so the rebuild fails closed without merging. */
+function failUpdate(reason: string, code: number): StepOutcome {
+	printError(`Checkout update failed: ${reason}`);
+	return { code, detail: reason, status: "FAILED" };
+}
+
+/** `--force` is the only path allowed to discard local work. */
+async function forceUpdateDotfilesRepo(
+	context: RebuildContext,
+	git = "git",
+): Promise<StepOutcome> {
+	printInfo("Hard-resetting dotfiles to origin/main (--force)");
+
+	const steps: Array<{ args: string[]; timeoutMs: number }> = [
+		{ args: [git, "fetch", "origin"], timeoutMs: REBUILD_TIMEOUTS.gitFetchMs },
+		{
+			args: [git, "rev-parse", "--verify", "refs/remotes/origin/main"],
+			timeoutMs: REBUILD_TIMEOUTS.gitLocalMs,
+		},
+		{ args: [git, "checkout", "main"], timeoutMs: REBUILD_TIMEOUTS.gitLocalMs },
+		{
+			args: [git, "reset", "--hard", "refs/remotes/origin/main"],
+			timeoutMs: REBUILD_TIMEOUTS.gitLocalMs,
+		},
+		{ args: [git, "clean", "-fd"], timeoutMs: REBUILD_TIMEOUTS.gitLocalMs },
+	];
+
+	for (const step of steps) {
+		const result = await runProcess(step.args, {
+			cwd: context.dotfilesDir,
+			timeoutMs: step.timeoutMs,
+		});
+		if (!result.success) {
+			const detail = result.timedOut
+				? `timed out after ${step.timeoutMs / 1000}s`
+				: `exit ${result.code}`;
+			printError(
+				`Command failed (${detail}): ${formatCommand(step.args)}`,
+			);
+			return {
+				code: result.code || 1,
+				detail: `${formatCommand(step.args)} (${detail})`,
+				status: "FAILED",
+			};
+		}
+	}
+
+	return { detail: "hard-reset to origin/main (--force)", status: "OK" };
+}
+
+function collectMachineUpdates(opts: RebuildOptions): Array<[string, boolean]> {
 	const updates: Array<[string, boolean]> = [];
 	if (opts.lite) updates.push(["lite", true]);
 	if (opts.noLite) updates.push(["lite", false]);
@@ -411,6 +990,124 @@ async function updateMachineConfig(machinePath: string, opts: RebuildOptions) {
 	if (opts.noAlwaysOn) updates.push(["alwaysOn", false]);
 	if (opts.unattendedSudo) updates.push(["unattendedSudo", true]);
 	if (opts.noUnattendedSudo) updates.push(["unattendedSudo", false]);
+	return updates;
+}
+
+function defaultMachineIdentity(platform: NodeJS.Platform): {
+	hostname: string;
+	system: string;
+	username: string;
+} {
+	let username = process.env.USER ?? "";
+	if (!username) {
+		try {
+			username = userInfo().username;
+		} catch {
+			username = "unknown";
+		}
+	}
+	const system = `${detectArch()}-${platform === "darwin" ? "darwin" : "linux"}`;
+	const hostname = sanitizeHostname(username);
+	return { hostname, system, username };
+}
+
+function renderDefaultMachineNix(identity: {
+	hostname: string;
+	system: string;
+	username: string;
+}): string {
+	return `# Machine-specific configuration
+# Auto-generated by dotfiles rebuild
+# This file is gitignored and will not be committed
+{
+  # Your username on this machine
+  username = "${identity.username}";
+
+  # System architecture
+  system = "${identity.system}";
+
+  # Machine hostname
+  hostname = "${identity.hostname}";
+
+  # Optional: passwordless sudo for unattended administration over SSH on
+  # headless fleet machines. Left off by default because it lets any code
+  # running as this user escalate to root without a password; enable with
+  # 'dot rebuild --unattended-sudo' or 'dot machine set-unattended-sudo on'.
+  # unattendedSudo = false;
+}
+`;
+}
+
+/**
+ * Compute the effective `machine.nix` configuration in memory for `--dry-run`,
+ * listing every write that a live run would perform without touching disk.
+ */
+async function planMachineConfig(
+	machinePath: string,
+	opts: RebuildOptions,
+	platform: NodeJS.Platform,
+): Promise<
+	| {
+		config: MachineConfig;
+		ok: true;
+		plannedChanges: string[];
+		wouldGenerate: boolean;
+	}
+	| { error: string; ok: false }
+> {
+	const plannedChanges: string[] = [];
+	const fileExists = await exists(machinePath, { isFile: true });
+	let content: string;
+
+	if (fileExists) {
+		content = await readFile(machinePath, "utf8");
+	} else {
+		const identity = defaultMachineIdentity(platform);
+		content = renderDefaultMachineNix(identity);
+		plannedChanges.push(
+			`would generate ${machinePath} (Username=${identity.username}, System=${identity.system}, Hostname=${identity.hostname})`,
+		);
+	}
+
+	const updates = collectMachineUpdates(opts);
+	for (const [field, value] of updates) {
+		content = setBooleanField(content, field, value);
+		plannedChanges.push(`would update ${machinePath}: ${field} = ${value}`);
+	}
+
+	if (opts.addPreset) {
+		content = setPreset(content, opts.addPreset, true);
+		plannedChanges.push(
+			`would add preset to ${machinePath}: ${opts.addPreset}`,
+		);
+	}
+
+	if (opts.removePreset) {
+		content = setPreset(content, opts.removePreset, false);
+		plannedChanges.push(
+			`would remove preset from ${machinePath}: ${opts.removePreset}`,
+		);
+	}
+
+	const parsed = parseMachineConfig(content);
+	if (!parsed) {
+		return {
+			error:
+				`Failed to read username or system from ${machinePath}; check that machine.nix is properly formatted`,
+			ok: false,
+		};
+	}
+
+	return {
+		config: parsed,
+		ok: true,
+		plannedChanges,
+		wouldGenerate: !fileExists,
+	};
+}
+
+async function updateMachineConfig(machinePath: string, opts: RebuildOptions) {
+	const updates = collectMachineUpdates(opts);
 
 	// machine.nix is gitignored per machine, so a fresh checkout does not have
 	// one. Bootstrap it the same way Hooks/nix/post.sh does instead of crashing.
@@ -443,46 +1140,13 @@ async function updateMachineConfig(machinePath: string, opts: RebuildOptions) {
 async function generateMachineNix(machinePath: string) {
 	printInfo(`machine.nix not found; generating at ${machinePath}`);
 
-	const username = process.env.USER ??
-		(await captureCommand(["whoami"], process.cwd()) || "unknown");
-	const system = `${detectArch()}-${
-		process.platform === "darwin" ? "darwin" : "linux"
-	}`;
-
-	// Fleet convention: the machine hostname matches the account name (e.g.
-	// mini01). The nix-darwin activation enforces ComputerName/HostName from
-	// this value on every rebuild, correcting Setup Assistant defaults like
-	// "mini01’s Mac mini" or DHCP-derived names like "192".
-	const hostname = sanitizeHostname(username);
+	const identity = defaultMachineIdentity(process.platform);
 
 	await mkdir(dirname(machinePath), { recursive: true });
-	await writeFile(
-		machinePath,
-		`# Machine-specific configuration
-# Auto-generated by dotfiles rebuild
-# This file is gitignored and will not be committed
-{
-  # Your username on this machine
-  username = "${username}";
-
-  # System architecture
-  system = "${system}";
-
-  # Machine hostname
-  hostname = "${hostname}";
-
-  # Optional: passwordless sudo for unattended administration over SSH on
-  # headless fleet machines. Left off by default because it lets any code
-  # running as this user escalate to root without a password; enable with
-  # 'dot rebuild --unattended-sudo' or 'dot machine set-unattended-sudo on'.
-  # unattendedSudo = false;
-}
-`,
-		"utf8",
-	);
+	await writeFile(machinePath, renderDefaultMachineNix(identity), "utf8");
 
 	printSuccess(
-		`Generated machine.nix  Username=${username}  System=${system}  Hostname=${hostname}`,
+		`Generated machine.nix  Username=${identity.username}  System=${identity.system}  Hostname=${identity.hostname}`,
 	);
 }
 
@@ -515,16 +1179,11 @@ function setPreset(content: string, preset: string, enabled: boolean): string {
 	return content.replace(/\n}\s*$/, `\n${line}\n}`);
 }
 
-async function readMachineConfig(machinePath: string): Promise<MachineConfig> {
-	const content = await readFile(machinePath, "utf8");
+function parseMachineConfig(content: string): MachineConfig | null {
 	const username = readStringField(content, "username");
 	const system = readStringField(content, "system");
 
-	if (!username || !system) {
-		printError("Failed to read username or system from machine.nix");
-		printWarning("Please check that machine.nix is properly formatted");
-		process.exit(1);
-	}
+	if (!username || !system) return null;
 
 	return {
 		alwaysOn: readBooleanField(content, "alwaysOn"),
@@ -535,6 +1194,45 @@ async function readMachineConfig(machinePath: string): Promise<MachineConfig> {
 		unattendedSudo: readBooleanField(content, "unattendedSudo"),
 		username,
 	};
+}
+
+const VALID_USERNAME_PATTERN = /^[a-z_][a-z0-9_-]{0,31}$/;
+const VALID_SYSTEM_PATTERN = /^(aarch64|x86_64)-(darwin|linux)$/;
+
+/** Validate machine.nix fields before placing them into flake refs or privileged env. */
+function validateMachineIdentity(config: MachineConfig): void {
+	if (!VALID_USERNAME_PATTERN.test(config.username)) {
+		throw new RebuildStepError(
+			`machine.nix username "${config.username}" contains unexpected characters (expected a lowercase unix account name)`,
+			{ detail: "invalid machine.nix username", exitCode: 1 },
+		);
+	}
+	if (!VALID_SYSTEM_PATTERN.test(config.system)) {
+		throw new RebuildStepError(
+			`machine.nix system "${config.system}" is not a supported nix platform string`,
+			{ detail: "invalid machine.nix system", exitCode: 1 },
+		);
+	}
+}
+
+async function readMachineConfig(machinePath: string): Promise<MachineConfig> {
+	const content = await readFile(machinePath, "utf8");
+	const parsed = parseMachineConfig(content);
+
+	if (!parsed) {
+		printError("Failed to read username or system from machine.nix");
+		printWarning("Please check that machine.nix is properly formatted");
+		throw new RebuildStepError(
+			"Failed to read username or system from machine.nix",
+			{
+				alreadyPrinted: true,
+				detail: "invalid machine.nix",
+				exitCode: 1,
+			},
+		);
+	}
+
+	return parsed;
 }
 
 /**
@@ -628,19 +1326,35 @@ function prependBootstrapPath() {
 	process.env.PATH = Array.from(new Set(paths.filter(Boolean))).join(":");
 }
 
-async function isRootOnlyNix(): Promise<boolean> {
-	if (process.platform !== "linux") return false;
+async function isRootOnlyNix(
+	platform: NodeJS.Platform = process.platform,
+): Promise<boolean> {
+	if (platform !== "linux") return false;
 	if (await exists("/run/systemd/system")) return false;
 	if (await exists("/nix/var/nix/daemon-socket/socket")) return false;
 	return process.getuid?.() !== 0;
 }
 
-async function ensureNixAvailable() {
+/** Resolve a required privileged binary strictly from trusted system directories. */
+async function requireTrustedExecutable(name: string): Promise<string> {
+	const resolved = await resolveTrustedExecutable(name);
+	if (!resolved) {
+		throw new RebuildStepError(
+			`Required trusted system binary "${name}" was not found in root-owned system directories; refusing to fall back to user PATH`,
+			{ detail: `missing trusted ${name}`, exitCode: 1 },
+		);
+	}
+	return resolved;
+}
+
+/** Whether Nix is on PATH after bootstrapping; reports the error itself. */
+async function ensureNixAvailable(): Promise<boolean> {
 	const { success } = await runCommand(["nix", "--version"]);
 	if (!success) {
 		printError("nix not found after bootstrapping PATH");
-		process.exit(1);
+		return false;
 	}
+	return true;
 }
 
 // Refresh interval for the sudo keepalive. It must stay well under the
@@ -682,14 +1396,26 @@ export function sudoKeepaliveScript(pid: number): string {
  * Returns the keepalive process, or null when there is nothing to keep alive
  * (non-macOS, authentication refused, or spawn failure).
  */
-async function ensureSudoSession(): Promise<Bun.Subprocess | null> {
-	if (process.platform !== "darwin") return null;
+async function ensureSudoSession(
+	platform: NodeJS.Platform = process.platform,
+): Promise<Bun.Subprocess | null> {
+	if (platform !== "darwin") return null;
+
+	const sudoBin = await requireTrustedExecutable("sudo");
 
 	// Test actual privilege instead of only the cached timestamp. With
 	// `NOPASSWD: ALL` (unattendedSudo), `sudo -nv` reports "a password is
 	// required" even though `sudo -n true` succeeds; testing -nv sent headless
 	// rebuilds into an interactive prompt that hangs when stdin is not a TTY.
-	if (await commandSucceeds(["sudo", "-n", "true"])) {
+	if (
+		(await runProcess([sudoBin, "-n", "true"], {
+			env: privilegedPathEnv(),
+			stderr: "ignore",
+			stdin: "ignore",
+			stdout: "ignore",
+			timeoutMs: 15_000,
+		})).success
+	) {
 		printInfo("sudo access already available");
 	} else {
 		if (!process.stdin.isTTY) {
@@ -697,13 +1423,22 @@ async function ensureSudoSession(): Promise<Bun.Subprocess | null> {
 			printInfo(
 				"Enable `unattendedSudo = true` in machine.nix for headless machines, or run the rebuild with a TTY.",
 			);
-			process.exit(1);
+			throw new RebuildStepError(
+				"sudo needs a password but stdin is not a terminal",
+				{
+					alreadyPrinted: true,
+					detail: "sudo requires interactive password",
+					exitCode: 1,
+				},
+			);
 		}
 
 		printInfo(
 			"Authenticating sudo (one password prompt for the whole rebuild)",
 		);
-		const auth = await runCommand(["sudo", "-v"]);
+		const auth = await runCommand([sudoBin, "-v"], {
+			env: privilegedPathEnv(),
+		});
 
 		if (!auth.success) {
 			printWarning(
@@ -714,12 +1449,16 @@ async function ensureSudoSession(): Promise<Bun.Subprocess | null> {
 	}
 
 	try {
-		return Bun.spawn(["bash", "-c", sudoKeepaliveScript(process.pid)], {
-			env: { ...process.env },
-			stdin: "ignore",
-			stdout: "ignore",
-			stderr: "ignore",
-		});
+		const bashBin = await resolveTrustedExecutable("bash") ?? "/bin/bash";
+		return Bun.spawn(
+			[bashBin, "--noprofile", "--norc", "-c", sudoKeepaliveScript(process.pid)],
+			{
+				env: { ...process.env, ...privilegedPathEnv() },
+				stdin: "ignore",
+				stdout: "ignore",
+				stderr: "ignore",
+			},
+		);
 	} catch {
 		printWarning("Could not start the sudo keepalive");
 		return null;
@@ -737,19 +1476,23 @@ export function stopSudoKeepalive(keepalive: Bun.Subprocess | null) {
 	}
 }
 
-async function maybeInstallOsUpdates(opts: RebuildOptions) {
+async function maybeInstallOsUpdates(
+	opts: RebuildOptions,
+	platform: NodeJS.Platform = process.platform,
+) {
 	if (!opts.rebuildOs) return;
 
-	if (process.platform !== "darwin") {
+	if (platform !== "darwin") {
 		printWarning("--rebuild-os is only supported on macOS");
 		return;
 	}
 
+	const sudoBin = await requireTrustedExecutable("sudo");
 	printInfo("Installing macOS software updates (this may take a while)");
 	// Absolute path + sanitized PATH: sudo resolves bare names through the
 	// caller's PATH, where user-writable ~/.local/bin is prepended.
-	await runCommand(
-		["sudo", "/usr/sbin/softwareupdate", "--install", "--all"],
+	await runProcess(
+		[sudoBin, "/usr/sbin/softwareupdate", "--install", "--all"],
 		{ env: privilegedPathEnv() },
 	);
 }
@@ -913,11 +1656,14 @@ async function queryDeterminateInstallation(): Promise<
 > {
 	let output: string | undefined;
 	try {
-		const check = await runCommand(["determinate-nixd", "version"], {
-			stderr: "null",
-			stdout: "piped",
+		const check = await runProcess(["determinate-nixd", "version"], {
+			stderr: "ignore",
+			stdout: "pipe",
+			timeoutMs: REBUILD_TIMEOUTS.determinateVersionMs,
 		});
-		output = check.stdout?.trim() ? check.stdout : undefined;
+		output = check.success && check.stdout.trim()
+			? check.stdout
+			: undefined;
 	} catch {
 		// determinate-nixd is not installed; not a Determinate Nix machine.
 	}
@@ -953,8 +1699,13 @@ async function syncDeterminateNixVersion(
 	try {
 		pinned = await readDeterminateNixPin(context.dotfilesDir);
 	} catch (error) {
-		printError(error instanceof Error ? error.message : String(error));
-		process.exit(1);
+		const message = error instanceof Error ? error.message : String(error);
+		printError(message);
+		throw new RebuildStepError(message, {
+			alreadyPrinted: true,
+			detail: "invalid Determinate Nix version pin",
+			exitCode: 1,
+		});
 	}
 
 	if (!pinned) {
@@ -1024,31 +1775,47 @@ async function syncDeterminateNixVersion(
 		}
 	}
 
+	const sudoBin = await requireTrustedExecutable("sudo");
+	const determinateBin = await requireTrustedExecutable("determinate-nixd");
 	printInfo(
 		`Aligning Determinate Nix with the tracked pin: ${installation.current} -> ${target}`,
 	);
 	// sudo is already cached by ensureSudoSession on macOS; on Linux this may
-	// prompt once for the password. Sanitized PATH keeps the privileged
-	// lookup inside root-owned bin directories.
-	const upgrade = await runCommand(
-		["sudo", "determinate-nixd", "upgrade", "--version", `v${target}`],
-		{ env: privilegedPathEnv() },
+	// prompt once for the password. Trusted absolute binary paths + sanitized
+	// PATH keep privileged execution inside root-owned bin directories.
+	const upgrade = await runProcess(
+		[sudoBin, determinateBin, "upgrade", "--version", `v${target}`],
+		{
+			env: privilegedPathEnv(),
+			timeoutMs: REBUILD_TIMEOUTS.determinateUpgradeMs,
+		},
 	);
 	if (!upgrade.success) {
-		printError(
-			`Failed to install Determinate Nix ${target} (exit code ${upgrade.code})`,
-		);
-		process.exit(upgrade.code || 1);
+		const message = upgrade.timedOut
+			? `Installing Determinate Nix ${target} timed out after ${
+				REBUILD_TIMEOUTS.determinateUpgradeMs / 1000
+			}s`
+			: `Failed to install Determinate Nix ${target} (exit code ${upgrade.code})`;
+		printError(message);
+		throw new RebuildStepError(message, {
+			alreadyPrinted: true,
+			detail: message,
+			exitCode: upgrade.code || 1,
+		});
 	}
 
 	const installed = await queryDeterminateInstallation();
 	if (installed?.current !== target) {
-		printError(
+		const message =
 			`Determinate Nix version check failed after install: expected ${target}, found ${
 				installed?.current ?? "unknown"
-			}`,
-		);
-		process.exit(1);
+			}`;
+		printError(message);
+		throw new RebuildStepError(message, {
+			alreadyPrinted: true,
+			detail: message,
+			exitCode: 1,
+		});
 	}
 
 	if (target !== pinned) {
@@ -1058,35 +1825,56 @@ async function syncDeterminateNixVersion(
 	printSuccess(`Determinate Nix ${target} is installed`);
 }
 
-async function maybeUpdateFlake(context: RebuildContext, opts: RebuildOptions) {
-	if (!opts.update) return;
+async function maybeUpdateFlake(
+	context: RebuildContext,
+	opts: RebuildOptions,
+	platform: NodeJS.Platform = process.platform,
+): Promise<StepOutcome> {
+	if (!opts.update) return { detail: "not requested", status: "SKIPPED" };
 
+	const warnings: string[] = [];
 	printInfo("Updating flake inputs");
-	const updateCommand = withSudoIfNeeded(context, [
-		"nix",
+	const updateCommand = await buildNixSubcommand(context, [
 		"flake",
 		"update",
 		"--flake",
 		context.flakeDir,
 	]);
-	const update = await runCommand(updateCommand.args, {
+	const update = await runProcess(updateCommand.args, {
 		cwd: context.dotfilesDir,
-		env: nixEnv(context),
+		env: updateCommand.env,
+		timeoutMs: REBUILD_TIMEOUTS.flakeUpdateMs,
 	});
 
 	if (update.success) {
 		printSuccess("Flake lock updated");
+	} else if (update.timedOut) {
+		const msg = `flake update timed out after ${
+			REBUILD_TIMEOUTS.flakeUpdateMs / 1000
+		}s`;
+		printWarning(`Flake update timed out after ${
+			REBUILD_TIMEOUTS.flakeUpdateMs / 1000
+		}s (continuing)`);
+		warnings.push(msg);
 	} else {
 		printWarning("Flake update failed (continuing)");
+		warnings.push(`flake update failed (exit ${update.code})`);
 	}
 
-	await maybeUpdatePnpmGlobals();
+	const pnpmWarning = await maybeUpdatePnpmGlobals();
+	if (pnpmWarning) warnings.push(pnpmWarning);
 	// pnpm 12 records pending build-script and skill permissions during the
 	// install above. Settle them before the activation sync so a rebuild does
 	// not end with packages still awaiting approval.
 	await settlePendingPnpmPermissions(opts);
 	await updateManagedAgentSkills(context);
-	await maybeUpdateBrew(opts);
+	const brewWarning = await maybeUpdateBrew(opts, platform);
+	if (brewWarning) warnings.push(brewWarning);
+
+	if (warnings.length > 0) {
+		return { detail: warnings.join("; "), status: "DEGRADED" };
+	}
+	return { detail: "updated flake inputs and managed tooling", status: "OK" };
 }
 
 async function updateManagedAgentSkills(context: RebuildContext) {
@@ -1106,7 +1894,15 @@ async function updateManagedAgentSkills(context: RebuildContext) {
 		for (const conflict of conflicts) {
 			printError(`Managed agent skill name conflict: ${conflict}`);
 		}
-		process.exit(1);
+		throw new RebuildStepError(
+			`Managed agent skill name conflict: ${conflicts.join("; ")}`,
+			{
+				alreadyPrinted: true,
+				detail: "managed skill name conflict",
+				exitCode: 1,
+				step: "flake-update",
+			},
+		);
 	}
 
 	// Collections the user toggled off still sync (so their files stay current
@@ -1182,7 +1978,15 @@ async function updateManagedAgentSkills(context: RebuildContext) {
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
 		printError(`Managed agent skill update failed: ${message}`);
-		process.exit(1);
+		throw new RebuildStepError(
+			`Managed agent skill update failed: ${message}`,
+			{
+				alreadyPrinted: true,
+				detail: `managed skill update failed: ${message}`,
+				exitCode: 1,
+				step: "flake-update",
+			},
+		);
 	}
 
 	// Regenerate the derived hook list after the syncs so it records what
@@ -1201,7 +2005,15 @@ async function updateManagedAgentSkills(context: RebuildContext) {
 	const homeDir = process.env.HOME ?? process.env.USERPROFILE;
 	if (!homeDir) {
 		printError("Managed skill deployment failed: home directory is unknown");
-		process.exit(1);
+		throw new RebuildStepError(
+			"Managed skill deployment failed: home directory is unknown",
+			{
+				alreadyPrinted: true,
+				detail: "home directory is unknown",
+				exitCode: 1,
+				step: "flake-update",
+			},
+		);
 	}
 
 	// Tuckr's linker skips existing destinations, so a managed skill that moved
@@ -1263,7 +2075,15 @@ async function updateManagedAgentSkills(context: RebuildContext) {
 		for (const issue of deploymentIssues) {
 			printError(`Managed skill deployment verification failed: ${issue}`);
 		}
-		process.exit(1);
+		throw new RebuildStepError(
+			`Managed skill deployment verification failed: ${deploymentIssues[0]}`,
+			{
+				alreadyPrinted: true,
+				detail: "managed skill deployment verification failed",
+				exitCode: 1,
+				step: "flake-update",
+			},
+		);
 	}
 	if (!deployment.success) {
 		printWarning(
@@ -1273,26 +2093,35 @@ async function updateManagedAgentSkills(context: RebuildContext) {
 	printSuccess("Updated agent skill symlinks deployed");
 }
 
-async function maybeUpdatePnpmGlobals() {
-	const found = await commandSucceeds([
-		"bash",
-		"-lc",
-		"command -v pnpm:global:update",
-	]);
-	if (!found) {
+async function maybeUpdatePnpmGlobals(): Promise<string | null> {
+	const bin = await findExecutable("pnpm:global:update");
+	if (!bin) {
 		printWarning(
 			"pnpm:global:update not found, skipping managed pnpm global dependency update",
 		);
-		return;
+		return null;
 	}
 
 	printInfo("Updating managed pnpm global dependencies");
-	const result = await runCommand(["bash", "-lc", "pnpm:global:update"]);
+	const result = await runProcess([bin], {
+		timeoutMs: REBUILD_TIMEOUTS.pnpmGlobalUpdateMs,
+	});
 	if (result.success) {
 		printSuccess("Managed pnpm global dependencies updated");
-	} else {
-		printWarning("Managed pnpm global update failed (continuing)");
+		return null;
 	}
+	if (result.timedOut) {
+		printWarning(
+			`Managed pnpm global update timed out after ${
+				REBUILD_TIMEOUTS.pnpmGlobalUpdateMs / 1000
+			}s (continuing)`,
+		);
+		return `pnpm global update timed out after ${
+			REBUILD_TIMEOUTS.pnpmGlobalUpdateMs / 1000
+		}s`;
+	}
+	printWarning("Managed pnpm global update failed (continuing)");
+	return `pnpm global update failed (exit ${result.code})`;
 }
 
 /**
@@ -1364,7 +2193,14 @@ async function settlePendingPnpmPermissions(
 	}
 
 	printInfo("Re-syncing managed pnpm global packages");
-	const sync = await runCommand(["bash", "-lc", "pnpm:global:sync"]);
+	const syncBin = await findExecutable("pnpm:global:sync");
+	if (!syncBin) {
+		printWarning("pnpm:global:sync not found after approving permissions");
+		return;
+	}
+	const sync = await runProcess([syncBin], {
+		timeoutMs: REBUILD_TIMEOUTS.pnpmGlobalUpdateMs,
+	});
 	if (!sync.success) {
 		printWarning("Managed pnpm global re-sync after approval failed");
 		return;
@@ -1391,27 +2227,51 @@ async function settlePendingPnpmPermissions(
 	);
 }
 
-async function maybeUpdateBrew(opts: RebuildOptions) {
-	if (!opts.brew) return;
+async function maybeUpdateBrew(
+	opts: RebuildOptions,
+	platform: NodeJS.Platform = process.platform,
+): Promise<string | null> {
+	if (!opts.brew) return null;
 
-	if (process.platform !== "darwin") {
+	if (platform !== "darwin") {
 		printError("--brew is only supported on macOS");
-		process.exit(1);
+		throw new RebuildStepError("--brew is only supported on macOS", {
+			alreadyPrinted: true,
+			detail: "--brew requires macOS",
+			exitCode: 1,
+			step: "flake-update",
+		});
 	}
 
-	const found = await commandSucceeds(["bash", "-lc", "command -v brew"]);
-	if (!found) {
+	const brewBin = await findExecutable("brew") ??
+		(await exists("/opt/homebrew/bin/brew", { isFile: true })
+			? "/opt/homebrew/bin/brew"
+			: null);
+	if (!brewBin) {
 		printWarning("brew not found, skipping Homebrew cask update");
-		return;
+		return null;
 	}
 
 	printInfo("Updating Homebrew casks with --greedy (slow)");
-	const result = await runCommand(["brew", "upgrade", "--cask", "--greedy"]);
+	const result = await runProcess([brewBin, "upgrade", "--cask", "--greedy"], {
+		timeoutMs: REBUILD_TIMEOUTS.brewUpgradeMs,
+	});
 	if (result.success) {
 		printSuccess("Homebrew casks updated");
-	} else {
-		printWarning("Homebrew cask upgrade failed (continuing)");
+		return null;
 	}
+	if (result.timedOut) {
+		printWarning(
+			`Homebrew cask upgrade timed out after ${
+				REBUILD_TIMEOUTS.brewUpgradeMs / 1000
+			}s (continuing)`,
+		);
+		return `brew upgrade timed out after ${
+			REBUILD_TIMEOUTS.brewUpgradeMs / 1000
+		}s`;
+	}
+	printWarning("Homebrew cask upgrade failed (continuing)");
+	return `brew upgrade failed (exit ${result.code})`;
 }
 
 /** Files the rebuild --update flow can change and that --commit commits. */
@@ -1516,8 +2376,8 @@ export async function cleanupRemovedScripts(home?: string): Promise<number> {
 	for (const name of removed) {
 		const path = `${homeDir}/.local/bin/${name}`;
 		try {
-			const stat = await lstat(path);
-			if (!stat.isSymbolicLink()) continue;
+			const linkInfo = await lstat(path);
+			if (!linkInfo.isSymbolicLink()) continue;
 			try {
 				await realpath(path); // Resolves fine; the link still works.
 				continue;
@@ -1533,84 +2393,1295 @@ export async function cleanupRemovedScripts(home?: string): Promise<number> {
 	return count;
 }
 
-async function maybeCheckFlake(context: RebuildContext, opts: RebuildOptions) {
-	if (opts.skipCheck) return;
+async function buildNixSubcommand(
+	context: RebuildContext,
+	nixArgs: string[],
+): Promise<CommandSpec> {
+	if (!context.rootOnlyNix) {
+		return {
+			args: ["nix", ...nixArgs],
+			env: nixEnv(context),
+		};
+	}
+
+	const sudoBin = await requireTrustedExecutable("sudo");
+	const envBin = await requireTrustedExecutable("env");
+	const nixBin = await requireTrustedExecutable("nix");
+	const privEnv = privilegedPathEnv();
+	return {
+		args: [
+			sudoBin,
+			envBin,
+			`PATH=${privEnv.PATH}`,
+			`NIX_USER_CONFIG_DIR=${context.nixConfigDir}`,
+			`HOME=${process.env.HOME ?? ""}`,
+			nixBin,
+			...nixArgs,
+		],
+		env: privEnv,
+	};
+}
+
+async function maybeCheckFlake(
+	context: RebuildContext,
+	opts: RebuildOptions,
+): Promise<StepOutcome> {
+	if (opts.skipCheck) {
+		printInfo("Skipping flake check (--skip-check)");
+		return { detail: "--skip-check", status: "SKIPPED" };
+	}
 
 	printInfo("Checking flake configuration");
-	const checkCommand = withSudoIfNeeded(context, [
-		"nix",
+	const checkCommand = await buildNixSubcommand(context, [
 		"flake",
 		"check",
 		context.flakeDir,
 		"--impure",
 	]);
-	await runRequired({
-		args: checkCommand.args,
+	const result = await runProcess(checkCommand.args, {
 		cwd: context.dotfilesDir,
-		env: nixEnv(context),
+		env: checkCommand.env,
+		timeoutMs: REBUILD_TIMEOUTS.flakeCheckMs,
 	});
+
+	if (result.timedOut) {
+		const detail = `timed out after ${REBUILD_TIMEOUTS.flakeCheckMs / 1000}s`;
+		printError(`Flake check ${detail}`);
+		return { code: 1, detail, status: "FAILED" };
+	}
+	if (!result.success) {
+		const detail = `exit ${result.code}`;
+		printError(
+			`Flake check failed with exit code ${result.code}: ${
+				formatCommand(checkCommand.args)
+			}`,
+		);
+		return { code: result.code || 1, detail, status: "FAILED" };
+	}
+
+	return { status: "OK" };
 }
 
-async function runRebuild(context: RebuildContext, config: MachineConfig) {
-	if (process.platform === "darwin") {
-		printInfo("Rebuilding nix-darwin configuration with nh");
-		const nhArgs = await nhCommand([
+interface BuildExecutionBase {
+	detail: string;
+	code: number;
+	timedOut: boolean;
+	logPath: string;
+	/** Per-attempt GC root symlink kept alive during activation when requested. */
+	rootLink?: string;
+}
+
+/** Build outcome; an OK build always carries the verified canonical store path. */
+export type BuildExecutionResult =
+	& BuildExecutionBase
+	& (
+		| { outputPath: string; status: "OK" }
+		| { outputPath: null; status: "FAILED" }
+	);
+
+/** Options for building a configuration without activating it. */
+export interface BuildExecutionOptions {
+	platform: NodeJS.Platform;
+	/** Command prefix that invokes `nh` (absolute path, or `nix run ... --`). */
+	nh: string[];
+	flakeDir: string;
+	dotfilesDir: string;
+	machineConfig: Pick<MachineConfig, "system" | "username">;
+	outputLink: string;
+	/** Nix environment plus platform-specific HOME/USER values. */
+	extraEnv: Record<string, string>;
+	/** Root-only Nix Linux host: build explicitly via elevated `nix build`. */
+	rootOnlyNix?: boolean;
+	/** Nix config directory passed explicitly to elevated root-only Linux builds. */
+	nixConfigDir?: string;
+	/** Target user home passed explicitly to elevated root-only Linux builds. */
+	targetHome?: string;
+	/** Override the build budget (tests use a small value). */
+	timeoutMs?: number;
+	/** Override the SIGTERM->SIGKILL grace period (tests use a small value). */
+	killGraceMs?: number;
+	/** Total build attempts, including the first. */
+	attempts?: number;
+	/** Nix store directory used to validate the out-link target (tests override). */
+	storeDir?: string;
+	/** Keep the fresh per-attempt GC root symlink until the caller cleans it up. */
+	keepAttemptRoot?: boolean;
+	/** Trusted binary overrides for root-only Linux and non-login shell tests. */
+	sudoPath?: string;
+	envPath?: string;
+	nixPath?: string;
+	bashPath?: string;
+	teePath?: string;
+}
+
+/** Options for activating a previously built store path. */
+export interface ActivationExecutionOptions {
+	platform: NodeJS.Platform;
+	dotfilesDir: string;
+	outputPath: string;
+	extraEnv: Record<string, string>;
+	/** Root-only Nix hosts need sudo with preserved target-user identity. */
+	rootOnlyNix: boolean;
+	machineConfig?: Pick<MachineConfig, "system" | "username">;
+	nixConfigDir?: string;
+	targetHome?: string;
+	xdgStateHome?: string;
+	/** Override privilege wrapping. Tests run without sudo or pass fake sudo. */
+	privileged?: boolean;
+	sudoPath?: string;
+	envPath?: string;
+	/** Trusted path to `nix-env` used for the macOS system profile. */
+	nixEnvPath?: string;
+	/** System profile symlink path (defaults to `/nix/var/nix/profiles/system`). */
+	systemProfilePath?: string;
+	/** Live system symlink path (defaults to `/run/current-system`). */
+	currentSystemPath?: string;
+	/** Home Manager profile link path override for Linux tests. */
+	homeProfilePath?: string;
+	/** Activation script override (tests). */
+	activatePath?: string;
+	/** Previous generation's activation script override for live-recovery tests. */
+	previousActivatePath?: string;
+}
+
+/** Activation outcome; activation is never retried. */
+export interface ActivationExecutionResult {
+	status: "OK" | "FAILED";
+	detail: string;
+	code: number;
+	profileTarget: string | null;
+	liveTarget: string | null;
+	recovery?: RebuildActivationRecovery;
+}
+
+/** The `nh ... build` argv for a platform, without any sudo wrapper. */
+export function nhBuildArgs(options: {
+	platform: NodeJS.Platform;
+	nh: string[];
+	flakeDir: string;
+	machineConfig: Pick<MachineConfig, "system" | "username">;
+	outputLink: string;
+}): string[] {
+	if (options.platform === "darwin") {
+		return [
+			...options.nh,
 			"darwin",
-			"switch",
-			context.flakeDir,
+			"build",
+			options.flakeDir,
 			"-H",
 			"default",
 			"--impure",
-		]);
+			"-o",
+			options.outputLink,
+		];
+	}
+	return [
+		...options.nh,
+		"home",
+		"build",
+		options.flakeDir,
+		"-c",
+		`${options.machineConfig.username}@${options.machineConfig.system}`,
+		"--impure",
+		"-o",
+		options.outputLink,
+	];
+}
 
-		await runRebuildWithRetry({
-			context,
-			args: nhArgs,
-			ulimit: true,
-			extraEnv: nixEnv(context),
+/**
+ * Elevated Linux build argv for root-only Nix hosts (containers without
+ * systemd or nix-daemon). Builds the explicit `activationPackage` attribute
+ * with deliberate eval vars passed through `/usr/bin/env` so `sudo`'s
+ * `env_reset` cannot strip `HOME`, `USER`, `NIX_USER_CONFIG_DIR`, or
+ * `DOT_DISABLE_CHECKS_PKGS`.
+ */
+export function rootOnlyLinuxBuildArgs(options: {
+	sudoPath?: string;
+	envPath?: string;
+	nixPath?: string;
+	flakeDir: string;
+	nixConfigDir: string;
+	targetHome: string;
+	machineConfig: Pick<MachineConfig, "system" | "username">;
+	outputLink: string;
+	disabledChecksPkgs?: string;
+	privilegedPath?: string;
+}): string[] {
+	const hmConfig =
+		`${options.machineConfig.username}@${options.machineConfig.system}`;
+	return [
+		options.sudoPath ?? "/usr/bin/sudo",
+		options.envPath ?? "/usr/bin/env",
+		`PATH=${options.privilegedPath ?? privilegedPathEnv().PATH}`,
+		`HOME=${options.targetHome}`,
+		`USER=${options.machineConfig.username}`,
+		`LOGNAME=${options.machineConfig.username}`,
+		`NIX_USER_CONFIG_DIR=${options.nixConfigDir}`,
+		`DOT_DISABLE_CHECKS_PKGS=${options.disabledChecksPkgs ?? ""}`,
+		options.nixPath ?? "/nix/var/nix/profiles/default/bin/nix",
+		"build",
+		`${options.flakeDir}#homeConfigurations.${hmConfig}.activationPackage`,
+		"--impure",
+		"--out-link",
+		options.outputLink,
+	];
+}
+
+/** Root-owned nix-darwin system profile. */
+export const DARWIN_SYSTEM_PROFILE = "/nix/var/nix/profiles/system";
+
+/** Live nix-darwin generation link. */
+export const DARWIN_CURRENT_SYSTEM = "/run/current-system";
+
+/**
+ * Candidate Home Manager profile paths on Linux, ordered from the modern XDG
+ * state location down to legacy per-user and `~/.nix-profile` paths.
+ */
+export function homeManagerProfileCandidates(
+	home: string,
+	username: string,
+	xdgStateHome?: string,
+): string[] {
+	const stateRoot = xdgStateHome && xdgStateHome.trim().length > 0
+		? xdgStateHome.trim()
+		: join(home, ".local/state");
+	const candidates = [
+		join(stateRoot, "nix/profiles/home-manager"),
+		username
+			? `/nix/var/nix/profiles/per-user/${username}/home-manager`
+			: "",
+		home ? join(home, ".nix-profile") : "",
+	];
+	return Array.from(new Set(candidates.filter(Boolean)));
+}
+
+/** Resolve the first existing Home Manager profile link on Linux. */
+export async function resolveHomeManagerProfilePath(
+	home: string,
+	username: string,
+	xdgStateHome?: string,
+): Promise<string | null> {
+	for (const candidate of homeManagerProfileCandidates(home, username, xdgStateHome)) {
+		try {
+			await lstat(candidate);
+			return candidate;
+		} catch {
+			continue;
+		}
+	}
+	return null;
+}
+
+/**
+ * Commands that activate one already-built store path, in order.
+ *
+ * `nh darwin switch <store-path>` cannot be used: nh 4.5.2 rejects
+ * `Installable::Store` in `toplevel_for` ("Nix doesn't support nix store
+ * installables") even though its help advertises a store path. On macOS,
+ * activation performs the same two steps as `darwin-rebuild switch`: set the
+ * system profile to the built store path, then run its `activate` script once.
+ *
+ * On ordinary Linux, the generation's own `<store-path>/activate` runs
+ * unprivileged. On root-only Linux, `sudo` runs `/usr/bin/env` with explicit
+ * target-user `HOME`, `USER`, `LOGNAME`, and `NIX_USER_CONFIG_DIR` so Home
+ * Manager's user/home checks do not fail under root's reset environment.
+ */
+export function activationCommands(options: {
+	platform: NodeJS.Platform;
+	outputPath: string;
+	/** Whether the commands need sudo (macOS always; root-only Linux). */
+	privileged: boolean;
+	rootOnlyNix?: boolean;
+	sudoPath?: string;
+	envPath?: string;
+	nixEnvPath?: string;
+	systemProfilePath?: string;
+	targetHome?: string;
+	username?: string;
+	nixConfigDir?: string;
+	xdgStateHome?: string;
+	privilegedPath?: string;
+	/** Activation script override for tests. */
+	activatePath?: string;
+}): string[][] {
+	const sudoBin = options.sudoPath ?? "/usr/bin/sudo";
+	const sudo = options.privileged ? [sudoBin] : [];
+	const activate = options.activatePath ?? join(options.outputPath, "activate");
+
+	if (options.platform === "darwin") {
+		return [
+			[
+				...sudo,
+				options.nixEnvPath ?? "/nix/var/nix/profiles/default/bin/nix-env",
+				"--profile",
+				options.systemProfilePath ?? DARWIN_SYSTEM_PROFILE,
+				"--set",
+				options.outputPath,
+			],
+			[...sudo, activate],
+		];
+	}
+
+	if (options.rootOnlyNix || options.privileged) {
+		const envBin = options.envPath ?? "/usr/bin/env";
+		const envAssignments = [
+			`PATH=${options.privilegedPath ?? privilegedPathEnv().PATH}`,
+		];
+		if (options.targetHome) envAssignments.push(`HOME=${options.targetHome}`);
+		if (options.username) {
+			envAssignments.push(`USER=${options.username}`);
+			envAssignments.push(`LOGNAME=${options.username}`);
+		}
+		if (options.nixConfigDir) {
+			envAssignments.push(`NIX_USER_CONFIG_DIR=${options.nixConfigDir}`);
+		}
+		if (
+			options.xdgStateHome &&
+			options.targetHome &&
+			isWithinDirectory(options.targetHome, options.xdgStateHome)
+		) {
+			envAssignments.push(`XDG_STATE_HOME=${options.xdgStateHome}`);
+		}
+		return [[...sudo, envBin, ...envAssignments, activate]];
+	}
+
+	return [[activate]];
+}
+
+const NIX_STORE_ENTRY_PATTERN = /^[0-9a-z]{32}-[A-Za-z0-9+._?=-]+$/;
+
+/**
+ * Verify that a freshly created build out-link resolves to a real top-level
+ * Nix store directory containing an executable `activate` script inside the
+ * store. Rejects missing/stale links, non-symlinks, subpaths, non-store paths,
+ * and targets lacking an executable activation script.
+ */
+export async function verifyBuildOutputLink(
+	outLinkPath: string,
+	storeDir = "/nix/store",
+): Promise<{ ok: true; outputPath: string } | { ok: false; reason: string }> {
+	let linkStat;
+	try {
+		linkStat = await lstat(outLinkPath);
+	} catch {
+		return {
+			ok: false,
+			reason: `out-link was not created at ${outLinkPath}`,
+		};
+	}
+	if (!linkStat.isSymbolicLink()) {
+		return {
+			ok: false,
+			reason: `out-link at ${outLinkPath} is not a symlink`,
+		};
+	}
+
+	let canonicalStoreDir: string;
+	try {
+		canonicalStoreDir = await realpath(storeDir);
+	} catch {
+		return {
+			ok: false,
+			reason: `Nix store directory does not exist at ${storeDir}`,
+		};
+	}
+
+	let canonicalTarget: string;
+	try {
+		canonicalTarget = await realpath(outLinkPath);
+	} catch {
+		return {
+			ok: false,
+			reason: `out-link at ${outLinkPath} does not resolve to an existing store path`,
+		};
+	}
+
+	if (dirname(canonicalTarget) !== canonicalStoreDir) {
+		return {
+			ok: false,
+			reason: `out-link target ${canonicalTarget} is not a top-level entry under ${canonicalStoreDir}`,
+		};
+	}
+
+	const entryName = basename(canonicalTarget);
+	if (!NIX_STORE_ENTRY_PATTERN.test(entryName)) {
+		return {
+			ok: false,
+			reason: `out-link target ${canonicalTarget} is not a valid Nix store path`,
+		};
+	}
+
+	let targetStat;
+	try {
+		targetStat = await stat(canonicalTarget);
+	} catch {
+		return {
+			ok: false,
+			reason: `store target ${canonicalTarget} does not exist`,
+		};
+	}
+	if (!targetStat.isDirectory()) {
+		return {
+			ok: false,
+			reason: `store target ${canonicalTarget} is not a directory`,
+		};
+	}
+
+	const activatePath = join(canonicalTarget, "activate");
+	let activateReal: string;
+	try {
+		const activateStat = await stat(activatePath);
+		if (!activateStat.isFile()) {
+			return {
+				ok: false,
+				reason: `expected activation executable ${activatePath} is not a file`,
+			};
+		}
+		await access(activatePath, constants.X_OK);
+		activateReal = await realpath(activatePath);
+	} catch {
+		return {
+			ok: false,
+			reason: `missing or non-executable activation script at ${activatePath}`,
+		};
+	}
+
+	if (!isWithinDirectory(canonicalStoreDir, activateReal)) {
+		return {
+			ok: false,
+			reason: `activation script ${activatePath} resolves outside ${canonicalStoreDir}`,
+		};
+	}
+
+	return { ok: true, outputPath: canonicalTarget };
+}
+
+/**
+ * Atomically update a symlink (`last-build`) to point at `target` via a
+ * same-directory temporary symlink and `rename`.
+ */
+async function updateSymlinkAtomic(
+	linkPath: string,
+	target: string,
+): Promise<void> {
+	const dir = dirname(linkPath);
+	await ensureDir(dir);
+	const tempLink = join(
+		dir,
+		`.${basename(linkPath)}.${crypto.randomUUID()}.tmp`,
+	);
+	await symlink(target, tempLink);
+	try {
+		await rename(tempLink, linkPath);
+	} catch (error) {
+		await rm(tempLink, { force: true }).catch(() => {});
+		throw error;
+	}
+}
+
+/**
+ * Build the configuration into a fresh per-attempt GC-rooted out-link and
+ * return the verified canonical store path.
+ *
+ * Each attempt uses a brand-new out-link path so a stale `last-build` from an
+ * earlier run combined with a zero-exit command can never be mistaken for a
+ * fresh build. Build-only retries stay here (up to 3 attempts, 4h each): check-
+ * phase failures are retried with `DOT_DISABLE_CHECKS_PKGS` only when tied to
+ * the failing derivation, while fixed-output hash mismatches are never retried.
+ */
+export async function buildConfiguration(
+	options: BuildExecutionOptions,
+): Promise<BuildExecutionResult> {
+	const disabled = new Set<string>();
+	const attempts = options.attempts ?? MAX_REBUILD_ATTEMPTS;
+	const timeoutMs = options.timeoutMs ?? REBUILD_TIMEOUTS.buildMs;
+	const storeDir = options.storeDir ?? "/nix/store";
+	let lastLogPath = "";
+
+	await ensureDir(dirname(options.outputLink));
+
+	for (let attempt = 1; attempt <= attempts; attempt++) {
+		const attemptLink = join(
+			dirname(options.outputLink),
+			`.${basename(options.outputLink)}.attempt-${process.pid}-${attempt}-${crypto.randomUUID()}`,
+		);
+		await rm(attemptLink, { force: true }).catch(() => {});
+
+		const result = await runBuildAttempt(
+			options,
+			attemptLink,
+			disabled,
+			timeoutMs,
+		);
+		lastLogPath = result.logPath;
+
+		if (result.timedOut) {
+			await rm(attemptLink, { force: true }).catch(() => {});
+			printError(
+				`Build timed out after ${timeoutMs / 1000}s; activation skipped. Build log: ${result.logPath}`,
+			);
+			return {
+				code: result.code || 1,
+				detail: `timed out after ${timeoutMs / 1000}s`,
+				logPath: result.logPath,
+				outputPath: null,
+				status: "FAILED",
+				timedOut: true,
+			};
+		}
+
+		if (result.success) {
+			const verified = await verifyBuildOutputLink(attemptLink, storeDir);
+			if (!verified.ok) {
+				await rm(attemptLink, { force: true }).catch(() => {});
+				printError(`Build produced an invalid output: ${verified.reason}`);
+				return {
+					code: 1,
+					detail: verified.reason,
+					logPath: result.logPath,
+					outputPath: null,
+					status: "FAILED",
+					timedOut: false,
+				};
+			}
+
+			await updateSymlinkAtomic(options.outputLink, verified.outputPath);
+			if (!options.keepAttemptRoot) {
+				await rm(attemptLink, { force: true }).catch(() => {});
+			}
+
+			if (disabled.size > 0) {
+				printWarning(
+					`Build succeeded after disabling the check phase for: ${
+						[...disabled].join(", ")
+					}`,
+				);
+				printWarning(
+					"These upstream tests fail in the Nix sandbox. Add a permanent workaround in darwinWorkaroundsOverlay (Configs/nix/.config/nix/flake.nix) so future rebuilds succeed on the first try. See the existing direnv/nushell entries as a template.",
+				);
+				printWarning(`Full build log retained at: ${result.logPath}`);
+			} else {
+				await unlink(result.logPath).catch(() => {});
+			}
+
+			return {
+				code: 0,
+				detail: `built ${verified.outputPath}`,
+				logPath: result.logPath,
+				outputPath: verified.outputPath,
+				...(options.keepAttemptRoot ? { rootLink: attemptLink } : {}),
+				status: "OK",
+				timedOut: false,
+			};
+		}
+
+		await rm(attemptLink, { force: true }).catch(() => {});
+		const log = await readFile(result.logPath, "utf8").catch(() => "");
+
+		if (isFixedOutputMismatch(log)) {
+			printError(
+				`Build failed on a fixed-output hash mismatch (not retried). Build log: ${result.logPath}`,
+			);
+			return {
+				code: result.code || 1,
+				detail: "fixed-output hash mismatch (not retried)",
+				logPath: result.logPath,
+				outputPath: null,
+				status: "FAILED",
+				timedOut: false,
+			};
+		}
+
+		const failedPackages = extractCheckFailedPackageNames(log);
+		if (failedPackages.length === 0) {
+			printError(
+				`Build failed (not a recoverable check-phase failure). Build log: ${result.logPath}`,
+			);
+			return {
+				code: result.code || 1,
+				detail: `build failed (exit ${result.code})`,
+				logPath: result.logPath,
+				outputPath: null,
+				status: "FAILED",
+				timedOut: false,
+			};
+		}
+
+		const newlyDiscovered = failedPackages.filter((name) =>
+			!disabled.has(name)
+		);
+		if (newlyDiscovered.length === 0) {
+			printError(
+				`Build still failing after disabling checks for ${
+					[...disabled].join(", ")
+				}. Build log: ${result.logPath}`,
+			);
+			return {
+				code: result.code || 1,
+				detail: `check-phase failure persisted for ${
+					[...disabled].join(", ")
+				}`,
+				logPath: result.logPath,
+				outputPath: null,
+				status: "FAILED",
+				timedOut: false,
+			};
+		}
+
+		for (const name of newlyDiscovered) disabled.add(name);
+		printWarning(
+			`Attempt ${attempt} hit upstream check-phase failures. Retrying with checks disabled for: ${
+				[...disabled].join(", ")
+			}`,
+		);
+	}
+
+	printError(
+		`Build failed after ${attempts} attempts. Build log: ${lastLogPath}`,
+	);
+	return {
+		code: 1,
+		detail: `build failed after ${attempts} attempts`,
+		logPath: lastLogPath,
+		outputPath: null,
+		status: "FAILED",
+		timedOut: false,
+	};
+}
+
+/**
+ * Activate one already-built store path exactly once.
+ *
+ * No retry and no timeout: a half-interrupted switch is worse than a clear
+ * failure. On Darwin, the previous system profile generation and live
+ * `/run/current-system` target are captured beforehand; if `<path>/activate`
+ * fails or throws, the profile generation is restored while it still points at
+ * this attempt and `/run/current-system` is recovered if it moved. Darwin
+ * activation reports OK only when BOTH links resolve to the built store path.
+ */
+export async function activateConfiguration(
+	options: ActivationExecutionOptions,
+): Promise<ActivationExecutionResult> {
+	const privileged = options.privileged ??
+		(options.platform === "darwin" || options.rootOnlyNix);
+	const systemProfilePath = options.systemProfilePath ?? DARWIN_SYSTEM_PROFILE;
+	const currentSystemPath = options.currentSystemPath ?? DARWIN_CURRENT_SYSTEM;
+	const canonicalOutput = await resolveCanonicalPath(options.outputPath) ??
+		options.outputPath;
+	const cmdEnv = privileged
+		? { ...options.extraEnv, ...privilegedPathEnv() }
+		: options.extraEnv;
+
+	const commands = activationCommands({
+		activatePath: options.activatePath,
+		envPath: options.envPath,
+		nixConfigDir: options.nixConfigDir,
+		nixEnvPath: options.nixEnvPath,
+		outputPath: canonicalOutput,
+		platform: options.platform,
+		privileged,
+		rootOnlyNix: options.rootOnlyNix,
+		sudoPath: options.sudoPath,
+		systemProfilePath,
+		targetHome: options.targetHome,
+		username: options.machineConfig?.username,
+		xdgStateHome: options.xdgStateHome,
+	});
+
+	if (options.platform !== "darwin") {
+		printInfo(`Activating ${canonicalOutput}`);
+		const [activateCmd] = commands;
+		let failureDetail: string | null = null;
+		let failureCode = 1;
+		try {
+			const result = await runProcess(activateCmd!, {
+				cwd: options.dotfilesDir,
+				env: cmdEnv,
+			});
+			if (!result.success) {
+				failureCode = result.code || 1;
+				failureDetail = `activation failed (exit ${result.code})`;
+				printError(
+					`Activation failed with exit code ${result.code}: ${
+						formatCommand(activateCmd!)
+					}`,
+				);
+			}
+		} catch (error) {
+			failureCode = 1;
+			const msg = error instanceof Error ? error.message : String(error);
+			failureDetail = `activation threw: ${msg}`;
+			printError(`Activation threw an error: ${msg}`);
+		}
+
+		const profilePath = options.homeProfilePath ??
+			await resolveHomeManagerProfilePath(
+				options.targetHome ?? process.env.HOME ?? "",
+				options.machineConfig?.username ?? "",
+				options.xdgStateHome ?? process.env.XDG_STATE_HOME,
+			);
+		const liveTarget = profilePath
+			? await resolveCanonicalPath(profilePath)
+			: null;
+
+		if (failureDetail) {
+			return {
+				code: failureCode,
+				detail: failureDetail,
+				liveTarget,
+				profileTarget: liveTarget,
+				status: "FAILED",
+			};
+		}
+
+		return {
+			code: 0,
+			detail: `activated ${canonicalOutput}`,
+			liveTarget,
+			profileTarget: liveTarget,
+			status: "OK",
+		};
+	}
+
+	// Darwin: capture previous profile generation and live target before mutation.
+	const previousProfileLink = await readlink(systemProfilePath).catch(
+		() => null,
+	);
+	const previousGeneration = parseDarwinGenerationNumber(previousProfileLink);
+	const previousProfileTarget = await resolveCanonicalPath(systemProfilePath);
+	const previousLiveTarget = await resolveCanonicalPath(currentSystemPath);
+
+	const [profileSetCmd, activateCmd] = commands;
+	printInfo(`Activating ${canonicalOutput}`);
+
+	// Step 1: set the system profile link to the built store path.
+	let profileSetFailed: { code: number; detail: string } | null = null;
+	try {
+		const setResult = await runProcess(profileSetCmd!, {
+			cwd: options.dotfilesDir,
+			env: cmdEnv,
+		});
+		if (!setResult.success) {
+			profileSetFailed = {
+				code: setResult.code || 1,
+				detail: `profile update failed (exit ${setResult.code})`,
+			};
+			printError(
+				`System profile update failed with exit code ${setResult.code}: ${
+					formatCommand(profileSetCmd!)
+				}`,
+			);
+		}
+	} catch (error) {
+		const msg = error instanceof Error ? error.message : String(error);
+		profileSetFailed = { code: 1, detail: `profile update threw: ${msg}` };
+		printError(`System profile update threw an error: ${msg}`);
+	}
+
+	if (profileSetFailed) {
+		const recovery = await recoverDarwinActivation({
+			canonicalOutput,
+			cmdEnv,
+			currentSystemPath,
+			dotfilesDir: options.dotfilesDir,
+			nixEnvPath: options.nixEnvPath,
+			previousActivatePath: options.previousActivatePath,
+			previousGeneration,
+			previousLiveTarget,
+			previousProfileTarget,
+			privileged,
+			sudoPath: options.sudoPath,
+			systemProfilePath,
+		});
+		return {
+			code: profileSetFailed.code,
+			detail: profileSetFailed.detail,
+			liveTarget: recovery.liveTarget,
+			profileTarget: recovery.profileTarget,
+			recovery: recovery.recovery,
+			status: "FAILED",
+		};
+	}
+
+	// Step 2: run `<store-path>/activate` once (never retried, no timeout).
+	let activateFailed: { code: number; detail: string } | null = null;
+	try {
+		const actResult = await runProcess(activateCmd!, {
+			cwd: options.dotfilesDir,
+			env: cmdEnv,
+		});
+		if (!actResult.success) {
+			activateFailed = {
+				code: actResult.code || 1,
+				detail: `activation failed (exit ${actResult.code})`,
+			};
+			printError(
+				`Activation failed with exit code ${actResult.code}: ${
+					formatCommand(activateCmd!)
+				}`,
+			);
+		}
+	} catch (error) {
+		const msg = error instanceof Error ? error.message : String(error);
+		activateFailed = { code: 1, detail: `activation threw: ${msg}` };
+		printError(`Activation threw an error: ${msg}`);
+	}
+
+	if (activateFailed) {
+		const recovery = await recoverDarwinActivation({
+			canonicalOutput,
+			cmdEnv,
+			currentSystemPath,
+			dotfilesDir: options.dotfilesDir,
+			nixEnvPath: options.nixEnvPath,
+			previousActivatePath: options.previousActivatePath,
+			previousGeneration,
+			previousLiveTarget,
+			previousProfileTarget,
+			privileged,
+			sudoPath: options.sudoPath,
+			systemProfilePath,
+		});
+		return {
+			code: activateFailed.code,
+			detail: activateFailed.detail,
+			liveTarget: recovery.liveTarget,
+			profileTarget: recovery.profileTarget,
+			recovery: recovery.recovery,
+			status: "FAILED",
+		};
+	}
+
+	// Step 3: verify BOTH the system profile and `/run/current-system` resolve
+	// to the exact built store path before reporting Darwin success.
+	const finalProfileTarget = await resolveCanonicalPath(systemProfilePath);
+	const finalLiveTarget = await resolveCanonicalPath(currentSystemPath);
+
+	if (
+		finalProfileTarget !== canonicalOutput ||
+		finalLiveTarget !== canonicalOutput
+	) {
+		const mismatch =
+			`activation exited 0 but links did not converge on ${canonicalOutput} (profile=${
+				finalProfileTarget ?? "missing"
+			}, live=${finalLiveTarget ?? "missing"})`;
+		printError(mismatch);
+		const recovery = await recoverDarwinActivation({
+			canonicalOutput,
+			cmdEnv,
+			currentSystemPath,
+			dotfilesDir: options.dotfilesDir,
+			nixEnvPath: options.nixEnvPath,
+			previousActivatePath: options.previousActivatePath,
+			previousGeneration,
+			previousLiveTarget,
+			previousProfileTarget,
+			privileged,
+			sudoPath: options.sudoPath,
+			systemProfilePath,
+		});
+		return {
+			code: 1,
+			detail: mismatch,
+			liveTarget: recovery.liveTarget,
+			profileTarget: recovery.profileTarget,
+			recovery: recovery.recovery,
+			status: "FAILED",
+		};
+	}
+
+	return {
+		code: 0,
+		detail: `activated ${canonicalOutput}`,
+		liveTarget: finalLiveTarget,
+		profileTarget: finalProfileTarget,
+		status: "OK",
+	};
+}
+
+/**
+ * Recover from a failed or partial Darwin activation:
+ * - Restore the previous profile generation ONLY while the system profile still
+ *   points at this attempt (never clobber an unrelated profile target).
+ * - Re-activate the previous live generation ONLY if `/run/current-system`
+ *   moved away from `previousLiveTarget` during the failed attempt.
+ */
+async function recoverDarwinActivation(params: {
+	canonicalOutput: string;
+	cmdEnv: Record<string, string>;
+	currentSystemPath: string;
+	dotfilesDir: string;
+	nixEnvPath?: string;
+	previousActivatePath?: string;
+	previousGeneration: number | null;
+	previousLiveTarget: string | null;
+	previousProfileTarget: string | null;
+	privileged: boolean;
+	sudoPath?: string;
+	systemProfilePath: string;
+}): Promise<{
+	liveTarget: string | null;
+	profileTarget: string | null;
+	recovery: RebuildActivationRecovery;
+}> {
+	const sudo = params.privileged
+		? [params.sudoPath ?? "/usr/bin/sudo"]
+		: [];
+	const nixEnvBin = params.nixEnvPath ??
+		"/nix/var/nix/profiles/default/bin/nix-env";
+
+	const profileBefore = await resolveCanonicalPath(params.systemProfilePath);
+	const liveBefore = await resolveCanonicalPath(params.currentSystemPath);
+
+	let attempted = false;
+	let profileRestored: boolean | null = null;
+	let liveRecoveryAttempted = false;
+	let liveRecovered: boolean | null = null;
+	const notes: string[] = [];
+
+	if (
+		profileBefore === params.canonicalOutput &&
+		(params.previousGeneration !== null ||
+			(params.previousProfileTarget !== null &&
+				params.previousProfileTarget !== params.canonicalOutput))
+	) {
+		attempted = true;
+		const restoreCmd = params.previousGeneration !== null
+			? [
+				...sudo,
+				nixEnvBin,
+				"--profile",
+				params.systemProfilePath,
+				"--switch-generation",
+				String(params.previousGeneration),
+			]
+			: [
+				...sudo,
+				nixEnvBin,
+				"--profile",
+				params.systemProfilePath,
+				"--set",
+				params.previousProfileTarget!,
+			];
+
+		printWarning(
+			`Restoring previous system profile generation (${
+				params.previousGeneration !== null
+					? `generation ${params.previousGeneration}`
+					: params.previousProfileTarget
+			})`,
+		);
+		try {
+			const res = await runProcess(restoreCmd, {
+				cwd: params.dotfilesDir,
+				env: params.cmdEnv,
+			});
+			const profileAfter = await resolveCanonicalPath(params.systemProfilePath);
+			profileRestored = res.success &&
+				(params.previousProfileTarget === null ||
+					profileAfter === params.previousProfileTarget);
+			notes.push(
+				profileRestored
+					? "profile restored"
+					: `profile restore failed (exit ${res.code})`,
+			);
+		} catch (error) {
+			profileRestored = false;
+			notes.push(
+				`profile restore threw: ${
+					error instanceof Error ? error.message : String(error)
+				}`,
+			);
+		}
+	} else if (profileBefore === params.previousProfileTarget) {
+		notes.push("profile unchanged");
+	} else {
+		notes.push(
+			`profile restore skipped (profile points at ${
+				profileBefore ?? "missing"
+			}, not this attempt)`,
+		);
+	}
+
+	if (
+		params.previousLiveTarget !== null &&
+		liveBefore !== params.previousLiveTarget
+	) {
+		attempted = true;
+		liveRecoveryAttempted = true;
+		const prevActivate = params.previousActivatePath ??
+			join(params.previousLiveTarget, "activate");
+		printWarning(
+			`Live system link moved to ${
+				liveBefore ?? "missing"
+			}; attempting recovery with ${prevActivate}`,
+		);
+		try {
+			const res = await runProcess([...sudo, prevActivate], {
+				cwd: params.dotfilesDir,
+				env: params.cmdEnv,
+			});
+			const liveAfter = await resolveCanonicalPath(params.currentSystemPath);
+			liveRecovered = res.success && liveAfter === params.previousLiveTarget;
+			notes.push(
+				liveRecovered
+					? "live target recovered"
+					: `live recovery failed (exit ${res.code})`,
+			);
+		} catch (error) {
+			liveRecovered = false;
+			notes.push(
+				`live recovery threw: ${
+					error instanceof Error ? error.message : String(error)
+				}`,
+			);
+		}
+	} else {
+		notes.push("live target unchanged");
+	}
+
+	const finalProfileTarget = await resolveCanonicalPath(
+		params.systemProfilePath,
+	);
+	const finalLiveTarget = await resolveCanonicalPath(params.currentSystemPath);
+
+	return {
+		liveTarget: finalLiveTarget,
+		profileTarget: finalProfileTarget,
+		recovery: {
+			attempted,
+			detail: notes.join("; "),
+			liveRecovered,
+			liveRecoveryAttempted,
+			profileRestored,
+		},
+	};
+}
+
+/** Parse a nix-darwin profile symlink target like `system-42-link` -> `42`. */
+export function parseDarwinGenerationNumber(
+	linkTarget: string | null,
+): number | null {
+	if (!linkTarget) return null;
+	const match = /(?:^|\/)system-(\d+)-link$/.exec(linkTarget);
+	if (!match?.[1]) return null;
+	const num = Number.parseInt(match[1], 10);
+	return Number.isSafeInteger(num) && num > 0 ? num : null;
+}
+
+async function resolveCanonicalPath(path: string): Promise<string | null> {
+	try {
+		return await realpath(path);
+	} catch {
+		return null;
+	}
+}
+
+function isWithinDirectory(root: string, target: string): boolean {
+	const rel = relative(root, target);
+	return rel !== "" &&
+		rel !== "." &&
+		!isAbsolute(rel) &&
+		rel !== ".." &&
+		!rel.startsWith(`..${sep}`);
+}
+
+/** Build, then activate exactly the store path the build produced. */
+async function runRebuild(
+	context: RebuildContext,
+	config: MachineConfig,
+	report: RebuildReporter,
+	options: {
+		outputLink?: string;
+		platform?: NodeJS.Platform;
+	} = {},
+): Promise<void> {
+	const platform = options.platform ?? process.platform;
+	const darwin = platform === "darwin";
+	const outputLink = options.outputLink ?? rebuildOutputLinkPath();
+	await ensureDir(dirname(outputLink));
+	report.setOutputPath(outputLink);
+
+	const targetHome = process.env.HOME ?? "";
+	const extraEnv = darwin ? nixEnv(context) : {
+		...nixEnv(context),
+		HOME: targetHome,
+		USER: config.username,
+	};
+
+	const bashPath = await resolveTrustedExecutable("bash") ?? "/bin/bash";
+	const teePath = await resolveTrustedExecutable("tee") ?? "/usr/bin/tee";
+
+	let nh: string[] = [];
+	let sudoPath: string | undefined;
+	let envPath: string | undefined;
+	let nixPath: string | undefined;
+
+	if (context.rootOnlyNix) {
+		sudoPath = await requireTrustedExecutable("sudo");
+		envPath = await requireTrustedExecutable("env");
+		nixPath = await requireTrustedExecutable("nix");
+		printInfo(
+			"Building home-manager activationPackage via elevated nix build (root-only Nix host; no activation yet)",
+		);
+	} else {
+		nh = await nhCommand([]);
+		printInfo(
+			`Building ${
+				darwin ? "nix-darwin" : "home-manager"
+			} configuration with nh (no activation yet)`,
+		);
+	}
+
+	const buildStartedAt = performance.now();
+	const build = await buildConfiguration({
+		bashPath,
+		dotfilesDir: context.dotfilesDir,
+		envPath,
+		extraEnv,
+		flakeDir: context.flakeDir,
+		keepAttemptRoot: true,
+		machineConfig: config,
+		nh,
+		nixConfigDir: context.nixConfigDir,
+		nixPath,
+		outputLink,
+		platform,
+		rootOnlyNix: context.rootOnlyNix,
+		sudoPath,
+		targetHome,
+		teePath,
+	});
+	report.record(
+		"build",
+		build.status,
+		performance.now() - buildStartedAt,
+		build.detail,
+	);
+
+	if (build.status === "FAILED") {
+		const liveTarget = darwin
+			? await resolveCanonicalPath(DARWIN_CURRENT_SYSTEM)
+			: await resolveLinuxLiveTarget(targetHome, config.username);
+		const profileTarget = darwin
+			? await resolveCanonicalPath(DARWIN_SYSTEM_PROFILE)
+			: liveTarget;
+		report.setActivation({
+			detail: "build failed",
+			generation: liveTarget,
+			liveTarget,
+			path: null,
+			profileTarget,
+			status: "SKIPPED",
+		});
+		printError("Configuration build failed; nothing was activated.");
+		throw new RebuildStepError(build.detail, {
+			alreadyPrinted: true,
+			detail: build.detail,
+			exitCode: build.code || 1,
+			step: "build",
+		});
+	}
+
+	// Hold the fresh per-attempt GC root alive until activation finishes setting
+	// the system/home-manager profile (which is itself a permanent GC root).
+	try {
+		const activationSudo = darwin || context.rootOnlyNix
+			? sudoPath ?? await requireTrustedExecutable("sudo")
+			: undefined;
+		const activationEnv = context.rootOnlyNix
+			? envPath ?? await requireTrustedExecutable("env")
+			: undefined;
+		const activationNixEnv = darwin
+			? await requireTrustedExecutable("nix-env")
+			: undefined;
+
+		const activationStartedAt = performance.now();
+		const activation = await activateConfiguration({
+			dotfilesDir: context.dotfilesDir,
+			envPath: activationEnv,
+			extraEnv,
+			machineConfig: config,
+			nixConfigDir: context.nixConfigDir,
+			nixEnvPath: activationNixEnv,
+			outputPath: build.outputPath,
+			platform,
+			rootOnlyNix: context.rootOnlyNix,
+			sudoPath: activationSudo,
+			targetHome,
+			xdgStateHome: process.env.XDG_STATE_HOME,
+		});
+		report.record(
+			"activate",
+			activation.status,
+			performance.now() - activationStartedAt,
+			activation.detail,
+		);
+
+		if (activation.status === "FAILED") {
+			report.setActivation({
+				detail: activation.detail,
+				generation: activation.liveTarget,
+				liveTarget: activation.liveTarget,
+				path: build.outputPath,
+				profileTarget: activation.profileTarget,
+				recovery: activation.recovery,
+				status: "FAILED",
+			});
+			printError(
+				`Activation failed after the build succeeded (profile=${
+					activation.profileTarget ?? "unknown"
+				}, live=${
+					activation.liveTarget ?? "unknown"
+				}${
+					activation.recovery?.detail
+						? `, recovery: ${activation.recovery.detail}`
+						: ""
+				}). Partial activation side effects or Tuckr checkout changes may remain; inspect last-rebuild.json.`,
+			);
+			throw new RebuildStepError(activation.detail, {
+				alreadyPrinted: true,
+				detail: activation.detail,
+				exitCode: activation.code || 1,
+				step: "activate",
+			});
+		}
+
+		report.setActivation({
+			detail: activation.detail,
+			generation: activation.liveTarget,
+			liveTarget: activation.liveTarget,
+			path: build.outputPath,
+			profileTarget: activation.profileTarget,
+			status: "OK",
 		});
 		printSuccess("Configuration rebuilt successfully");
 		printInfo(
-			"Both system (darwin) and user (home-manager) configurations have been updated.",
+			darwin
+				? "Both system (darwin) and user (home-manager) configurations have been updated."
+				: "Home-manager configuration has been updated.",
 		);
-		return;
+	} finally {
+		if (build.rootLink) {
+			await rm(build.rootLink, { force: true }).catch(() => {});
+		}
 	}
-
-	printInfo("Rebuilding home-manager configuration with nh");
-	const hmConfiguration = `${config.username}@${config.system}`;
-	const nhArgs = await nhCommand([
-		"home",
-		"switch",
-		context.flakeDir,
-		"-c",
-		hmConfiguration,
-		"--impure",
-	]);
-	const rebuildArgs = withSudoIfNeeded(context, nhArgs).args;
-
-	await runRebuildWithRetry({
-		context,
-		args: rebuildArgs,
-		ulimit: false,
-		extraEnv: {
-			...nixEnv(context),
-			HOME: process.env.HOME ?? "",
-			USER: config.username,
-		},
-	});
-	printSuccess("Configuration rebuilt successfully");
-	printInfo("Home-manager configuration has been updated.");
 }
 
-interface RebuildAttemptSpec {
-	args: string[];
-	context: RebuildContext;
-	extraEnv: Record<string, string>;
-	ulimit: boolean;
+async function resolveLinuxLiveTarget(
+	home: string,
+	username: string,
+): Promise<string | null> {
+	const profilePath = await resolveHomeManagerProfilePath(
+		home,
+		username,
+		process.env.XDG_STATE_HOME,
+	);
+	return profilePath ? await resolveCanonicalPath(profilePath) : null;
 }
 
-// Upper bound on how many times we re-try the rebuild while progressively
-// disabling upstream check phases.
+// Upper bound on how many times the build is retried while progressively
+// disabling upstream check phases. Activation is never part of this loop.
 const MAX_REBUILD_ATTEMPTS = 3;
 
 // Markers that indicate a derivation failed inside its check phase (test
@@ -1624,6 +3695,16 @@ const CHECK_FAILURE_MARKERS = [
 	"FAIL:",
 	"make: *** [check",
 	"checkPhase failed",
+	"installCheckPhase failed",
+];
+
+// A fixed-output derivation produced a different hash than its definition
+// expects. Disabling check phases cannot fix this, so it is never retried:
+// retrying just burns another multi-hour build.
+const FIXED_OUTPUT_FAILURE_MARKERS = [
+	"hash mismatch in fixed-output derivation",
+	"fixed-output derivation produced path",
+	"has wrong hash",
 ];
 
 // Drv-name fragments that belong to nix-darwin / home-manager activation
@@ -1637,75 +3718,9 @@ const NON_PACKAGE_HINTS = [
 	"hm_",
 ];
 
-/**
- * Runs the rebuild command, streaming output live to the terminal while also
- * capturing it to a temp log. If it fails in a check phase, re-runs with
- * `DOT_DISABLE_CHECKS_PKGS` set so the `disableChecksOverlay` in flake.nix
- * skips the test suite for the offending package(s). This stops a single
- * flaky upstream test from blocking the entire upgrade.
- */
-async function runRebuildWithRetry(spec: RebuildAttemptSpec): Promise<void> {
-	const disabled = new Set<string>();
-	let lastLogPath = "";
-
-	for (let attempt = 1; attempt <= MAX_REBUILD_ATTEMPTS; attempt++) {
-		const { success, code, logPath } = await runRebuildAttempt(spec, disabled);
-		lastLogPath = logPath;
-
-		if (success) {
-			if (disabled.size > 0) {
-				printWarning(
-					`Rebuild succeeded after disabling the check phase for: ${
-						[...disabled].join(", ")
-					}`,
-				);
-				printWarning(
-					"These upstream tests fail in the Nix sandbox. Add a permanent workaround in darwinWorkaroundsOverlay (Configs/nix/.config/nix/flake.nix) so future rebuilds succeed on the first try. See the existing direnv/nushell entries as a template.",
-				);
-				printWarning(`Full build log retained at: ${logPath}`);
-			} else {
-				await unlink(logPath).catch(() => {});
-			}
-			return;
-		}
-
-		const log = await readFile(logPath, "utf8").catch(() => "");
-		const failedPackages = extractFailedPackageNames(log);
-		const isCheckFailure = CHECK_FAILURE_MARKERS.some((marker) =>
-			log.includes(marker)
-		);
-
-		if (!isCheckFailure || failedPackages.length === 0) {
-			printError(
-				`Rebuild failed (not a recoverable check-phase failure). Build log: ${logPath}`,
-			);
-			process.exit(code);
-		}
-
-		const newlyDiscovered = failedPackages.filter((name) =>
-			!disabled.has(name)
-		);
-		if (newlyDiscovered.length === 0) {
-			printError(
-				`Rebuild still failing after disabling checks for ${
-					[...disabled].join(", ")
-				}. Build log: ${logPath}`,
-			);
-			process.exit(code);
-		}
-
-		for (const name of newlyDiscovered) disabled.add(name);
-		printWarning(
-			`Attempt ${attempt} hit upstream check-phase failures. Retrying with checks disabled for: ${
-				[...disabled].join(", ")
-			}`,
-		);
-	}
-
-	printError(
-		`Rebuild failed after ${MAX_REBUILD_ATTEMPTS} attempts. Build log: ${lastLogPath}`,
-	);
-	process.exit(1);
+/** Whether a failed build log describes an unrecoverable FOD hash mismatch. */
+export function isFixedOutputMismatch(log: string): boolean {
+	return FIXED_OUTPUT_FAILURE_MARKERS.some((marker) => log.includes(marker));
 }
 
 async function createTempLogFile(): Promise<string> {
@@ -1715,68 +3730,160 @@ async function createTempLogFile(): Promise<string> {
 	return logPath;
 }
 
-async function runRebuildAttempt(
-	spec: RebuildAttemptSpec,
+/**
+ * Run one build attempt, streaming output live while teeing it into a temp
+ * log. Uses a controlled non-login shell (`--noprofile --norc`) with an
+ * explicit PATH rather than `bash -lc`, and runs inside a detached process
+ * group so the wall-clock budget can terminate the build and every descendant.
+ */
+async function runBuildAttempt(
+	options: BuildExecutionOptions,
+	attemptLink: string,
 	disabled: Set<string>,
-): Promise<{ success: boolean; code: number; logPath: string }> {
+	timeoutMs: number,
+): Promise<{
+	success: boolean;
+	code: number;
+	logPath: string;
+	timedOut: boolean;
+}> {
 	const logPath = await createTempLogFile();
-	// When the rebuild runs under `sudo` (rootOnlyNix linux), sudo's env_reset
-	// would strip DOT_DISABLE_CHECKS_PKGS; preserve just that one var so the
-	// overlay sees it during evaluation.
-	const finalArgs = spec.args[0] === "sudo"
-		? ["sudo", "--preserve-env=DOT_DISABLE_CHECKS_PKGS", ...spec.args.slice(1)]
-		: spec.args;
-	const inner = shellCommand(finalArgs);
-	const prelude = spec.ulimit ? "ulimit -n 10240; " : "";
-	const wrapped = `${prelude}set -o pipefail; ${inner} 2>&1 | tee ${
-		shellQuote(logPath)
-	}`;
-	const result = await runCommand(["bash", "-lc", wrapped], {
-		cwd: spec.context.dotfilesDir,
-		env: {
-			...spec.extraEnv,
-			DOT_DISABLE_CHECKS_PKGS: [...disabled].join(" "),
+	const disabledList = [...disabled].join(" ");
+	const args = options.rootOnlyNix && options.platform !== "darwin"
+		? rootOnlyLinuxBuildArgs({
+			disabledChecksPkgs: disabledList,
+			envPath: options.envPath,
+			flakeDir: options.flakeDir,
+			machineConfig: options.machineConfig,
+			nixConfigDir: options.nixConfigDir ??
+				options.extraEnv.NIX_USER_CONFIG_DIR ?? "",
+			nixPath: options.nixPath,
+			outputLink: attemptLink,
+			sudoPath: options.sudoPath,
+			targetHome: options.targetHome ?? options.extraEnv.HOME ??
+				process.env.HOME ?? "",
+		})
+		: nhBuildArgs({
+			flakeDir: options.flakeDir,
+			machineConfig: options.machineConfig,
+			nh: options.nh,
+			outputLink: attemptLink,
+			platform: options.platform,
+		});
+
+	const bashBin = options.bashPath ?? "/bin/bash";
+	const teeBin = options.teePath ?? "/usr/bin/tee";
+	const inner = shellCommand(args);
+	const prelude = options.platform === "darwin" ? "ulimit -n 10240; " : "";
+	const wrapped = `${prelude}set -o pipefail; ${inner} 2>&1 | ${
+		shellQuote(teeBin)
+	} ${shellQuote(logPath)}`;
+	const baseEnv = options.rootOnlyNix
+		? { ...options.extraEnv, ...privilegedPathEnv() }
+		: {
+			...options.extraEnv,
+			DOT_DISABLE_CHECKS_PKGS: disabledList,
+			PATH: options.extraEnv.PATH ?? process.env.PATH ??
+				privilegedPathEnv().PATH,
+		};
+
+	const result = await runProcess(
+		[bashBin, "--noprofile", "--norc", "-c", wrapped],
+		{
+			cwd: options.dotfilesDir,
+			env: baseEnv,
+			killGraceMs: options.killGraceMs,
+			timeoutMs,
 		},
-	});
-	return { success: result.success, code: result.code, logPath };
+	);
+	return {
+		code: result.code,
+		logPath,
+		success: result.success,
+		timedOut: result.timedOut,
+	};
 }
 
-function extractFailedPackageNames(log: string): string[] {
-	const names = new Set<string>();
-	// Match `/nix/store/<hash>-<name>-<version>.drv` on lines reporting a
-	// build failure. `<name>` is greedy so multi-hyphen package names (e.g.
-	// `kubernetes-helm`) are captured whole; the version is the trailing
-	// hyphen-separated segment that starts with a digit.
-	const drvNamePattern = /\/nix\/store\/[0-9a-z]+-(.+)-v?\d[^"'\s]*?\.drv/i;
+// Match modern Nix and nh failure diagnostics naming a failing `.drv`.
+// `[^"'\s/]+` stays greedy within one store entry name (handling multi-hyphen
+// names like `kubernetes-helm`) without crossing quotes or spaces to another drv.
+const FAILING_DRV_LINE_PATTERN =
+	/(?:cannot build|builder for|build of|derivation)\s+['"]?(\/nix\/store\/[0-9a-z]+-([^"'\s/]+)-v?\d[^"'\s/]*\.drv)['"]?/i;
 
-	for (const line of log.split(/\r?\n/)) {
-		if (!/cannot build/i.test(line)) continue;
-		const match = line.match(drvNamePattern);
-		if (match && match[1]) names.add(match[1]);
+/**
+ * Extract failing nixpkgs package names whose OWN failure context shows a
+ * check-phase failure (and not a fixed-output hash mismatch).
+ *
+ * Accepts current Nix / Determinate Nix diagnostics (`builder for '...drv'
+ * failed`, `cannot build '...drv'`, `build of '...drv' failed`) and associates
+ * check-phase markers with each failing derivation rather than scanning the
+ * entire log globally, so an unrelated earlier warning cannot trigger retries
+ * for a compile failure in a different package.
+ */
+export function extractCheckFailedPackageNames(log: string): string[] {
+	const lines = log.split(/\r?\n/);
+	const failingLines: Array<{ index: number; name: string }> = [];
+
+	for (let i = 0; i < lines.length; i++) {
+		const line = lines[i]!;
+		const match = line.match(FAILING_DRV_LINE_PATTERN);
+		if (!match?.[2]) continue;
+		// Require a failure verb on the same line when matching "derivation".
+		if (
+			!/cannot build|failed/i.test(line)
+		) {
+			continue;
+		}
+		failingLines.push({ index: i, name: match[2] });
 	}
 
-	return [...names].filter((name) =>
-		!NON_PACKAGE_HINTS.some((hint) => name.includes(hint))
-	);
+	const names = new Set<string>();
+	for (let entryIdx = 0; entryIdx < failingLines.length; entryIdx++) {
+		const { index, name } = failingLines[entryIdx]!;
+		if (NON_PACKAGE_HINTS.some((hint) => name.includes(hint))) continue;
+
+		const prevFailureIndex = entryIdx > 0
+			? failingLines[entryIdx - 1]!.index
+			: -1;
+		const nextFailureIndex = entryIdx + 1 < failingLines.length
+			? failingLines[entryIdx + 1]!.index
+			: lines.length;
+
+		// Check lines in this derivation's bounded context window (both before
+		// for nh/nom logs and after for Nix's "last N log lines:" trailer),
+		// stopping at neighboring failing derivations so errors never bleed
+		// across packages.
+		const start = Math.max(prevFailureIndex + 1, index - 40);
+		const end = Math.min(nextFailureIndex, index + 40);
+		const contextLines = lines.slice(start, end);
+
+		// Also include lines prefixed with `<pkg>>` or `<pkg>-<ver>>` emitted
+		// by nix-output-monitor / nh.
+		const prefixedLines = lines.filter((line) => {
+			const gt = line.indexOf(">");
+			if (gt <= 0) return false;
+			const prefix = line.slice(0, gt);
+			return prefix === name || prefix.startsWith(`${name}-`);
+		});
+		const combined = [...contextLines, ...prefixedLines].join("\n");
+
+		if (isFixedOutputMismatch(combined)) continue;
+		if (CHECK_FAILURE_MARKERS.some((marker) => combined.includes(marker))) {
+			names.add(name);
+		}
+	}
+
+	return [...names];
 }
 
 async function nhCommand(args: string[]): Promise<string[]> {
-	if (await commandSucceeds(["bash", "-lc", "command -v nh"])) {
-		// Absolute path: rebuilds run `sudo nh` on root-only-Nix Linux, and
-		// sudo resolves bare names through the caller's PATH where
-		// user-writable bin directories are prepended.
-		return [await resolveCommandPath("nh"), ...args];
+	const nhBin = await findExecutable("nh");
+	if (nhBin) {
+		return [nhBin, ...args];
 	}
 
 	printInfo("nh not found, using nix run nixpkgs#nh for first-time setup");
 	return ["nix", "run", "nixpkgs#nh", "--", ...args];
-}
-
-function withSudoIfNeeded(
-	context: RebuildContext,
-	args: string[],
-): CommandSpec {
-	return { args: context.rootOnlyNix ? ["sudo", ...args] : args };
 }
 
 function nixEnv(context: RebuildContext): Record<string, string> {
@@ -1789,58 +3896,101 @@ function printPlan(
 	context: RebuildContext,
 	config: MachineConfig,
 	opts: RebuildOptions,
+	options: {
+		outputLink?: string;
+		plannedMachineChanges?: string[];
+		platform?: NodeJS.Platform;
+	} = {},
 ) {
+	const platform = options.platform ?? process.platform;
+	const outputLink = options.outputLink ?? rebuildOutputLinkPath();
 	const commands: CommandSpec[] = [];
 
 	if (opts.update) {
-		commands.push(
-			withSudoIfNeeded(context, [
-				"nix",
-				"flake",
-				"update",
-				"--flake",
-				context.flakeDir,
-			]),
-		);
+		commands.push({
+			args: context.rootOnlyNix
+				? [
+					"sudo",
+					"env",
+					`NIX_USER_CONFIG_DIR=${context.nixConfigDir}`,
+					"nix",
+					"flake",
+					"update",
+					"--flake",
+					context.flakeDir,
+				]
+				: ["nix", "flake", "update", "--flake", context.flakeDir],
+		});
 	}
 
 	if (!opts.skipCheck) {
-		commands.push(
-			withSudoIfNeeded(context, [
-				"nix",
-				"flake",
-				"check",
-				context.flakeDir,
-				"--impure",
-			]),
-		);
+		commands.push({
+			args: context.rootOnlyNix
+				? [
+					"sudo",
+					"env",
+					`NIX_USER_CONFIG_DIR=${context.nixConfigDir}`,
+					"nix",
+					"flake",
+					"check",
+					context.flakeDir,
+					"--impure",
+				]
+				: ["nix", "flake", "check", context.flakeDir, "--impure"],
+		});
 	}
 
-	if (process.platform === "darwin") {
+	if (platform === "darwin") {
 		commands.push({
 			args: [
 				"nh",
 				"darwin",
-				"switch",
+				"build",
 				context.flakeDir,
 				"-H",
 				"default",
 				"--impure",
+				"-o",
+				outputLink,
 			],
 		});
+	} else if (context.rootOnlyNix) {
+		commands.push({
+			args: rootOnlyLinuxBuildArgs({
+				flakeDir: context.flakeDir,
+				machineConfig: config,
+				nixConfigDir: context.nixConfigDir,
+				outputLink,
+				targetHome: process.env.HOME ?? `/home/${config.username}`,
+			}),
+		});
 	} else {
-		commands.push(withSudoIfNeeded(context, [
-			"nh",
-			"home",
-			"switch",
-			context.flakeDir,
-			"-c",
-			`${config.username}@${config.system}`,
-			"--impure",
-		]));
+		commands.push({
+			args: [
+				"nh",
+				"home",
+				"build",
+				context.flakeDir,
+				"-c",
+				`${config.username}@${config.system}`,
+				"--impure",
+				"-o",
+				outputLink,
+			],
+		});
 	}
 
 	printHeader("Rebuild plan");
+	for (const change of options.plannedMachineChanges ?? []) {
+		console.log(`machine.nix: ${change}`);
+	}
+	if (opts.latest) {
+		console.log(
+			opts.force
+				? "--latest --force hard-resets dotfiles to origin/main (discards local work)"
+				: "--latest fast-forwards a clean main; otherwise it skips and preserves local work",
+		);
+	}
 	if (opts.latest || opts.update) {
 		const updateNote = opts.update
 			? " (advance the pin to the latest advertised release when newer)"
@@ -1867,46 +4017,13 @@ function printPlan(
 	for (const command of commands) {
 		console.log(formatCommand(command.args));
 	}
-}
-
-async function runRequired(spec: CommandSpec) {
-	const result = await runCommand(spec.args, { cwd: spec.cwd, env: spec.env });
-	if (!result.success) {
-		printError(
-			`Command failed with exit code ${result.code}: ${
-				formatCommand(spec.args)
-			}`,
-		);
-		process.exit(result.code);
-	}
-}
-
-async function commandSucceeds(args: string[]): Promise<boolean> {
-	try {
-		const proc = Bun.spawn(args, {
-			env: { ...process.env },
-			stdin: "ignore",
-			stderr: "ignore",
-			stdout: "ignore",
-		});
-		return (await proc.exited) === 0;
-	} catch {
-		return false;
-	}
-}
-
-async function captureCommand(args: string[], cwd: string): Promise<string> {
-	const proc = Bun.spawn(args, {
-		cwd,
-		env: { ...process.env },
-		stdin: "ignore",
-		stderr: "inherit",
-		stdout: "pipe",
-	});
-	const [code, stdout] = await Promise.all([
-		proc.exited,
-		new Response(proc.stdout).text(),
-	]);
-	if (code !== 0) return "";
-	return stdout.trim();
+	console.log(
+		platform === "darwin"
+			? `activate exactly the built out-link target: sudo nix-env --profile ${DARWIN_SYSTEM_PROFILE} --set <store-path> && sudo <store-path>/activate`
+			: context.rootOnlyNix
+			? `activate exactly the built out-link target: sudo env HOME=${
+				process.env.HOME ?? `/home/${config.username}`
+			} USER=${config.username} NIX_USER_CONFIG_DIR=${context.nixConfigDir} <store-path>/activate`
+			: "activate exactly the built out-link target: <store-path>/activate",
+	);
 }

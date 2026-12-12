@@ -36,6 +36,7 @@ import {
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { errorCode, isNotFoundError } from "./fs.ts";
+import { runProcess, terminateProcessGroup } from "./process.ts";
 
 /** Flags that keep the compiled binary isolated from the caller's cwd. */
 export const COMPILE_AUTOLOAD_FLAGS = [
@@ -62,6 +63,18 @@ export interface CompileDotCliOptions {
 	quiet?: boolean;
 	/** Arguments passed to the compiled temp binary during the smoke test. */
 	smokeTestArgs?: string[];
+	/**
+	 * Wall-clock budget for the whole install, covering `bun install`, the
+	 * compile, and the smoke test. Undefined means no timeout.
+	 */
+	timeoutMs?: number;
+	/**
+	 * Whether to install process-wide SIGINT/SIGTERM handlers that exit the
+	 * process directly. Defaults to true for standalone CLI installs; `dot
+	 * rebuild` sets this to false because its outer shutdown handler already
+	 * terminates tracked child groups and finalizes the rebuild report.
+	 */
+	manageSignals?: boolean;
 }
 
 export interface CompileDotCliResult {
@@ -176,38 +189,31 @@ async function runBuildStep(
 	options: {
 		stderrOnly?: boolean;
 		quiet?: boolean;
+		timeoutMs?: number;
 		onChild?: (proc: Bun.Subprocess | null) => void;
 	},
-): Promise<{ code: number; stdout: string; stderr: string }> {
+): Promise<{ code: number; stdout: string; stderr: string; timedOut: boolean }> {
 	const captureOutput = Boolean(options.stderrOnly || options.quiet);
-	const proc = Bun.spawn(cmd, {
-		cwd,
-		env: { ...process.env },
-		stdin: "ignore",
-		stdout: captureOutput ? "pipe" : "inherit",
-		stderr: options.quiet ? "pipe" : "inherit",
-	});
-	options.onChild?.(proc);
-
 	try {
-		const stdoutPromise = captureOutput && proc.stdout
-			? new Response(proc.stdout).text()
-			: Promise.resolve("");
-		const stderrPromise = options.quiet && proc.stderr
-			? new Response(proc.stderr).text()
-			: Promise.resolve("");
+		const result = await runProcess(cmd, {
+			cwd,
+			stdin: "ignore",
+			stdout: captureOutput ? "pipe" : "inherit",
+			stderr: options.quiet ? "pipe" : "inherit",
+			timeoutMs: options.timeoutMs,
+			onSpawn: options.onChild,
+		});
 
-		const [code, stdout, stderr] = await Promise.all([
-			proc.exited,
-			stdoutPromise,
-			stderrPromise,
-		]);
-
-		if (options.stderrOnly && !options.quiet && stdout.length > 0) {
-			process.stderr.write(stdout);
+		if (options.stderrOnly && !options.quiet && result.stdout.length > 0) {
+			process.stderr.write(result.stdout);
 		}
 
-		return { code, stdout, stderr };
+		return {
+			code: result.code,
+			stderr: result.stderr,
+			stdout: result.stdout,
+			timedOut: result.timedOut,
+		};
 	} finally {
 		options.onChild?.(null);
 	}
@@ -217,27 +223,7 @@ async function terminateAndAwaitChild(
 	child: Bun.Subprocess,
 	signal: "SIGINT" | "SIGTERM",
 ): Promise<void> {
-	try {
-		child.kill(signal);
-	} catch {
-		// Child may have already exited.
-	}
-
-	const exited = await Promise.race([
-		child.exited.then(() => true),
-		new Promise<boolean>((done) => {
-			setTimeout(() => done(false), SIGNAL_KILL_GRACE_MS);
-		}),
-	]);
-
-	if (!exited) {
-		try {
-			child.kill("SIGKILL");
-		} catch {
-			// Child may have already exited.
-		}
-		await child.exited.catch(() => {});
-	}
+	await terminateProcessGroup(child, signal, SIGNAL_KILL_GRACE_MS);
 }
 
 /**
@@ -293,15 +279,36 @@ export async function compileDotCli(
 
 	const onSigint = () => handleSignal("SIGINT", 130);
 	const onSigterm = () => handleSignal("SIGTERM", 143);
+	const manageSignals = options.manageSignals !== false;
 
-	process.on("SIGINT", onSigint);
-	process.on("SIGTERM", onSigterm);
+	if (manageSignals) {
+		process.on("SIGINT", onSigint);
+		process.on("SIGTERM", onSigterm);
+	}
 
 	const waitIfInterrupted = async () => {
 		if (interrupted) {
 			// Let handleSignal finish child shutdown, cleanup, and process.exit().
 			await new Promise<never>(() => {});
 		}
+	};
+
+	// One wall-clock budget for the whole install. Every child gets whatever
+	// remains, so a slow `bun install` cannot push the compile past the limit.
+	const deadline = options.timeoutMs === undefined
+		? undefined
+		: Date.now() + options.timeoutMs;
+	const remainingTimeout = (): number | undefined => {
+		if (deadline === undefined) return undefined;
+		const remaining = deadline - Date.now();
+		if (remaining <= 0) {
+			throw new Error(
+				`dotfiles CLI install timed out after ${
+					Math.round(options.timeoutMs ?? 0) / 1000
+				}s`,
+			);
+		}
+		return remaining;
 	};
 
 	try {
@@ -312,10 +319,18 @@ export async function compileDotCli(
 				{
 					stderrOnly: options.stderrOnly,
 					quiet: options.quiet,
+					timeoutMs: remainingTimeout(),
 					onChild: setActiveChild,
 				},
 			);
 			await waitIfInterrupted();
+			if (install.timedOut) {
+				throw new Error(
+					`bun install --frozen-lockfile timed out after ${
+						Math.round(options.timeoutMs ?? 0) / 1000
+					}s`,
+				);
+			}
 			if (install.code !== 0) {
 				const detail = (install.stderr || install.stdout).trim();
 				throw new Error(
@@ -343,10 +358,18 @@ export async function compileDotCli(
 			{
 				stderrOnly: options.stderrOnly,
 				quiet: options.quiet,
+				timeoutMs: remainingTimeout(),
 				onChild: setActiveChild,
 			},
 		);
 		await waitIfInterrupted();
+		if (build.timedOut) {
+			throw new Error(
+				`bun build --compile timed out after ${
+					Math.round(options.timeoutMs ?? 0) / 1000
+				}s`,
+			);
+		}
 		if (build.code !== 0) {
 			const detail = (build.stderr || build.stdout).trim();
 			throw new Error(
@@ -358,37 +381,26 @@ export async function compileDotCli(
 
 		await waitIfInterrupted();
 		const smokeArgs = options.smokeTestArgs ?? ["version"];
-		const smoke = Bun.spawn([tempPath, ...smokeArgs], {
+		const smoke = await runProcess([tempPath, ...smokeArgs], {
 			cwd: cliDir,
-			env: { ...process.env },
 			stdin: "ignore",
 			stdout: "pipe",
 			stderr: "pipe",
+			timeoutMs: remainingTimeout(),
+			onSpawn: setActiveChild,
 		});
-		setActiveChild(smoke);
-		let smokeCode: number;
-		let smokeStdout: string;
-		let smokeStderr: string;
-		try {
-			[smokeCode, smokeStdout, smokeStderr] = await Promise.all([
-				smoke.exited,
-				new Response(smoke.stdout).text(),
-				new Response(smoke.stderr).text(),
-			]);
-		} finally {
-			setActiveChild(null);
-		}
 		await waitIfInterrupted();
 
 		const defaultSmoke = options.smokeTestArgs === undefined;
-		const smokeValid = smokeCode === 0 &&
-			smokeStdout.trim().length > 0 &&
-			(!defaultSmoke || smokeStdout.includes("dotfiles v"));
+		const smokeValid = !smoke.timedOut && smoke.code === 0 &&
+			smoke.stdout.trim().length > 0 &&
+			(!defaultSmoke || smoke.stdout.includes("dotfiles v"));
 
 		if (!smokeValid) {
-			const detail = (smokeStderr || smokeStdout).trim();
+			const detail = (smoke.stderr || smoke.stdout).trim();
+			const reason = smoke.timedOut ? "timed out" : `exit ${smoke.code}`;
 			throw new Error(
-				`Compiled binary failed smoke test (${smokeArgs.join(" ")}, exit ${smokeCode})${
+				`Compiled binary failed smoke test (${smokeArgs.join(" ")}, ${reason})${
 					detail ? `: ${detail}` : ""
 				}`,
 			);
@@ -403,8 +415,10 @@ export async function compileDotCli(
 			targetPath,
 		};
 	} finally {
-		process.off("SIGINT", onSigint);
-		process.off("SIGTERM", onSigterm);
+		if (manageSignals) {
+			process.off("SIGINT", onSigint);
+			process.off("SIGTERM", onSigterm);
+		}
 		if (!renamed) {
 			await rm(tempPath, { force: true }).catch(() => {});
 		}

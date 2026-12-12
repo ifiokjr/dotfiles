@@ -18,13 +18,29 @@ import {
 	resolveBunBinary,
 	resolveDotCliBinary,
 	resolveDotfilesDir,
-	runCommand,
 } from "../lib/config.ts";
 import { ensureDir, isNotFoundError } from "../lib/fs.ts";
+import { runProcess } from "../lib/process.ts";
+
+/** Deadline for each shell completion generation subprocess. */
+const COMPLETION_TIMEOUT_MS = 30_000;
 
 export interface InstallDotfilesCliOptions {
 	binDir?: string;
 	dotfilesDir?: string;
+	/**
+	 * Throw on failure instead of printing and exiting. `dot rebuild` sets
+	 * this so a self-install failure after a successful activation can be
+	 * reported as DEGRADED without changing `dot self install` behavior.
+	 */
+	throwOnError?: boolean;
+	/** Wall-clock budget for install + compile + smoke test. */
+	timeoutMs?: number;
+	/**
+	 * Whether compileDotCli should install its own SIGINT/SIGTERM handlers.
+	 * `dot rebuild` passes false because its own shutdown handler owns signals.
+	 */
+	manageSignals?: boolean;
 }
 
 export const selfCommand = new Command()
@@ -52,6 +68,9 @@ export async function installDotfilesCli(opts: InstallDotfilesCliOptions = {}) {
 
 	const bun = await resolveBunBinary();
 	if (!bun.binary) {
+		if (opts.throwOnError) {
+			throw new Error(formatBunResolutionError(bun));
+		}
 		printError(formatBunResolutionError(bun));
 		printInfo(
 			"Install Bun (it is part of the home packages) or re-run with its bin directory on PATH.",
@@ -63,10 +82,17 @@ export async function installDotfilesCli(opts: InstallDotfilesCliOptions = {}) {
 		await compileDotCli({
 			bunBin: bun.binary.path,
 			cliDir,
+			manageSignals: opts.manageSignals,
 			outputPath: repoBinary,
+			timeoutMs: opts.timeoutMs,
 		});
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
+		if (opts.throwOnError) {
+			throw new Error(`Failed to compile dotfiles CLI: ${message}`, {
+				cause: error,
+			});
+		}
 		printError(`Failed to compile dotfiles CLI: ${message}`);
 		process.exit(1);
 	}
@@ -101,11 +127,14 @@ async function installBashCompletions(dotBinary: string) {
 	const dotfilesCompletion = join(completionDir, "dotfiles");
 
 	await ensureDir(completionDir);
-	const result = await runCommand([dotBinary, "completion", "bash"], {
-		stdout: "piped",
+	const result = await runProcess([dotBinary, "completion", "bash"], {
+		stdin: "ignore",
+		stdout: "pipe",
+		stderr: "ignore",
+		timeoutMs: COMPLETION_TIMEOUT_MS,
 	});
 
-	if (!result.success || result.stdout === undefined) {
+	if (!result.success) {
 		printWarning("Could not generate bash completions");
 		return;
 	}
@@ -116,13 +145,17 @@ async function installBashCompletions(dotBinary: string) {
 }
 
 async function installNushellCompletions(dotBinary: string) {
-	const result = await runCommand([
-		"nu",
-		"-c",
-		'$nu.data-dir | path join "vendor/autoload"',
-	], { stdout: "piped" });
+	const result = await runProcess(
+		["nu", "-c", '$nu.data-dir | path join "vendor/autoload"'],
+		{
+			stdin: "ignore",
+			stdout: "pipe",
+			stderr: "ignore",
+			timeoutMs: COMPLETION_TIMEOUT_MS,
+		},
+	);
 
-	if (!result.success || result.stdout === undefined) {
+	if (!result.success) {
 		printWarning("Could not resolve Nushell vendor autoload directory");
 		return;
 	}
@@ -130,11 +163,14 @@ async function installNushellCompletions(dotBinary: string) {
 	const autoloadDir = result.stdout.trim();
 	if (!autoloadDir) return;
 
-	const completions = await runCommand([dotBinary, "completion", "nushell"], {
-		stdout: "piped",
+	const completions = await runProcess([dotBinary, "completion", "nushell"], {
+		stdin: "ignore",
+		stdout: "pipe",
+		stderr: "ignore",
+		timeoutMs: COMPLETION_TIMEOUT_MS,
 	});
 
-	if (!completions.success || completions.stdout === undefined) {
+	if (!completions.success) {
 		printWarning("Could not generate Nushell completions");
 		return;
 	}

@@ -13,6 +13,16 @@ import {
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { copyDir, exists, walkFiles } from "./fs.ts";
+import { runProcess } from "./process.ts";
+
+/**
+ * Network ceilings for managed skill syncs. Metadata requests can hang on a
+ * dead connection and an archive can stall mid-download; without a deadline
+ * either one wedges the rebuild's update phase forever.
+ */
+export const MANAGED_SKILL_METADATA_TIMEOUT_MS = 30_000;
+export const MANAGED_SKILL_ARCHIVE_TIMEOUT_MS = 120_000;
+export const MANAGED_SKILL_CREDENTIAL_TIMEOUT_MS = 10_000;
 
 export interface ManagedSkillSpec {
 	name: string;
@@ -593,6 +603,7 @@ async function resolveNpmPackage(
 				Accept: "application/json",
 				"User-Agent": source.userAgent,
 			},
+			signal: AbortSignal.timeout(MANAGED_SKILL_METADATA_TIMEOUT_MS),
 		},
 	);
 
@@ -648,17 +659,18 @@ async function resolveBranchSha(
 	const ref = `refs/heads/${source.ref}`;
 	const repositoryUrl = `https://github.com/${source.repository}`;
 	const label = `${source.displayName} ${source.repository} ${ref}`;
-	let proc: Bun.Subprocess<"ignore", "pipe", "pipe">;
+	let result;
 
 	try {
-		proc = Bun.spawn(["git", "ls-remote", repositoryUrl, ref], {
+		result = await runProcess(["git", "ls-remote", repositoryUrl, ref], {
 			// Git prompts on /dev/tty for credentials, which stdin "ignore" does
 			// not cover, so a private or renamed repository would hang an
 			// unattended rebuild instead of failing. Make it fail fast.
-			env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+			env: { GIT_TERMINAL_PROMPT: "0" },
 			stdin: "ignore",
 			stdout: "pipe",
 			stderr: "pipe",
+			timeoutMs: MANAGED_SKILL_METADATA_TIMEOUT_MS,
 		});
 	} catch (error) {
 		throw new Error(
@@ -669,17 +681,19 @@ async function resolveBranchSha(
 		);
 	}
 
-	const [code, stdout, stderr] = await Promise.all([
-		proc.exited,
-		new Response(proc.stdout).text(),
-		new Response(proc.stderr).text(),
-	]);
+	if (result.timedOut) {
+		throw new Error(
+			`Failed to resolve ${label}: git ls-remote timed out after ${
+				MANAGED_SKILL_METADATA_TIMEOUT_MS / 1000
+			}s`,
+		);
+	}
 
-	if (code !== 0) {
-		const detail = stderr.trim();
+	if (result.code !== 0) {
+		const detail = result.stderr.trim();
 
 		throw new Error(
-			`Failed to resolve ${label}: git ls-remote exited ${code}${
+			`Failed to resolve ${label}: git ls-remote exited ${result.code}${
 				detail === "" ? "" : `: ${detail}`
 			}`,
 		);
@@ -687,7 +701,7 @@ async function resolveBranchSha(
 
 	// `git ls-remote` prints `<sha>\t<ref>` one line per match. Other refs are
 	// ignored, so a caller cannot accidentally pin the wrong head.
-	const matches = stdout.split("\n").flatMap((line) => {
+	const matches = result.stdout.split("\n").flatMap((line) => {
 		const [sha, name] = line.trimEnd().split("\t");
 
 		return name === ref && sha ? [sha] : [];
@@ -717,7 +731,10 @@ async function resolveLatestRelease(
 	const token = await githubToken();
 	const response = await fetch(
 		`https://api.github.com/repos/${source.repository}/releases/latest`,
-		{ headers: githubRequestHeaders(source, token) },
+		{
+			headers: githubRequestHeaders(source, token),
+			signal: AbortSignal.timeout(MANAGED_SKILL_METADATA_TIMEOUT_MS),
+		},
 	);
 
 	if (!response.ok) {
@@ -750,7 +767,10 @@ async function resolveSourceSha(
 	const token = await githubToken();
 	const response = await fetch(
 		`https://api.github.com/repos/${source.repository}/commits/${ref}`,
-		{ headers: githubRequestHeaders(source, token) },
+		{
+			headers: githubRequestHeaders(source, token),
+			signal: AbortSignal.timeout(MANAGED_SKILL_METADATA_TIMEOUT_MS),
+		},
 	);
 
 	if (!response.ok) {
@@ -803,18 +823,14 @@ async function resolveGithubToken(): Promise<string | undefined> {
 	if (configured) return configured;
 
 	try {
-		const proc = Bun.spawn(["gh", "auth", "token"], {
-			env: { ...process.env },
+		const result = await runProcess(["gh", "auth", "token"], {
 			stdin: "ignore",
 			stdout: "pipe",
 			stderr: "ignore",
+			timeoutMs: MANAGED_SKILL_CREDENTIAL_TIMEOUT_MS,
 		});
-		const [code, stdout] = await Promise.all([
-			proc.exited,
-			new Response(proc.stdout).text(),
-		]);
 
-		return code === 0 ? stdout.trim() || undefined : undefined;
+		return result.success ? result.stdout.trim() || undefined : undefined;
 	} catch {
 		return undefined;
 	}
@@ -902,6 +918,7 @@ async function downloadArchive(
 			"User-Agent": source.userAgent,
 			...(token === undefined ? {} : { Authorization: `Bearer ${token}` }),
 		},
+		signal: AbortSignal.timeout(MANAGED_SKILL_ARCHIVE_TIMEOUT_MS),
 	});
 
 	if (!response.ok) {
@@ -949,7 +966,7 @@ async function extractArchive(
 	archivePath: string,
 	checkoutDir: string,
 ) {
-	const proc = Bun.spawn(
+	const result = await runProcess(
 		[
 			"tar",
 			"-xzf",
@@ -959,20 +976,24 @@ async function extractArchive(
 			checkoutDir,
 		],
 		{
-			env: { ...process.env },
 			stdin: "ignore",
 			stderr: "pipe",
 			stdout: "ignore",
+			timeoutMs: MANAGED_SKILL_ARCHIVE_TIMEOUT_MS,
 		},
 	);
-	const [code, stderrText] = await Promise.all([
-		proc.exited,
-		new Response(proc.stderr).text(),
-	]);
 
-	if (code !== 0) {
+	if (result.timedOut) {
 		throw new Error(
-			`Failed to extract ${source.displayName} archive: ${stderrText.trim()}`,
+			`Failed to extract ${source.displayName} archive: tar timed out after ${
+				MANAGED_SKILL_ARCHIVE_TIMEOUT_MS / 1000
+			}s`,
+		);
+	}
+
+	if (result.code !== 0) {
+		throw new Error(
+			`Failed to extract ${source.displayName} archive: ${result.stderr.trim()}`,
 		);
 	}
 }
