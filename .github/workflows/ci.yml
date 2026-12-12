@@ -169,6 +169,7 @@ jobs:
   starship-artifact:
     name: starship artifact (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     permissions:
       contents: read
     strategy:

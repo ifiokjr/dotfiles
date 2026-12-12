@@ -646,8 +646,8 @@
         }
         // lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
           # Builds the overlaid Darwin release artifact in CI so a stale hash
-          # fails on both macOS architectures instead of during a fleet
-          # rebuild. Linux package outputs stay free of this attr.
+          # fails here instead of during a fleet rebuild. Linux package
+          # outputs stay free of this attr.
           ci-starship = pkgs.starship;
         }
       );
