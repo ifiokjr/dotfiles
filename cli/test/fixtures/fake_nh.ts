@@ -2,9 +2,9 @@
  * Fake `nh` used by the rebuild resilience tests.
  *
  * It records every invocation, can emulate build/activation failures, and
- * writes the `-o` out-link the real `nh build` would create. The rebuild code
- * only cares that the link target is a `/nix/store/...` path; the fake never
- * touches the real Nix store.
+ * writes the `-o` out-link the real `nh build` would create. Tests point
+ * `FAKE_NH_STORE_PATH` at a disposable fake store entry containing an
+ * executable `activate` script; the fake never touches the real Nix store.
  */
 
 import {
@@ -36,11 +36,11 @@ function outLink(): string | undefined {
 	return inline?.slice("--out-link=".length);
 }
 
-function writeOutLink(): void {
+function writeOutLink(targetOverride?: string): void {
 	const link = outLink();
 	if (!link) return;
-	const target = process.env.FAKE_NH_STORE_PATH ??
-		"/nix/store/fake-darwin-system";
+	const target = targetOverride ?? process.env.FAKE_NH_STORE_PATH ??
+		"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-fake-darwin-system";
 	mkdirSync(dirname(link), { recursive: true });
 	rmSync(link, { force: true });
 	symlinkSync(target, link);
@@ -70,6 +70,33 @@ async function main(): Promise<void> {
 			// grace period is what eventually ends the process group.
 			process.on("SIGTERM", () => {});
 			await Bun.sleep(60_000);
+			return;
+		}
+
+		if (buildMode === "slow-term") {
+			// Signal readiness, then catch SIGTERM and wait briefly before
+			// exiting so lock-cancellation tests can verify the lock stays held
+			// while the build child is still cleaning up.
+			const ready = process.env.FAKE_NH_READY_FILE;
+			const exited = process.env.FAKE_NH_EXITED_FILE;
+			const delayMs = Number.parseInt(
+				process.env.FAKE_NH_TERM_DELAY_MS ?? "400",
+				10,
+			);
+			process.on("SIGTERM", () => {
+				setTimeout(() => {
+					if (exited) writeFileSync(exited, "exited\n");
+					process.exit(143);
+				}, delayMs);
+			});
+			if (ready) writeFileSync(ready, `${process.pid}\n`);
+			await Bun.sleep(60_000);
+			return;
+		}
+
+		if (buildMode === "no-link") {
+			// Exit 0 without creating the requested `-o` out-link (tests that a
+			// stale `last-build` from a prior run is never activated).
 			return;
 		}
 

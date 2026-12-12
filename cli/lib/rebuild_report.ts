@@ -1,17 +1,18 @@
 /**
  * End-of-run rebuild report.
  *
- * Every rebuild prints a per-step summary and atomically writes
+ * Every live rebuild prints a per-step summary and atomically writes
  * `~/.local/state/dotfiles/last-rebuild.json`. The summary exists because a
- * rebuild is not one operation: checkout update, flake check, build,
- * activation, CLI self-install, and shell integrations can each fail
+ * rebuild is not one operation: checkout update, flake update, flake check,
+ * build, activation, CLI self-install, and shell integrations can each fail
  * independently, and Tuckr symlinks can expose checkout changes before the
- * Nix generation switches. Recording the checkout revision separately from
- * the activation outcome keeps those two facts from being conflated.
+ * Nix generation switches. Recording checkout revision, profile target, live
+ * system target, and activation recovery separately keeps partial failures
+ * honest.
  */
 
 import { rename, rm, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { printHeader, printInfo, printWarning } from "./config.ts";
 import { ensureDir } from "./fs.ts";
 import { formatDuration } from "./rebuild_log.ts";
@@ -22,6 +23,7 @@ export type RebuildStepStatus = "OK" | "SKIPPED" | "DEGRADED" | "FAILED";
 /** The steps every rebuild reports on, in execution order. */
 export const REBUILD_STEP_NAMES = [
 	"update",
+	"flake-update",
 	"check",
 	"build",
 	"activate",
@@ -40,13 +42,28 @@ export interface RebuildStepReport {
 	detail?: string;
 }
 
+/** Recovery outcome recorded when activation fails partway through. */
+export interface RebuildActivationRecovery {
+	attempted: boolean;
+	profileRestored: boolean | null;
+	liveRecoveryAttempted: boolean;
+	liveRecovered: boolean | null;
+	detail?: string;
+}
+
 /** Activation is reported separately from the checkout revision. */
 export interface RebuildActivationReport {
 	status: RebuildStepStatus;
-	/** The `/nix/store` path that was activated, when one was built. */
+	/** The `/nix/store` path that was built for activation, when one was built. */
 	path: string | null;
-	/** The active generation link target after activation, best effort. */
+	/** Best-effort live generation target after activation. */
 	generation: string | null;
+	/** Canonical target of the system/home-manager profile link after activation. */
+	profileTarget?: string | null;
+	/** Canonical target of `/run/current-system` (or home-manager profile) after activation. */
+	liveTarget?: string | null;
+	/** Recovery outcome if activation failed after mutating profile/live state. */
+	recovery?: RebuildActivationRecovery;
 	detail?: string;
 }
 
@@ -58,6 +75,8 @@ export interface RebuildReport {
 	/** Branch name, or null for a detached HEAD. */
 	ref: string | null;
 	exitCode: number;
+	/** Top-level failure reason when the run aborted early or unexpectedly. */
+	failure?: string;
 	steps: RebuildStepReport[];
 	activation: RebuildActivationReport;
 	/** Out-link the build produced (`last-build`). */
@@ -69,13 +88,17 @@ export function rebuildReportPath(home = process.env.HOME ?? ""): string {
 	return join(home, ".local/state/dotfiles/last-rebuild.json");
 }
 
-/** Write the report atomically: temp file on the same filesystem, then rename. */
+/** Write the report atomically via a same-directory temp file and rename. */
 export async function writeRebuildReport(
 	path: string,
 	report: RebuildReport,
 ): Promise<void> {
-	await ensureDir(dirname(path));
-	const temporary = `${path}.${crypto.randomUUID()}.tmp`;
+	const dir = dirname(path);
+	await ensureDir(dir);
+	const temporary = join(
+		dir,
+		`.${basename(path)}.${crypto.randomUUID()}.tmp`,
+	);
 	await writeFile(temporary, `${JSON.stringify(report, null, 2)}\n`, {
 		encoding: "utf8",
 		mode: 0o600,
@@ -102,7 +125,7 @@ export interface RebuildReporterOptions {
  *
  * Recording a step twice keeps the last value; steps that never ran are
  * filled in as SKIPPED when the run finishes so the report always describes
- * all six steps.
+ * every tracked step.
  */
 export class RebuildReporter {
 	readonly timestamp: string;
@@ -112,9 +135,12 @@ export class RebuildReporter {
 	#rev: string | null = null;
 	#ref: string | null = null;
 	#outputPath: string | null = null;
+	#failure: string | undefined;
 	#activation: RebuildActivationReport = {
 		generation: null,
+		liveTarget: null,
 		path: null,
+		profileTarget: null,
 		status: "SKIPPED",
 	};
 
@@ -138,6 +164,11 @@ export class RebuildReporter {
 	/** Record the activation outcome separately from the step list. */
 	setActivation(activation: RebuildActivationReport): void {
 		this.#activation = activation;
+	}
+
+	/** Record an overall failure reason (early abort, spawn error, signal). */
+	setFailure(reason: string): void {
+		this.#failure = reason;
 	}
 
 	/** Record one step outcome. */
@@ -169,6 +200,7 @@ export class RebuildReporter {
 		return {
 			activation: this.#activation,
 			exitCode,
+			...(this.#failure ? { failure: this.#failure } : {}),
 			outputPath: this.#outputPath,
 			ref: this.#ref,
 			rev: this.#rev,
@@ -191,15 +223,28 @@ export class RebuildReporter {
 				report.ref ? ` (${report.ref})` : " (detached)"
 			}`,
 		);
-		lines.push(
-			`  activation: ${report.activation.status}${
-				report.activation.path ? ` ${report.activation.path}` : ""
-			}${
-				report.activation.generation
-					? ` -> ${report.activation.generation}`
-					: ""
-			}`,
-		);
+		const activationParts: string[] = [report.activation.status];
+		if (report.activation.path) activationParts.push(report.activation.path);
+		if (report.activation.profileTarget !== undefined && report.activation.profileTarget !== null) {
+			activationParts.push(`profile=${report.activation.profileTarget}`);
+		}
+		if (report.activation.liveTarget !== undefined && report.activation.liveTarget !== null) {
+			activationParts.push(`live=${report.activation.liveTarget}`);
+		} else if (report.activation.generation) {
+			activationParts.push(`-> ${report.activation.generation}`);
+		}
+		if (report.activation.recovery?.attempted) {
+			const rec = report.activation.recovery;
+			activationParts.push(
+				`recovery(profileRestored=${String(rec.profileRestored)}, liveRecovered=${
+					String(rec.liveRecovered)
+				}${rec.detail ? `: ${rec.detail}` : ""})`,
+			);
+		}
+		lines.push(`  activation: ${activationParts.join(" ")}`);
+		if (report.failure) {
+			lines.push(`  failure: ${report.failure}`);
+		}
 		return lines;
 	}
 
