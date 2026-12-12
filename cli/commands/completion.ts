@@ -7,6 +7,7 @@ import { Command } from "@jsr/cliffy__command";
 const commands = [
 	"setup",
 	"rebuild",
+	"fleet",
 	"reload",
 	"doctor",
 	"groups",
@@ -25,6 +26,7 @@ const commands = [
 const optionsByCommand: Record<string, string[]> = {
 	completion: ["--help"],
 	doctor: ["--help", "--verify"],
+	fleet: ["--help"],
 	rebuild: [
 		"--help",
 		"--groups",
@@ -52,6 +54,7 @@ const optionsByCommand: Record<string, string[]> = {
 const subcommandsByCommand: Record<string, string[]> = {
 	completion: ["bash", "nushell"],
 	env: ["doctor", "secrets", "template"],
+	fleet: ["rebuild"],
 	groups: ["list", "info", "deploy", "undeploy"],
 	machine: [
 		"config",
@@ -65,6 +68,21 @@ const subcommandsByCommand: Record<string, string[]> = {
 	nix: ["doctor", "flake", "machine"],
 	pnpm: ["sync", "update", "list", "status"],
 	self: ["install"],
+};
+
+const optionsBySubcommand: Record<string, Record<string, string[]>> = {
+	fleet: {
+		rebuild: [
+			"--help",
+			"--host",
+			"--include-self",
+			"--concurrency",
+			"--timeout",
+			"--dry-run",
+			"--json",
+			"--plain",
+		],
+	},
 };
 
 export const completionCommand = new Command()
@@ -95,16 +113,25 @@ function bashCompletion(): string {
 	).join("\n");
 	const subcommandCases = Object.entries(subcommandsByCommand).map((
 		[command, subcommands],
-	) =>
-		`    ${command})
+	) => {
+		const nested = optionsBySubcommand[command];
+		const nestedBranches = nested
+			? Object.entries(nested).map(([subcommand, options]) =>
+				`      if [[ COMP_CWORD -ge 3 && "\${COMP_WORDS[2]}" == "${subcommand}" ]]; then
+        COMPREPLY=( $(compgen -W "${options.join(" ")}" -- "$cur") )
+        return 0
+      fi`
+			).join("\n")
+			: "";
+		return `    ${command})
       if [[ COMP_CWORD -eq 2 && "$cur" != --* ]]; then
         COMPREPLY=( $(compgen -W "${subcommands.join(" ")} ${
 			(optionsByCommand[command] ?? ["--help"]).join(" ")
 		}" -- "$cur") )
         return 0
-      fi
-      ;;`
-	).join("\n");
+      fi${nestedBranches ? `\n${nestedBranches}` : ""}
+      ;;`;
+	}).join("\n");
 
 	return `# bash completion for dotfiles / dot
 # Install with:
@@ -185,6 +212,16 @@ export extern "dot rebuild" [
   --add-preset: string
   --remove-preset: string
   --dry-run
+]
+
+export extern "dot fleet rebuild" [
+  --host: string
+  --include-self
+  --concurrency: int
+  --timeout: string
+  --dry-run
+  --json
+  --plain
 ]
 
 export extern "dot reload" [

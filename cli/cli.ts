@@ -10,6 +10,7 @@ import { cleanCommand } from "./commands/clean.ts";
 import { completionCommand } from "./commands/completion.ts";
 import { doctorCommand } from "./commands/doctor.ts";
 import { envCommand } from "./commands/env.ts";
+import { fleetCommand } from "./commands/fleet.ts";
 import { groupsCommand } from "./commands/groups.ts";
 import { machineCommand } from "./commands/machine.ts";
 import { modelsCommand } from "./commands/models.ts";
@@ -41,6 +42,7 @@ export function createCli() {
 		.command("worktrees", worktreesCommand)
 		.command("setup", setupCommand)
 		.command("rebuild", rebuildCommand)
+		.command("fleet", fleetCommand)
 		.command("reload", reloadCommand)
 		.command("doctor", doctorCommand)
 		.command("groups", groupsCommand)
