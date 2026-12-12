@@ -436,6 +436,47 @@ export function buildSshRebuildCommand(
 	};
 }
 
+/** Which read-only or converging `dot projects` action to run on a peer. */
+export type ProjectsRemoteMode = "status" | "sync";
+
+/**
+ * POSIX `/bin/sh -s <dotPath>` scripts for remote `dot projects` queries.
+ *
+ * `--json` keeps remote output machine-readable across SSH. `sync` always
+ * applies because `dot projects sync --fleet` is the converge action; the
+ * local dry run never reaches a peer.
+ */
+export const PROJECTS_REMOTE_SCRIPTS: Record<ProjectsRemoteMode, string> = {
+	status: 'exec "$1" projects status --json\n',
+	sync: 'exec "$1" projects sync --apply --json\n',
+};
+
+/** Build the SSH argv + stdin script to run `dot projects` on a peer. */
+export function buildSshProjectsCommand(
+	host: string,
+	dotPath: string,
+	mode: ProjectsRemoteMode,
+	allowedHosts?: ReadonlySet<string>,
+): ProcessCommandSpec {
+	assertValidHost(host, allowedHosts);
+	assertValidDotPath(dotPath);
+	return {
+		argv: [
+			"ssh",
+			"-o",
+			"BatchMode=yes",
+			"-o",
+			"ConnectTimeout=5",
+			"--",
+			host,
+			"/bin/sh",
+			"-s",
+			dotPath,
+		],
+		stdin: PROJECTS_REMOTE_SCRIPTS[mode],
+	};
+}
+
 /** Build the local command to run `dot rebuild --latest` on self. */
 export function buildLocalRebuildCommand(dotPath: string): ProcessCommandSpec {
 	assertValidDotPath(dotPath);

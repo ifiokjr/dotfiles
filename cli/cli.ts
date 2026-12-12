@@ -16,6 +16,7 @@ import { machineCommand } from "./commands/machine.ts";
 import { modelsCommand } from "./commands/models.ts";
 import { nixCommand } from "./commands/nix.ts";
 import { pnpmCommand } from "./commands/pnpm.ts";
+import { projectsCommand } from "./commands/projects.ts";
 import { rebuildCommand } from "./commands/rebuild.ts";
 import { reloadCommand } from "./commands/reload.ts";
 import { resetCommand } from "./commands/reset.ts";
@@ -52,6 +53,7 @@ export function createCli() {
 		.command("nix", nixCommand)
 		.command("env", envCommand)
 		.command("pnpm", pnpmCommand)
+		.command("projects", projectsCommand)
 		.command("uninstall", uninstallCommand)
 		.command("reset", resetCommand)
 		.command("self", selfCommand)
