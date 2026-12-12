@@ -25,6 +25,14 @@ import { ensureDir, isNotFoundError } from "../lib/fs.ts";
 export interface InstallDotfilesCliOptions {
 	binDir?: string;
 	dotfilesDir?: string;
+	/**
+	 * Throw on failure instead of printing and exiting. `dot rebuild` sets
+	 * this so a self-install failure after a successful activation can be
+	 * reported as DEGRADED without changing `dot self install` behavior.
+	 */
+	throwOnError?: boolean;
+	/** Wall-clock budget for install + compile + smoke test. */
+	timeoutMs?: number;
 }
 
 export const selfCommand = new Command()
@@ -52,6 +60,9 @@ export async function installDotfilesCli(opts: InstallDotfilesCliOptions = {}) {
 
 	const bun = await resolveBunBinary();
 	if (!bun.binary) {
+		if (opts.throwOnError) {
+			throw new Error(formatBunResolutionError(bun));
+		}
 		printError(formatBunResolutionError(bun));
 		printInfo(
 			"Install Bun (it is part of the home packages) or re-run with its bin directory on PATH.",
@@ -64,9 +75,15 @@ export async function installDotfilesCli(opts: InstallDotfilesCliOptions = {}) {
 			bunBin: bun.binary.path,
 			cliDir,
 			outputPath: repoBinary,
+			timeoutMs: opts.timeoutMs,
 		});
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
+		if (opts.throwOnError) {
+			throw new Error(`Failed to compile dotfiles CLI: ${message}`, {
+				cause: error,
+			});
+		}
 		printError(`Failed to compile dotfiles CLI: ${message}`);
 		process.exit(1);
 	}
