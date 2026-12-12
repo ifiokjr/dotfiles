@@ -14,6 +14,14 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { copyDir, exists, walkFiles } from "./fs.ts";
 
+/**
+ * Network ceilings for managed skill syncs. Metadata requests can hang on a
+ * dead connection and an archive can stall mid-download; without a deadline
+ * either one wedges the rebuild's update phase forever.
+ */
+export const MANAGED_SKILL_METADATA_TIMEOUT_MS = 30_000;
+export const MANAGED_SKILL_ARCHIVE_TIMEOUT_MS = 120_000;
+
 export interface ManagedSkillSpec {
 	name: string;
 	sourcePath: string;
@@ -593,6 +601,7 @@ async function resolveNpmPackage(
 				Accept: "application/json",
 				"User-Agent": source.userAgent,
 			},
+			signal: AbortSignal.timeout(MANAGED_SKILL_METADATA_TIMEOUT_MS),
 		},
 	);
 
@@ -717,7 +726,10 @@ async function resolveLatestRelease(
 	const token = await githubToken();
 	const response = await fetch(
 		`https://api.github.com/repos/${source.repository}/releases/latest`,
-		{ headers: githubRequestHeaders(source, token) },
+		{
+			headers: githubRequestHeaders(source, token),
+			signal: AbortSignal.timeout(MANAGED_SKILL_METADATA_TIMEOUT_MS),
+		},
 	);
 
 	if (!response.ok) {
@@ -750,7 +762,10 @@ async function resolveSourceSha(
 	const token = await githubToken();
 	const response = await fetch(
 		`https://api.github.com/repos/${source.repository}/commits/${ref}`,
-		{ headers: githubRequestHeaders(source, token) },
+		{
+			headers: githubRequestHeaders(source, token),
+			signal: AbortSignal.timeout(MANAGED_SKILL_METADATA_TIMEOUT_MS),
+		},
 	);
 
 	if (!response.ok) {
@@ -902,6 +917,7 @@ async function downloadArchive(
 			"User-Agent": source.userAgent,
 			...(token === undefined ? {} : { Authorization: `Bearer ${token}` }),
 		},
+		signal: AbortSignal.timeout(MANAGED_SKILL_ARCHIVE_TIMEOUT_MS),
 	});
 
 	if (!response.ok) {
