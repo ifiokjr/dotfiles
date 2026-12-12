@@ -36,7 +36,7 @@ import {
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { errorCode, isNotFoundError } from "./fs.ts";
-import { runProcess } from "./process.ts";
+import { runProcess, terminateProcessGroup } from "./process.ts";
 
 /** Flags that keep the compiled binary isolated from the caller's cwd. */
 export const COMPILE_AUTOLOAD_FLAGS = [
@@ -68,6 +68,13 @@ export interface CompileDotCliOptions {
 	 * compile, and the smoke test. Undefined means no timeout.
 	 */
 	timeoutMs?: number;
+	/**
+	 * Whether to install process-wide SIGINT/SIGTERM handlers that exit the
+	 * process directly. Defaults to true for standalone CLI installs; `dot
+	 * rebuild` sets this to false because its outer shutdown handler already
+	 * terminates tracked child groups and finalizes the rebuild report.
+	 */
+	manageSignals?: boolean;
 }
 
 export interface CompileDotCliResult {
@@ -216,27 +223,7 @@ async function terminateAndAwaitChild(
 	child: Bun.Subprocess,
 	signal: "SIGINT" | "SIGTERM",
 ): Promise<void> {
-	try {
-		child.kill(signal);
-	} catch {
-		// Child may have already exited.
-	}
-
-	const exited = await Promise.race([
-		child.exited.then(() => true),
-		new Promise<boolean>((done) => {
-			setTimeout(() => done(false), SIGNAL_KILL_GRACE_MS);
-		}),
-	]);
-
-	if (!exited) {
-		try {
-			child.kill("SIGKILL");
-		} catch {
-			// Child may have already exited.
-		}
-		await child.exited.catch(() => {});
-	}
+	await terminateProcessGroup(child, signal, SIGNAL_KILL_GRACE_MS);
 }
 
 /**
@@ -292,9 +279,12 @@ export async function compileDotCli(
 
 	const onSigint = () => handleSignal("SIGINT", 130);
 	const onSigterm = () => handleSignal("SIGTERM", 143);
+	const manageSignals = options.manageSignals !== false;
 
-	process.on("SIGINT", onSigint);
-	process.on("SIGTERM", onSigterm);
+	if (manageSignals) {
+		process.on("SIGINT", onSigint);
+		process.on("SIGTERM", onSigterm);
+	}
 
 	const waitIfInterrupted = async () => {
 		if (interrupted) {
@@ -425,8 +415,10 @@ export async function compileDotCli(
 			targetPath,
 		};
 	} finally {
-		process.off("SIGINT", onSigint);
-		process.off("SIGTERM", onSigterm);
+		if (manageSignals) {
+			process.off("SIGINT", onSigint);
+			process.off("SIGTERM", onSigterm);
+		}
 		if (!renamed) {
 			await rm(tempPath, { force: true }).catch(() => {});
 		}

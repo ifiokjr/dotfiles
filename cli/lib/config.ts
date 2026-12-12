@@ -5,7 +5,9 @@
  * ~/Developer/.dotfiles. This mirrors the logic in the bash setup script.
  */
 
+import { constants } from "node:fs";
 import {
+	access,
 	lstat,
 	readdir,
 	readFile,
@@ -18,6 +20,7 @@ import {
 } from "node:fs/promises";
 import { delimiter, dirname, join } from "node:path";
 import { ensureDir, exists, isNotFoundError } from "./fs.ts";
+import { runProcess } from "./process.ts";
 
 /** Current dotfiles CLI version. */
 export const VERSION = "0.1.0";
@@ -339,8 +342,12 @@ async function ensureSymlink(
  * missing refresh only leaves integrations stale, it should never block the
  * caller.
  */
+/** Default wall-clock budget for refreshing Nushell vendor autoload scripts. */
+export const SHELL_REFRESH_TIMEOUT_MS = 60_000;
+
 export async function refreshShellIntegrations(
 	dotfilesDir: string,
+	timeoutMs = SHELL_REFRESH_TIMEOUT_MS,
 ): Promise<boolean> {
 	const script = join(
 		dotfilesDir,
@@ -355,7 +362,18 @@ export async function refreshShellIntegrations(
 	}
 
 	printHeader("Refreshing shell integrations");
-	const result = await runCommand([script], { cwd: dotfilesDir });
+	const result = await runProcess([script], {
+		cwd: dotfilesDir,
+		timeoutMs,
+	});
+	if (result.timedOut) {
+		printWarning(
+			`Shell integration refresh timed out after ${
+				Math.round(timeoutMs / 1000)
+			}s; integrations may be stale`,
+		);
+		return false;
+	}
 	if (!result.success) {
 		printWarning(
 			`Shell integration refresh failed (exit ${result.code}); integrations may be stale`,
@@ -601,38 +619,19 @@ const BUN_VERSION_PROBE_TIMEOUT_MS = 2000;
 
 /** Run `<candidate> --version` with a timeout; null when it cannot answer. */
 async function probeBunVersion(path: string): Promise<string | null> {
-	let timer: ReturnType<typeof setTimeout> | undefined;
 	try {
-		const proc = Bun.spawn([path, "--version"], {
-			env: { ...process.env },
+		const result = await runProcess([path, "--version"], {
 			stdin: "ignore",
 			stdout: "pipe",
 			stderr: "ignore",
-			detached: true,
+			timeoutMs: BUN_VERSION_PROBE_TIMEOUT_MS,
+			killGraceMs: 200,
+			pipeDrainTimeoutMs: 200,
 		});
-		const outputPromise = new Response(proc.stdout).text();
-		timer = setTimeout(() => {
-			// Kill the whole process group: a wrapper script may have children
-			// that keep the stdout pipe open after the shell itself dies.
-			try {
-				process.kill(-proc.pid, "SIGKILL");
-			} catch {
-				try {
-					proc.kill("SIGKILL");
-				} catch {
-					// The probe already exited.
-				}
-			}
-		}, BUN_VERSION_PROBE_TIMEOUT_MS);
-
-		const code = await proc.exited;
-		const output = await outputPromise;
-		if (code !== 0) return null;
-		return output.trim().split("\n")[0]?.trim() || null;
+		if (!result.success) return null;
+		return result.stdout.trim().split("\n")[0]?.trim() || null;
 	} catch {
 		return null;
-	} finally {
-		if (timer) clearTimeout(timer);
 	}
 }
 
@@ -779,6 +778,29 @@ export async function resolveCommandPath(name: string): Promise<string> {
 }
 
 /**
+ * Trusted system/Nix bin directories searched for privileged commands.
+ * Matches `secure_path` in `Configs/nix/.config/nix/darwin.nix`.
+ */
+export const TRUSTED_PRIVILEGED_DIRS = [
+	"/run/current-system/sw/bin",
+	"/nix/var/nix/profiles/default/bin",
+	"/usr/local/bin",
+	"/usr/bin",
+	"/bin",
+	"/usr/sbin",
+	"/sbin",
+] as const;
+
+/** Trusted system directories for locating `sudo` itself (excludes `/usr/local/bin`). */
+export const TRUSTED_SUDO_DIRS = [
+	"/usr/bin",
+	"/bin",
+	"/run/current-system/sw/bin",
+	"/usr/sbin",
+	"/sbin",
+] as const;
+
+/**
  * Env override for commands whose binaries run under `sudo`. sudo resolves
  * the target binary through the caller's PATH, and prependBootstrapPath()
  * places $HOME-relative (user-writable) directories first — a shim planted
@@ -787,16 +809,48 @@ export async function resolveCommandPath(name: string): Promise<string> {
  */
 export function privilegedPathEnv(): Record<string, string> {
 	return {
-		PATH: [
-			"/run/current-system/sw/bin",
-			"/nix/var/nix/profiles/default/bin",
-			"/usr/local/bin",
-			"/usr/bin",
-			"/bin",
-			"/usr/sbin",
-			"/sbin",
-		].join(":"),
+		PATH: TRUSTED_PRIVILEGED_DIRS.join(":"),
 	};
+}
+
+/**
+ * Resolve an executable strictly from trusted system directories — never from
+ * caller PATH or a login shell. When searching the default system directories,
+ * every candidate must also be root-owned and not group/world-writable so a
+ * user-writable `/usr/local/bin` shim cannot escalate via `sudo`.
+ */
+export async function resolveTrustedExecutable(
+	name: string,
+	options: {
+		trustedDirs?: readonly string[];
+		requireRootOwned?: boolean;
+	} = {},
+): Promise<string | null> {
+	if (!name || name.includes("/") || name === "." || name === "..") {
+		return null;
+	}
+
+	const dirs = options.trustedDirs ??
+		(name === "sudo" ? TRUSTED_SUDO_DIRS : TRUSTED_PRIVILEGED_DIRS);
+	const requireRootOwned = options.requireRootOwned ??
+		options.trustedDirs === undefined;
+
+	for (const dir of dirs) {
+		const candidate = join(dir, name);
+		try {
+			const info = await stat(candidate);
+			if (!info.isFile()) continue;
+			await access(candidate, constants.X_OK);
+			if (requireRootOwned) {
+				if (info.uid !== 0 || (info.mode & 0o022) !== 0) continue;
+			}
+			return candidate;
+		} catch {
+			continue;
+		}
+	}
+
+	return null;
 }
 
 /** Format a command for display (for dry-run output). */
