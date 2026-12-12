@@ -123,7 +123,7 @@ interface RebuildOptions {
 	update?: boolean;
 }
 
-interface MachineConfig {
+export interface MachineConfig {
 	alwaysOn: boolean;
 	isDesktop: boolean;
 	lite: boolean;
@@ -171,7 +171,7 @@ export const rebuildCommand = new Command()
 	.option("--no-desktop", "Set machine.nix isDesktop = false before rebuilding")
 	.option(
 		"--latest",
-		"Update dotfiles repo and align Determinate Nix with the tracked version pin before rebuilding",
+		"Fast-forward the dotfiles checkout when it is safe, and align Determinate Nix with the tracked version pin before rebuilding",
 	)
 	.option("--force", "With --latest, hard-reset to origin/main")
 	.option("--rebuild-os", "Install macOS software updates before rebuilding")
@@ -199,6 +199,13 @@ export const rebuildCommand = new Command()
 	.option("--dry-run", "Show the rebuild plan without executing")
 	.action(async (opts: RebuildOptions) => {
 		validateOptions(opts);
+
+		// `--dry-run` is strictly read-only: it returns before the logged
+		// re-exec, the checkout update, and any machine.nix write.
+		if (opts.dryRun) {
+			await runDryRun(opts);
+			return;
+		}
 
 		// Append this rebuild's full output to the rebuild log, success or
 		// failure, so warnings and errors can be diagnosed after the fact.
@@ -252,11 +259,6 @@ export const rebuildCommand = new Command()
 			process.exit(1);
 		}
 
-		if (opts.dryRun) {
-			printPlan(context, config, opts);
-			return;
-		}
-
 		await ensureNixAvailable();
 
 		const keepalive = await ensureSudoSession();
@@ -289,6 +291,56 @@ export const rebuildCommand = new Command()
 			);
 		}
 	});
+
+/**
+ * Read-only dry run: resolve paths and compute the machine configuration and
+ * rebuild plan in memory without re-execing through the log, fetching or
+ * merging git, generating `machine.nix`, or building anything.
+ */
+async function runDryRun(opts: RebuildOptions) {
+	const deployedDir = await resolveDeployedDotfilesDir();
+	const dotfilesDir = deployedDir ?? await resolveDotfilesDir();
+	const nixConfigDir = await resolveNixConfigDir(dotfilesDir);
+	const flakeDir = await realpath(nixConfigDir).catch(() => nixConfigDir);
+	const machinePath = await resolveMachineConfigPath(nixConfigDir);
+
+	printInfo(`Using dotfiles checkout: ${dotfilesDir}`);
+	const rootOnlyNix = await isRootOnlyNix();
+	const context: RebuildContext = {
+		dotfilesDir,
+		flakeDir,
+		nixConfigDir,
+		rootOnlyNix,
+	};
+
+	printHeader("Rebuilding system configuration (dry run)");
+
+	const planned = await planMachineConfig(machinePath, opts);
+	if (!planned.ok) {
+		printError(planned.error);
+		process.exit(1);
+	}
+
+	printMachineConfig(
+		planned.config,
+		planned.wouldGenerate
+			? `${machinePath} (in-memory defaults; file does not exist yet)`
+			: machinePath,
+	);
+
+	const homeMismatch = homeDirectoryMismatch(
+		planned.config.system,
+		planned.config.username,
+		process.env.HOME,
+	);
+	if (homeMismatch) {
+		printWarning(
+			`Dry-run warning — live rebuild would abort: ${homeMismatch.trim()}`,
+		);
+	}
+
+	printPlan(context, planned.config, opts, planned.plannedChanges);
+}
 
 function validateOptions(opts: RebuildOptions) {
 	if (opts.force && !opts.latest) {
@@ -327,81 +379,232 @@ function validateOptions(opts: RebuildOptions) {
 	}
 }
 
-async function updateDotfilesRepo(
-	context: RebuildContext,
-	opts: RebuildOptions,
-) {
-	if (opts.force) {
-		printInfo("Hard-resetting dotfiles to origin/main (--force)");
-		await runRequired({
-			args: ["git", "fetch", "origin"],
-			cwd: context.dotfilesDir,
-		});
-		await runRequired({
-			args: ["git", "checkout", "main"],
-			cwd: context.dotfilesDir,
-		});
-		await runRequired({
-			args: ["git", "reset", "--hard", "origin/main"],
-			cwd: context.dotfilesDir,
-		});
-		await runRequired({
-			args: ["git", "clean", "-fd"],
-			cwd: context.dotfilesDir,
-		});
-		return;
-	}
+/** Result of the `--latest` checkout update. */
+export interface CheckoutUpdate {
+	detail: string;
+	status: "OK" | "SKIPPED";
+}
 
-	const originalBranch = await captureCommand([
-		"git",
-		"branch",
-		"--show-current",
-	], context.dotfilesDir);
-	const hasChanges = (await captureCommand(
-		["git", "status", "--porcelain"],
-		context.dotfilesDir,
-	)).trim() !== "";
-	let stashed = false;
+/** Optional hooks for deterministic race testing in `updateDotfilesRepo`. */
+export interface UpdateDotfilesHooks {
+	/** Called after the pre-checks pass and immediately before the merge. */
+	beforeMerge?: () => Promise<void> | void;
+	/** Override the `git` binary (tests simulate a failing git). */
+	gitBin?: string;
+}
 
+interface GitCapture {
+	code: number;
+	ok: boolean;
+	stdout: string;
+}
+
+/** Run a read-only git command, treating a spawn failure as a failed check. */
+async function captureGit(args: string[], cwd: string): Promise<GitCapture> {
 	try {
-		if (hasChanges) {
-			printInfo("Stashing local changes in dotfiles repo");
-			await runRequired({
-				args: ["git", "stash", "push", "-m", "dot rebuild --latest auto-stash"],
-				cwd: context.dotfilesDir,
-			});
-			stashed = true;
-		}
-
-		printInfo("Resetting dotfiles to latest from origin/main");
-		await runRequired({
-			args: ["git", "fetch", "origin"],
-			cwd: context.dotfilesDir,
+		const result = await runCommand(args, {
+			cwd,
+			stdin: "null",
+			stdout: "piped",
+			stderr: "null",
 		});
-		await runRequired({
-			args: ["git", "checkout", "main"],
-			cwd: context.dotfilesDir,
-		});
-		await runRequired({
-			args: ["git", "reset", "--hard", "origin/main"],
-			cwd: context.dotfilesDir,
-		});
-	} finally {
-		if (stashed) {
-			printInfo("Restoring stashed changes");
-			await runCommand(["git", "stash", "pop"], { cwd: context.dotfilesDir });
-		}
-
-		if (originalBranch && originalBranch !== "main") {
-			printInfo(`Switching back to branch ${originalBranch}`);
-			await runCommand(["git", "checkout", originalBranch], {
-				cwd: context.dotfilesDir,
-			});
-		}
+		return {
+			code: result.code,
+			ok: result.success,
+			stdout: (result.stdout ?? "").trim(),
+		};
+	} catch {
+		return { code: -1, ok: false, stdout: "" };
 	}
 }
 
-async function updateMachineConfig(machinePath: string, opts: RebuildOptions) {
+/**
+ * Update the dotfiles checkout for `--latest` without destroying local work.
+ *
+ * The ordinary path only fast-forwards a clean `main` that is an ancestor of
+ * the fetched `origin/main`. Any other state (dirty tree, another branch,
+ * detached HEAD, local commits, diverged history, or a failed git check) skips
+ * the update, says why, and lets the rebuild continue on the current checkout.
+ * Only `--force` may reset and clean, and that is announced.
+ */
+export async function updateDotfilesRepo(
+	context: RebuildContext,
+	opts: RebuildOptions,
+	hooks: UpdateDotfilesHooks = {},
+): Promise<CheckoutUpdate> {
+	const git = hooks.gitBin ?? "git";
+	if (opts.force) return await forceUpdateDotfilesRepo(context, git);
+
+	const fetched = await captureGit([git, "fetch", "origin"], context.dotfilesDir);
+	if (!fetched.ok) {
+		return skipUpdate(`git fetch failed (exit ${fetched.code})`);
+	}
+
+	const branch = await captureGit(
+		[git, "branch", "--show-current"],
+		context.dotfilesDir,
+	);
+	if (!branch.ok) {
+		return skipUpdate(
+			`git branch --show-current failed (exit ${branch.code})`,
+		);
+	}
+	if (branch.stdout !== "main") {
+		return skipUpdate(
+			branch.stdout ? `on branch ${branch.stdout}` : "detached HEAD",
+		);
+	}
+
+	// `--untracked-files=all` reports individual files inside untracked
+	// directories, and a failed status command must fail safe rather than look
+	// like an empty (clean) tree.
+	const status = await captureGit(
+		[git, "status", "--porcelain", "--untracked-files=all"],
+		context.dotfilesDir,
+	);
+	if (!status.ok) {
+		return skipUpdate(`git status failed (exit ${status.code})`);
+	}
+	if (status.stdout !== "") {
+		return skipUpdate("working tree has local changes");
+	}
+
+	const targetRes = await captureGit(
+		[git, "rev-parse", "--verify", "refs/remotes/origin/main"],
+		context.dotfilesDir,
+	);
+	if (!targetRes.ok || !targetRes.stdout) {
+		return skipUpdate("origin/main is unresolvable after fetching");
+	}
+	const target = targetRes.stdout;
+
+	const headRes = await captureGit(
+		[git, "rev-parse", "HEAD"],
+		context.dotfilesDir,
+	);
+	if (!headRes.ok || !headRes.stdout) {
+		return skipUpdate(`git rev-parse HEAD failed (exit ${headRes.code})`);
+	}
+	const head = headRes.stdout;
+
+	if (head === target) {
+		printSuccess("Dotfiles checkout is already up to date");
+		return { detail: "already up to date", status: "OK" };
+	}
+
+	const ancestor = await captureGit(
+		[git, "merge-base", "--is-ancestor", head, target],
+		context.dotfilesDir,
+	);
+	if (ancestor.code !== 0 && ancestor.code !== 1) {
+		return skipUpdate(
+			`git merge-base --is-ancestor failed (exit ${ancestor.code})`,
+		);
+	}
+	if (ancestor.code === 1) {
+		const ahead = await captureGit(
+			[git, "merge-base", "--is-ancestor", target, head],
+			context.dotfilesDir,
+		);
+		if (ahead.code !== 0 && ahead.code !== 1) {
+			return skipUpdate(
+				`git merge-base --is-ancestor failed (exit ${ahead.code})`,
+			);
+		}
+		return skipUpdate(
+			ahead.code === 0
+				? "local main is ahead of origin/main"
+				: "local main and origin/main diverged",
+		);
+	}
+
+	await hooks.beforeMerge?.();
+
+	// Revalidate branch, HEAD, and the working tree immediately before
+	// merging, so a concurrent checkout change cannot make `--ff-only` update
+	// the wrong ref.
+	const [branchNow, headNow, statusNow] = await Promise.all([
+		captureGit([git, "branch", "--show-current"], context.dotfilesDir),
+		captureGit([git, "rev-parse", "HEAD"], context.dotfilesDir),
+		captureGit(
+			[git, "status", "--porcelain", "--untracked-files=all"],
+			context.dotfilesDir,
+		),
+	]);
+	if (!branchNow.ok || !headNow.ok || !statusNow.ok) {
+		return skipUpdate("pre-merge git validation failed");
+	}
+	if (branchNow.stdout !== "main") {
+		return skipUpdate(
+			`checkout changed before merge (${
+				branchNow.stdout ? `now on branch ${branchNow.stdout}` : "detached HEAD"
+			})`,
+		);
+	}
+	if (headNow.stdout !== head) return skipUpdate("HEAD moved before merge");
+	if (statusNow.stdout !== "") {
+		return skipUpdate("working tree changed before merge");
+	}
+
+	const shortSha = target.slice(0, 12);
+	printInfo(`Fast-forwarding dotfiles to ${shortSha}`);
+	// `--no-autostash` stops a user's merge.autoStash setting from hiding a
+	// dirty tree, and `--no-overwrite-ignore` stops newly tracked upstream
+	// files from silently clobbering local gitignored files.
+	const merged = await runCommand(
+		[
+			git,
+			"merge",
+			"--ff-only",
+			"--no-autostash",
+			"--no-overwrite-ignore",
+			target,
+		],
+		{ cwd: context.dotfilesDir, stdout: "piped", stderr: "null" },
+	);
+	if (!merged.success) {
+		return skipUpdate(
+			`git merge --ff-only ${shortSha} failed (exit ${merged.code})`,
+		);
+	}
+	printSuccess(`Fast-forwarded dotfiles to ${shortSha}`);
+	return { detail: `fast-forwarded to ${shortSha}`, status: "OK" };
+}
+
+/** Announce a skipped update and let the rebuild continue on this checkout. */
+function skipUpdate(reason: string): CheckoutUpdate {
+	printWarning(`update skipped (${reason}); preserving local work`);
+	return { detail: reason, status: "SKIPPED" };
+}
+
+/** `--force` is the only path allowed to discard local work. */
+async function forceUpdateDotfilesRepo(
+	context: RebuildContext,
+	git = "git",
+): Promise<CheckoutUpdate> {
+	printInfo("Hard-resetting dotfiles to origin/main (--force)");
+	await runRequired({
+		args: [git, "fetch", "origin"],
+		cwd: context.dotfilesDir,
+	});
+	await runRequired({
+		args: [git, "checkout", "main"],
+		cwd: context.dotfilesDir,
+	});
+	await runRequired({
+		args: [git, "reset", "--hard", "origin/main"],
+		cwd: context.dotfilesDir,
+	});
+	await runRequired({
+		args: [git, "clean", "-fd"],
+		cwd: context.dotfilesDir,
+	});
+	return { detail: "hard-reset to origin/main (--force)", status: "OK" };
+}
+
+function collectMachineUpdates(
+	opts: RebuildOptions,
+): Array<[string, boolean]> {
 	const updates: Array<[string, boolean]> = [];
 	if (opts.lite) updates.push(["lite", true]);
 	if (opts.noLite) updates.push(["lite", false]);
@@ -411,6 +614,120 @@ async function updateMachineConfig(machinePath: string, opts: RebuildOptions) {
 	if (opts.noAlwaysOn) updates.push(["alwaysOn", false]);
 	if (opts.unattendedSudo) updates.push(["unattendedSudo", true]);
 	if (opts.noUnattendedSudo) updates.push(["unattendedSudo", false]);
+	return updates;
+}
+
+interface MachineIdentity {
+	hostname: string;
+	system: string;
+	username: string;
+}
+
+async function defaultMachineIdentity(): Promise<MachineIdentity> {
+	const username = process.env.USER ??
+		(await captureCommand(["whoami"], process.cwd()) || "unknown");
+	const system = `${detectArch()}-${
+		process.platform === "darwin" ? "darwin" : "linux"
+	}`;
+	// Fleet convention: the machine hostname matches the account name (e.g.
+	// mini01). The nix-darwin activation enforces ComputerName/HostName from
+	// this value on every rebuild, correcting Setup Assistant defaults like
+	// "mini01’s Mac mini" or DHCP-derived names like "192".
+	return { hostname: sanitizeHostname(username), system, username };
+}
+
+function renderDefaultMachineNix(identity: MachineIdentity): string {
+	return `# Machine-specific configuration
+# Auto-generated by dotfiles rebuild
+# This file is gitignored and will not be committed
+{
+  # Your username on this machine
+  username = "${identity.username}";
+
+  # System architecture
+  system = "${identity.system}";
+
+  # Machine hostname
+  hostname = "${identity.hostname}";
+
+  # Optional: passwordless sudo for unattended administration over SSH on
+  # headless fleet machines. Left off by default because it lets any code
+  # running as this user escalate to root without a password; enable with
+  # 'dot rebuild --unattended-sudo' or 'dot machine set-unattended-sudo on'.
+  # unattendedSudo = false;
+}
+`;
+}
+
+/**
+ * Compute the effective `machine.nix` configuration in memory for `--dry-run`,
+ * listing every write a live run would perform without touching disk.
+ */
+export async function planMachineConfig(
+	machinePath: string,
+	opts: RebuildOptions,
+): Promise<
+	| {
+		config: MachineConfig;
+		ok: true;
+		plannedChanges: string[];
+		wouldGenerate: boolean;
+	}
+	| { error: string; ok: false }
+> {
+	const plannedChanges: string[] = [];
+	const fileExists = await exists(machinePath, { isFile: true });
+	let content: string;
+
+	if (fileExists) {
+		content = await readFile(machinePath, "utf8");
+	} else {
+		const identity = await defaultMachineIdentity();
+		content = renderDefaultMachineNix(identity);
+		plannedChanges.push(
+			`would generate ${machinePath} (Username=${identity.username}, System=${identity.system}, Hostname=${identity.hostname})`,
+		);
+	}
+
+	const updates = collectMachineUpdates(opts);
+	for (const [field, value] of updates) {
+		content = setBooleanField(content, field, value);
+		plannedChanges.push(`would set ${field} = ${value} in ${machinePath}`);
+	}
+
+	if (opts.addPreset) {
+		content = setPreset(content, opts.addPreset, true);
+		plannedChanges.push(
+			`would add preset to ${machinePath}: ${opts.addPreset}`,
+		);
+	}
+
+	if (opts.removePreset) {
+		content = setPreset(content, opts.removePreset, false);
+		plannedChanges.push(
+			`would remove preset from ${machinePath}: ${opts.removePreset}`,
+		);
+	}
+
+	const config = parseMachineConfig(content);
+	if (!config) {
+		return {
+			error:
+				`Failed to read username or system from ${machinePath}; check that machine.nix is properly formatted`,
+			ok: false,
+		};
+	}
+
+	return {
+		config,
+		ok: true,
+		plannedChanges,
+		wouldGenerate: !fileExists,
+	};
+}
+
+async function updateMachineConfig(machinePath: string, opts: RebuildOptions) {
+	const updates = collectMachineUpdates(opts);
 
 	// machine.nix is gitignored per machine, so a fresh checkout does not have
 	// one. Bootstrap it the same way Hooks/nix/post.sh does instead of crashing.
@@ -443,46 +760,12 @@ async function updateMachineConfig(machinePath: string, opts: RebuildOptions) {
 async function generateMachineNix(machinePath: string) {
 	printInfo(`machine.nix not found; generating at ${machinePath}`);
 
-	const username = process.env.USER ??
-		(await captureCommand(["whoami"], process.cwd()) || "unknown");
-	const system = `${detectArch()}-${
-		process.platform === "darwin" ? "darwin" : "linux"
-	}`;
-
-	// Fleet convention: the machine hostname matches the account name (e.g.
-	// mini01). The nix-darwin activation enforces ComputerName/HostName from
-	// this value on every rebuild, correcting Setup Assistant defaults like
-	// "mini01’s Mac mini" or DHCP-derived names like "192".
-	const hostname = sanitizeHostname(username);
-
+	const identity = await defaultMachineIdentity();
 	await mkdir(dirname(machinePath), { recursive: true });
-	await writeFile(
-		machinePath,
-		`# Machine-specific configuration
-# Auto-generated by dotfiles rebuild
-# This file is gitignored and will not be committed
-{
-  # Your username on this machine
-  username = "${username}";
-
-  # System architecture
-  system = "${system}";
-
-  # Machine hostname
-  hostname = "${hostname}";
-
-  # Optional: passwordless sudo for unattended administration over SSH on
-  # headless fleet machines. Left off by default because it lets any code
-  # running as this user escalate to root without a password; enable with
-  # 'dot rebuild --unattended-sudo' or 'dot machine set-unattended-sudo on'.
-  # unattendedSudo = false;
-}
-`,
-		"utf8",
-	);
+	await writeFile(machinePath, renderDefaultMachineNix(identity), "utf8");
 
 	printSuccess(
-		`Generated machine.nix  Username=${username}  System=${system}  Hostname=${hostname}`,
+		`Generated machine.nix  Username=${identity.username}  System=${identity.system}  Hostname=${identity.hostname}`,
 	);
 }
 
@@ -515,16 +798,11 @@ function setPreset(content: string, preset: string, enabled: boolean): string {
 	return content.replace(/\n}\s*$/, `\n${line}\n}`);
 }
 
-async function readMachineConfig(machinePath: string): Promise<MachineConfig> {
-	const content = await readFile(machinePath, "utf8");
+function parseMachineConfig(content: string): MachineConfig | null {
 	const username = readStringField(content, "username");
 	const system = readStringField(content, "system");
 
-	if (!username || !system) {
-		printError("Failed to read username or system from machine.nix");
-		printWarning("Please check that machine.nix is properly formatted");
-		process.exit(1);
-	}
+	if (!username || !system) return null;
 
 	return {
 		alwaysOn: readBooleanField(content, "alwaysOn"),
@@ -535,6 +813,19 @@ async function readMachineConfig(machinePath: string): Promise<MachineConfig> {
 		unattendedSudo: readBooleanField(content, "unattendedSudo"),
 		username,
 	};
+}
+
+async function readMachineConfig(machinePath: string): Promise<MachineConfig> {
+	const content = await readFile(machinePath, "utf8");
+	const config = parseMachineConfig(content);
+
+	if (!config) {
+		printError("Failed to read username or system from machine.nix");
+		printWarning("Please check that machine.nix is properly formatted");
+		process.exit(1);
+	}
+
+	return config;
 }
 
 /**
@@ -1789,6 +2080,7 @@ function printPlan(
 	context: RebuildContext,
 	config: MachineConfig,
 	opts: RebuildOptions,
+	plannedMachineChanges: string[] = [],
 ) {
 	const commands: CommandSpec[] = [];
 
@@ -1841,6 +2133,16 @@ function printPlan(
 	}
 
 	printHeader("Rebuild plan");
+	for (const change of plannedMachineChanges) {
+		console.log(`machine.nix: ${change}`);
+	}
+	if (opts.latest) {
+		console.log(
+			opts.force
+				? "--latest --force hard-resets dotfiles to origin/main (discards local work)"
+				: "--latest fast-forwards a clean main; otherwise it skips and preserves local work",
+		);
+	}
 	if (opts.latest || opts.update) {
 		const updateNote = opts.update
 			? " (advance the pin to the latest advertised release when newer)"
