@@ -169,12 +169,12 @@
                 if prev.stdenv.hostPlatform.isAarch64 then
                   {
                     target = "aarch64-apple-darwin";
-                    hash = "sha256-U2LajLKSj5jzzg/9ppfPD43nAIHbAA2uMW1tOkBPbPA=";
+                    hash = "sha256-IWtBKFpOB7qAKezD4IT3xpUYbCdPSuFX2Hh94l2TSY4=";
                   }
                 else
                   {
                     target = "x86_64-apple-darwin";
-                    hash = "sha256-NE5NOHh+Cqht1SKuVGLm+22hInaR+Bp5/+1ICkVjzLM=";
+                    hash = "sha256-vU7KnBWTj4SAAujIezPVpusV1BJuIASUgrvRGGYjpVw=";
                   };
             in
             prev.stdenvNoCC.mkDerivation {
