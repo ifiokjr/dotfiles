@@ -158,13 +158,20 @@
             doCheck = false;
           });
 
-          # cctools ld 1010.6 crashes while linking Starship 1.26.0 from source
-          # on macOS 26, even without cargo-auditable metadata. Use Starship's
+          # cctools ld 1010.6 crashes while linking Starship from source on
+          # macOS 26, even without cargo-auditable metadata. Use Starship's
           # hash-pinned official Darwin binary until cctools is fixed upstream.
-          # The hashes are bound to `prev.starship.version`, so every nixpkgs
-          # bump of starship requires re-pinning via `nix store prefetch-file`.
+          # The overlay is explicitly versioned rather than tracking
+          # `prev.starship.version`: a nixpkgs bump must not reuse an older
+          # release's fixed-output path with stale hashes. The versioned
+          # `src.name` and the install-phase version assertion make a stale
+          # pin fail the build, and CI's `ci-starship` artifact job proves the
+          # pinned artifact builds before a fleet rebuild sees it. The Intel
+          # leg waits on nixpkgs support for x86_64-darwin. Drop the overlay
+          # once an upstream source build succeeds on macOS 26.
           starship =
             let
+              version = "1.28.0";
               release =
                 if prev.stdenv.hostPlatform.isAarch64 then
                   {
@@ -178,9 +185,11 @@
                   };
             in
             prev.stdenvNoCC.mkDerivation {
-              inherit (prev.starship) pname version;
+              inherit (prev.starship) pname;
+              inherit version;
               src = prev.fetchurl {
-                url = "https://github.com/starship/starship/releases/download/v${prev.starship.version}/starship-${release.target}.tar.gz";
+                name = "starship-${version}-${release.target}.tar.gz";
+                url = "https://github.com/starship/starship/releases/download/v${version}/starship-${release.target}.tar.gz";
                 inherit (release) hash;
               };
               dontUnpack = true;
@@ -189,6 +198,7 @@
                 runHook preInstall
                 tar -xzf $src
                 install -Dm755 starship $out/bin/starship
+                test "$("$out/bin/starship" --version | head -n 1)" = "starship ${version}"
                 installShellCompletion --cmd starship \
                   --bash <($out/bin/starship completions bash) \
                   --fish <($out/bin/starship completions fish) \
@@ -633,6 +643,12 @@
             ];
           };
           ci-gitleaks = pkgs.gitleaks;
+        }
+        // lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
+          # Builds the overlaid Darwin release artifact in CI so a stale hash
+          # fails here instead of during a fleet rebuild. Linux package
+          # outputs stay free of this attr.
+          ci-starship = pkgs.starship;
         }
       );
 

@@ -166,6 +166,41 @@ jobs:
           echo ""
           echo "All script verification tests passed!"
 
+  starship-artifact:
+    name: starship artifact (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        # The locked nixpkgs 26.11 dropped x86_64-darwin (its Darwin stdenv
+        # refuses Intel and apple-sdk is aarch64-only), so a macos-15-intel
+        # leg cannot evaluate `ci-starship` at all. Restore it when Intel is
+        # re-pinned to nixpkgs-26.05-darwin; until then this job proves the
+        # release pin on the architecture the fleet runs.
+        os: [macos-latest]
+    steps:
+      - name: 📥 checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: 🔧 install nix
+        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 🚀 verify starship release artifact
+        # No path filter on ci.yml, so lockfile-only PRs that move nixpkgs
+        # also prove the overlaid Darwin binary pins still build.
+        run: |
+          flake=./Configs/nix/.config/nix
+          out=$(nix build --no-link --print-out-paths --no-update-lock-file "$flake#ci-starship")
+          expected=$(nix eval --raw --no-update-lock-file "$flake#ci-starship.version")
+          test "$("$out/bin/starship" --version | head -n 1)" = "starship $expected"
+
   zizmor:
     name: audit github actions with zizmor
     runs-on: ubuntu-latest
