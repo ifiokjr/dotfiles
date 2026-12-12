@@ -20,6 +20,7 @@ import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { printError, printWarning, shellQuote } from "./config.ts";
 import { ensureDir } from "./fs.ts";
+import { signalExitCode } from "./process.ts";
 
 /** Env marker set on the logged child so it does not re-wrap itself. */
 export const REBUILD_LOG_ENV = "DOT_REBUILD_LOG_ACTIVE";
@@ -219,6 +220,11 @@ export interface LoggedRebuildOptions {
 	 * their output is captured, and for tests.
 	 */
 	inheritStdio?: boolean;
+	/**
+	 * Optional lookup returning the active inner worker PID so termination
+	 * signals can be forwarded straight to the worker while tee keeps flushing.
+	 */
+	resolveSignalTargetPid?: () => Promise<number | null>;
 }
 
 /**
@@ -265,7 +271,12 @@ export async function runLoggedRebuild(
 
 	let code: number;
 	try {
-		code = await spawnLogged(exec, logPath, options.inheritStdio === true);
+		code = await spawnLogged(
+			exec,
+			logPath,
+			options.inheritStdio === true,
+			options.resolveSignalTargetPid,
+		);
 	} catch (error) {
 		printError(`Failed to start the rebuild: ${errorMessage(error)}`);
 		return 1;
@@ -289,12 +300,13 @@ async function spawnLogged(
 	exec: RebuildExecSpec,
 	logPath: string,
 	inheritStdio: boolean,
+	resolveSignalTargetPid?: () => Promise<number | null>,
 ): Promise<number> {
 	if (inheritStdio || await stdoutPointsAt(logPath)) {
 		// The launchd fleet flow redirects stdout and stderr into this same log
 		// file. Piping through tee would then write every line twice, so let
 		// the rebuild inherit the redirect as-is; it is already logged.
-		return runInherit(exec);
+		return runInherit(exec, resolveSignalTargetPid);
 	}
 
 	const child = Bun.spawn(["bash", "-c", loggedRebuildPipeline(exec, logPath)], {
@@ -303,18 +315,72 @@ async function spawnLogged(
 		stdout: "inherit",
 		stderr: "inherit",
 	});
-	return await child.exited;
+	return await awaitLoggedChild(child, resolveSignalTargetPid);
 }
 
 /** Run the rebuild with inherited stdio and the logged-child env marker. */
-async function runInherit(exec: RebuildExecSpec): Promise<number> {
+async function runInherit(
+	exec: RebuildExecSpec,
+	resolveSignalTargetPid?: () => Promise<number | null>,
+): Promise<number> {
 	const child = Bun.spawn([exec.command, ...exec.args], {
 		env: { ...process.env, [REBUILD_LOG_ENV]: "1" },
 		stdin: "inherit",
 		stdout: "inherit",
 		stderr: "inherit",
 	});
-	return await child.exited;
+	return await awaitLoggedChild(child, resolveSignalTargetPid);
+}
+
+/**
+ * Wait for the logged child while forwarding termination signals to the inner
+ * worker instead of letting this wrapper exit early (which would drop the
+ * outer OS lock before the worker drains its detached children).
+ */
+async function awaitLoggedChild(
+	child: Bun.Subprocess,
+	resolveSignalTargetPid?: () => Promise<number | null>,
+): Promise<number> {
+	const signals: NodeJS.Signals[] = ["SIGINT", "SIGTERM", "SIGHUP"];
+	const handlers = new Map<NodeJS.Signals, () => void>();
+
+	for (const signal of signals) {
+		const handler = () => {
+			void (async () => {
+				const workerPid = resolveSignalTargetPid
+					? await resolveSignalTargetPid()
+					: null;
+				if (workerPid !== null && workerPid !== process.pid) {
+					try {
+						process.kill(workerPid, signal);
+						return;
+					} catch {
+						// Fall through to direct child.
+					}
+				}
+				try {
+					child.kill(signal);
+				} catch {
+					// Child already exited.
+				}
+			})();
+		};
+		handlers.set(signal, handler);
+		process.on(signal, handler);
+	}
+
+	let rawCode: number;
+	try {
+		rawCode = await child.exited;
+	} finally {
+		for (const [signal, handler] of handlers) {
+			process.off(signal, handler);
+		}
+	}
+
+	return typeof child.signalCode === "string"
+		? signalExitCode(child.signalCode)
+		: rawCode;
 }
 
 /**
