@@ -66,7 +66,7 @@ The Nix side reads the preset list on every evaluation; removing it with `dot ma
 
 xAI's official Grok Build CLI (`grok`) is installed through the managed pnpm global project as `@xai-official/grok`, so every machine gets it alongside Codex and OpenCode and it is not gated by `agent-apps`. It authenticates through `grok login` on first launch or `XAI_API_KEY` for headless runs; `dot rebuild --update` advances the pinned version through `pnpm:global:update`.
 
-Claude Code's `claude` CLI is managed the same way, as `@anthropic-ai/claude-code`, so `agent-apps` installs only the Claude desktop app and the CLI is never a Homebrew cask.
+Claude Code's `claude` CLI is managed the same way, as `@anthropic-ai/claude-code`, so `agent-apps` installs only the Claude desktop app and the CLI is never a Homebrew cask. `pnpm:global:sync` also exposes Codex, Claude, and OpenCode at `~/.local/bin/<cli>` as wrappers around the pnpm global shims: T3's provider probes and non-interactive shells do not see `~/.local/share/pnpm-global`, and the wrappers reclaim those paths from older Bun-global installs that would otherwise answer with a stale version.
 
 ## Android SDK
 

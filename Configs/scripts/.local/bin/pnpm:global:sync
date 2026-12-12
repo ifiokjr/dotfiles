@@ -139,11 +139,65 @@ if ! pnpm rebuild --pending; then
   exit $?
 fi
 
+# Expose the agent CLIs on the standard local bin path used by login shells
+# and T3's provider probes. The wrapper pins the pnpm shim and Nix profile
+# paths because GUI apps and non-interactive SSH commands do not inherit them.
+install_agent_cli_wrappers() {
+  local local_bin="${XDG_BIN_HOME:-$HOME/.local/bin}"
+  local command wrapper target tmp
+
+  mkdir -p "$local_bin"
+
+  for command in claude codex opencode; do
+    wrapper="$local_bin/$command"
+
+    # Replace our own wrapper or a stale Bun-global symlink, but leave an
+    # unrelated file alone so a user-installed CLI is never clobbered.
+    if [ -L "$wrapper" ]; then
+      target="$(readlink -f "$wrapper" 2>/dev/null || readlink "$wrapper" || true)"
+      case "$target" in
+        "$HOME/.bun/"*) ;;
+        *)
+          warn "Skipping unmanaged symlink $wrapper -> $target"
+          continue
+          ;;
+      esac
+    elif [ -e "$wrapper" ] && ! grep -qF "# Managed by pnpm:global:sync" "$wrapper" 2>/dev/null; then
+      warn "Skipping unmanaged file $wrapper"
+      continue
+    fi
+
+    tmp="$wrapper.pnpm-global.tmp"
+    cat >"$tmp" <<EOF
+#!/bin/sh
+# Managed by pnpm:global:sync; do not edit.
+user="\${USER:-\$(id -un)}"
+export PATH="/etc/profiles/per-user/\$user/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:\$HOME/.local/share/pnpm-global/node_modules/.bin:\$PATH"
+exec "\$HOME/.local/share/pnpm-global/node_modules/.bin/$command" "\$@"
+EOF
+    chmod 0755 "$tmp"
+    mv -f "$tmp" "$wrapper"
+
+    # The pnpm group owns this CLI; drop the stale Bun-global shim so another
+    # PATH entry cannot resolve the older version.
+    if [ -L "$HOME/.bun/bin/$command" ]; then
+      rm -f "$HOME/.bun/bin/$command"
+    fi
+  done
+
+  rmdir "$HOME/.bun/bin" 2>/dev/null || true
+}
+
 for command in agent-desktop cf claude codex grok netlify ocx opencode opencode2 pi playwright-cli vercel; do
   if [ ! -x "$RUNTIME_BIN/$command" ] || ! "$RUNTIME_BIN/$command" --version >/dev/null; then
     fail "Managed pnpm CLI failed its smoke test: $command"
     exit $?
   fi
 done
+
+if ! install_agent_cli_wrappers; then
+  fail "Failed to expose the managed agent CLIs on the local bin path"
+  exit $?
+fi
 
 info "Managed pnpm global packages synced and verified"
