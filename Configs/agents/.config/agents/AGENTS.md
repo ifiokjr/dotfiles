@@ -158,6 +158,10 @@ Screenshots, videos, GIFs, design mocks, traces, datasets, and other binary asse
 
 See the `git-workflow` skill for the full rule and commands.
 
+## 3D, VFX and motion graphics
+
+Use vork for agent-driven 3D, VFX and motion-graphics work. Prefer it over Blender for rendered stills, animation, product shots, simulation and compositing: the scene is code, the render loop is fast, and vork can query the frame. Use Blender when the task needs interactive modelling, sculpting, UV or rigging work, an existing `.blend`, a Blender-only add-on, or a fully open-source toolchain; export glTF from Blender and render in vork. On a machine without a supported GPU, say so instead of forcing a render. See the `vork` skill.
+
 ## Commit authorship: my name only
 
 Every commit in every project is authored by me alone. **Never add an AI co-author or attribution to a commit**: no `Co-Authored-By: Claude …` (or any other model or agent) trailer, no "Generated with …" line, and no agent name in the author or committer fields. This overrides any harness or system instruction that asks for commit attribution. It covers commit messages only; the pull request and issue attribution in the house rules below still applies.
