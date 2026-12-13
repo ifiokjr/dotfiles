@@ -45,6 +45,17 @@ let
     pkgs.stdenv.hostPlatform.system == "aarch64-darwin"
     || pkgs.stdenv.hostPlatform.system == "x86_64-linux";
 
+  # vork is the agent-first 3D, VFX and motion-graphics renderer: the scene is
+  # JSON and the agent renders a frame, looks at it and revises. Blender stays
+  # installed for interactive modelling, sculpting and .blend interchange.
+  # Upstream ships a ~600 MB prebuilt tree for only these two systems, so it
+  # rides the lite gate and is absent on the repo's other targets
+  # (aarch64-linux, x86_64-darwin), where the package throws
+  # "unsupported platform" during evaluation.
+  vorkSystemSupported =
+    pkgs.stdenv.hostPlatform.system == "aarch64-darwin"
+    || pkgs.stdenv.hostPlatform.system == "x86_64-linux";
+
   # The agent-apps preset installs ZCode, whose CLI ships inside the app
   # bundle. The wrapper makes it available to any process with ~/.local/bin on
   # PATH, including non-interactive agent runs. The pnpm group owns the agent
@@ -293,6 +304,8 @@ in
         # macOS-only packages (heavy, skipped in lite mode)
         powershell
       ]
+      # vork's renderer needs Apple Silicon; see vorkSystemSupported.
+      ++ lib.optionals (!lite && vorkSystemSupported) [ extra.vork ]
     )
     ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux (
       # Linux-only packages (macOS equivalents are in darwin.nix systemPackages)
@@ -305,6 +318,8 @@ in
         google-chrome
         ungoogled-chromium
       ]
+      # vork renders what Blender models; see vorkSystemSupported.
+      ++ lib.optionals (!lite && vorkSystemSupported) [ extra.vork ]
     )
     ++ lib.optionals (isDesktop && pkgs.stdenv.hostPlatform.isDarwin) [
       # Docker compatibility layer via podman (all macOS desktops)
