@@ -56,10 +56,10 @@ let
     pkgs.stdenv.hostPlatform.system == "aarch64-darwin"
     || pkgs.stdenv.hostPlatform.system == "x86_64-linux";
 
-  # LeptosKit publishes prebuilt CLI archives for these three systems.
-  # x86_64-darwin has no release asset, so installing it there would fail
-  # evaluation. The archive is ~69 MiB and provides both command names, so
-  # lite machines get it too.
+  # The ifiokjr/nixpkgs package maps only these three systems. Upstream also
+  # publishes x86_64-darwin (and Windows) archives, but they are not wired
+  # into the package, so other systems would fail evaluation. The five
+  # prebuilt archives install six commands, so lite machines get it too.
   leptoskitSystemSupported =
     pkgs.stdenv.hostPlatform.system == "aarch64-darwin"
     || pkgs.stdenv.hostPlatform.system == "aarch64-linux"
@@ -292,7 +292,7 @@ in
       extra.godot
     ]
     ++ lib.optionals riveSystemSupported [ extra.rive-cli ]
-    # LeptosKit ships a prebuilt archive, so lite machines get it too.
+    # LeptosKit ships prebuilt archives, so lite machines get it too.
     ++ lib.optionals leptoskitSystemSupported [ extra.leptoskit ]
     ++ lib.optionals pkgs.stdenv.hostPlatform.isDarwin (
       [
