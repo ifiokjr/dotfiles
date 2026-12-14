@@ -214,6 +214,9 @@ in
         "duet"
         "zoom"
       ]
+      ++ lib.optionals (!lite && pkgs.stdenv.hostPlatform.isAarch64) [
+        "google-gemini" # Gemini requires Apple Silicon and macOS 15 or later
+      ]
       ++ lib.optionals (isDesktop && lite) [
         # Essential desktop apps for lite macOS machines
         "chatgpt" # ChatGPT desktop app — AI assistant usable via screen sharing
