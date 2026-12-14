@@ -19,6 +19,18 @@ if [ -x "$HOME/Library/Application Support/mbx/bin/cargo" ]; then
 	esac
 fi
 
+# LeptosKit: home-manager creates the shim and owns the Nix package it points
+# at. Promote the shim ahead of rustup's ~/.cargo/bin, where a stale
+# `cargo install` copy would otherwise win, and remove any inherited copy so
+# a shim that already appears later on PATH cannot leave a duplicate.
+_lk_shim="$HOME/.local/share/leptoskit/bin"
+if [ -x "$_lk_shim/lk" ]; then
+	_lk_path=("$_lk_shim" ${path:#"$_lk_shim"})
+	path=("${_lk_path[@]}")
+	unset _lk_path
+fi
+unset _lk_shim
+
 # Android SDK: agents build and test Android apps from non-interactive shells,
 # which never read .zshrc (and so never reach env.sh).
 [[ -f "$HOME/.config/shell/android.sh" ]] && . "$HOME/.config/shell/android.sh"

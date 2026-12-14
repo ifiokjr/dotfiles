@@ -119,6 +119,33 @@ for _p in "$HOME/.pub-cache/bin" \
 done
 unset _p
 
+# LeptosKit's shim must sit ahead of ~/.cargo/bin so a stale cargo-installed
+# `lk` cannot shadow the Nix package; see home.nix. Remove any inherited copy
+# first, otherwise a shim that already appears later on PATH would be skipped
+# or duplicated. It stays out of the loop above because that loop prepends
+# each entry, leaving the list's last item first.
+_lk_shim="$HOME/.local/share/leptoskit/bin"
+if [ -x "$_lk_shim/lk" ]; then
+	if [ -n "${ZSH_VERSION:-}" ]; then
+		# shellcheck disable=SC2206 # zsh array expansion, not word splitting.
+		_lk_zsh_path=("$_lk_shim" ${path:#"$_lk_shim"})
+		path=("${_lk_zsh_path[@]}")
+		unset _lk_zsh_path
+	else
+		_lk_path=""
+		_lk_ifs="$IFS"
+		IFS=":"
+		for _lk_entry in $PATH; do
+			[ "$_lk_entry" = "$_lk_shim" ] || _lk_path="${_lk_path:+$_lk_path:}$_lk_entry"
+		done
+		IFS="$_lk_ifs"
+		PATH="$_lk_shim${_lk_path:+:$_lk_path}"
+		export PATH
+		unset _lk_path _lk_ifs _lk_entry
+	fi
+fi
+unset _lk_shim
+
 # ---------------------------------------------------------------------------
 # OpenCode
 # ---------------------------------------------------------------------------

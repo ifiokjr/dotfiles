@@ -148,6 +148,8 @@ $env.GC_LOG_FILE = "/dev/null"
 # PATH (single consolidation point)
 # ---------------------------------------------------------------------------
 let path_prepend = [
+    # LeptosKit: home-manager's Nix build must win over a stale cargo `lk`.
+    $"($env.HOME)/.local/share/leptoskit/bin"
     # macOS: the mbx Cargo shim, first so `cargo` always shares mbx's build cache.
     $"($env.HOME)/Library/Application Support/mbx/bin"
     $"($env.HOME)/.local/bin"

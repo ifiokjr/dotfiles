@@ -56,6 +56,15 @@ let
     pkgs.stdenv.hostPlatform.system == "aarch64-darwin"
     || pkgs.stdenv.hostPlatform.system == "x86_64-linux";
 
+  # LeptosKit publishes prebuilt CLI archives for these three systems.
+  # x86_64-darwin has no release asset, so installing it there would fail
+  # evaluation. The archive is ~69 MiB and provides both command names, so
+  # lite machines get it too.
+  leptoskitSystemSupported =
+    pkgs.stdenv.hostPlatform.system == "aarch64-darwin"
+    || pkgs.stdenv.hostPlatform.system == "aarch64-linux"
+    || pkgs.stdenv.hostPlatform.system == "x86_64-linux";
+
   # The agent-apps preset installs ZCode, whose CLI ships inside the app
   # bundle. The wrapper makes it available to any process with ~/.local/bin on
   # PATH, including non-interactive agent runs. The pnpm group owns the agent
@@ -283,6 +292,8 @@ in
       extra.godot
     ]
     ++ lib.optionals riveSystemSupported [ extra.rive-cli ]
+    # LeptosKit ships a prebuilt archive, so lite machines get it too.
+    ++ lib.optionals leptoskitSystemSupported [ extra.leptoskit ]
     ++ lib.optionals pkgs.stdenv.hostPlatform.isDarwin (
       [
         # macOS-only custom packages from ifiokjr-nixpkgs.
@@ -331,96 +342,108 @@ in
 
   # Home Manager is pretty good at managing dotfiles. The primary way to manage
   # plain files is through 'home.file'.
-  home.file = lib.mkIf pkgs.stdenv.hostPlatform.isDarwin {
-    # ZCode ships its CLI inside the app bundle, so point at the bundled binary
-    # instead of adding a second install to keep the two in lockstep.
-    ".local/bin/zcode" = lib.mkIf agentApps {
-      executable = true;
-      text = ''
-        #!/bin/sh
-        cli="/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs"
-        if [ ! -x "$cli" ]; then
-          echo "zcode: $cli is missing; install the ZCode app (agent-apps preset)" >&2
-          exit 127
-        fi
-        exec "$cli" "$@"
+  home.file = lib.mkMerge [
+    (lib.mkIf pkgs.stdenv.hostPlatform.isDarwin {
+      # ZCode ships its CLI inside the app bundle, so point at the bundled binary
+      # instead of adding a second install to keep the two in lockstep.
+      ".local/bin/zcode" = lib.mkIf agentApps {
+        executable = true;
+        text = ''
+          #!/bin/sh
+          cli="/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs"
+          if [ ! -x "$cli" ]; then
+            echo "zcode: $cli is missing; install the ZCode app (agent-apps preset)" >&2
+            exit 127
+          fi
+          exec "$cli" "$@"
+        '';
+      };
+
+      # Machine-wide mbx policy. 120 GiB is the combined budget for the action
+      # store, managed target directories, and learned incremental state; agent
+      # worktrees are evicted before long-lived checkouts. Home-manager owns this
+      # file, so `mbx settings set` must not be used to change these values — edit
+      # home.nix and rebuild instead.
+      "Library/Application Support/mbx/config.toml".text = ''
+        [gc]
+        max_total_size = "120GiB"
+        rustc_max_age = "90d"
+
+        [target]
+        evict_first = [".claude/worktrees", ".codex/worktrees", ".t3/worktrees"]
       '';
-    };
 
-    # Machine-wide mbx policy. 120 GiB is the combined budget for the action
-    # store, managed target directories, and learned incremental state; agent
-    # worktrees are evicted before long-lived checkouts. Home-manager owns this
-    # file, so `mbx settings set` must not be used to change these values — edit
-    # home.nix and rebuild instead.
-    "Library/Application Support/mbx/config.toml".text = ''
-      [gc]
-      max_total_size = "120GiB"
-      rustc_max_age = "90d"
+      ".ssh/config" = {
+        force = true;
+        text = ''
+          # IronClaw Mac Minis via Tailscale SSH.
+          # Resolve peers through the daemon so MagicDNS and consumer VPN IPv4
+          # routing cannot prevent SSH from reaching an otherwise online machine.
+          Host mini01
+              HostName mini01.tailbfc6bf.ts.net
+              HostKeyAlias mini01-1.tailbfc6bf.ts.net
+              User mini01
+              ProxyCommand ${tailscaleSshProxy} %h %p
+              UserKnownHostsFile ~/.ssh/known_hosts.tailscale
+              StrictHostKeyChecking accept-new
 
-      [target]
-      evict_first = [".claude/worktrees", ".codex/worktrees", ".t3/worktrees"]
-    '';
+          Host mini02
+              HostName mini02.tailbfc6bf.ts.net
+              HostKeyAlias mini02-1.tailbfc6bf.ts.net
+              User mini02
+              ProxyCommand ${tailscaleSshProxy} %h %p
+              UserKnownHostsFile ~/.ssh/known_hosts.tailscale
+              StrictHostKeyChecking accept-new
 
-    ".ssh/config" = {
-      force = true;
-      text = ''
-        # IronClaw Mac Minis via Tailscale SSH.
-        # Resolve peers through the daemon so MagicDNS and consumer VPN IPv4
-        # routing cannot prevent SSH from reaching an otherwise online machine.
-        Host mini01
-            HostName mini01.tailbfc6bf.ts.net
-            HostKeyAlias mini01-1.tailbfc6bf.ts.net
-            User mini01
-            ProxyCommand ${tailscaleSshProxy} %h %p
-            UserKnownHostsFile ~/.ssh/known_hosts.tailscale
-            StrictHostKeyChecking accept-new
+          Host mini03
+              HostName mini03.tailbfc6bf.ts.net
+              HostKeyAlias mini03-1.tailbfc6bf.ts.net
+              User mini03
+              ProxyCommand ${tailscaleSshProxy} %h %p
+              UserKnownHostsFile ~/.ssh/known_hosts.tailscale
+              StrictHostKeyChecking accept-new
 
-        Host mini02
-            HostName mini02.tailbfc6bf.ts.net
-            HostKeyAlias mini02-1.tailbfc6bf.ts.net
-            User mini02
-            ProxyCommand ${tailscaleSshProxy} %h %p
-            UserKnownHostsFile ~/.ssh/known_hosts.tailscale
-            StrictHostKeyChecking accept-new
+          # GCP cloud VM (Spot e2-standard-8) via Tailscale SSH.
+          Host agy01
+              HostName agy01.tailbfc6bf.ts.net
+              User ifiokjr
+              IdentityFile ~/.ssh/google_compute_engine
+              ProxyCommand ${tailscaleSshProxy} %h %p
+              UserKnownHostsFile ~/.ssh/known_hosts.tailscale
+              StrictHostKeyChecking accept-new
 
-        Host mini03
-            HostName mini03.tailbfc6bf.ts.net
-            HostKeyAlias mini03-1.tailbfc6bf.ts.net
-            User mini03
-            ProxyCommand ${tailscaleSshProxy} %h %p
-            UserKnownHostsFile ~/.ssh/known_hosts.tailscale
-            StrictHostKeyChecking accept-new
+          # GitHub uses the normal on-disk key. The headless Minis do not run
+          # 1Password, so an agent-only identity fails there with
+          # "Permission denied (publickey)".
+          Host github.com
+              User git
+              IdentityFile ~/.ssh/id_ed25519
+              IdentitiesOnly yes
+              IdentityAgent none
 
-        # GCP cloud VM (Spot e2-standard-8) via Tailscale SSH.
-        Host agy01
-            HostName agy01.tailbfc6bf.ts.net
-            User ifiokjr
-            IdentityFile ~/.ssh/google_compute_engine
-            ProxyCommand ${tailscaleSshProxy} %h %p
-            UserKnownHostsFile ~/.ssh/known_hosts.tailscale
-            StrictHostKeyChecking accept-new
-
-        # GitHub uses the normal on-disk key. The headless Minis do not run
-        # 1Password, so an agent-only identity fails there with
-        # "Permission denied (publickey)".
-        Host github.com
-            User git
-            IdentityFile ~/.ssh/id_ed25519
-            IdentitiesOnly yes
-            IdentityAgent none
-
-        Host *
-        ${
-          lib.optionalString (sshIdentityAgent != null) "    IdentityAgent ${sshIdentityAgent}\n"
-        }    # Tailscale falls back to DERP relays when no direct path is
-            # available, and relayed connections can silently drop during long
-            # commands. Keep sessions alive across those hiccups.
-            ServerAliveInterval 15
-            ServerAliveCountMax 8
-            TCPKeepAlive yes
-      '';
-    };
-  };
+          Host *
+          ${
+            lib.optionalString (sshIdentityAgent != null) "    IdentityAgent ${sshIdentityAgent}\n"
+          }    # Tailscale falls back to DERP relays when no direct path is
+              # available, and relayed connections can silently drop during long
+              # commands. Keep sessions alive across those hiccups.
+              ServerAliveInterval 15
+              ServerAliveCountMax 8
+              TCPKeepAlive yes
+        '';
+      };
+    })
+    (lib.mkIf leptoskitSystemSupported {
+      # Home Manager owns the shim, so removing the package or generation
+      # removes the links instead of leaving activation-created dangling
+      # symlinks. `recursive` links the package's binaries individually and
+      # keeps unrelated files in an existing directory.
+      ".local/share/leptoskit/bin" = {
+        source = "${extra.leptoskit}/bin";
+        recursive = true;
+      };
+    })
+  ];
 
   # Print progress marker before home-manager writes all managed files.
   # The writeBoundary is the long silent phase where hundreds of symlinks
