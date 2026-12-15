@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Dispatch before workstation PATH setup, privilege checks or token handling.
+if [ -e "$HOME/.config/dotfiles-local/machine.nix" ] || [ -L "$HOME/.config/dotfiles-local/machine.nix" ] || [ -d "$HOME/.local/state/dotfiles/locked-down" ]; then
+	root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
+	exec "$root/lib/locked-down/run.sh" rebuild
+fi
+
 # Rebuild system configuration after nix config changes.
 # This hook inlines the rebuild logic in bash so it does not depend on nushell
 # (which may have been removed from the nix profile moments before).

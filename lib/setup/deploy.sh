@@ -17,7 +17,11 @@ run_tuckr_command() {
 			rc=$?
 		fi
 	else
-		if "$tuckr_bin" "$mode" "$group" 2>&1 | tee "$out_file"; then
+		if [ "${LOCKED_DOWN:-false}" = true ]; then
+			"$tuckr_bin" "$mode" --only-files "$group" >"$out_file" 2>&1 || rc=$?
+			grep '^  · ' "$out_file" || true
+			if ! grep -q '^  · Verified Locked-Down Mode' "$out_file"; then rc=1; fi
+		elif "$tuckr_bin" "$mode" "$group" 2>&1 | tee "$out_file"; then
 			rc=0
 		else
 			rc=$?
@@ -25,7 +29,7 @@ run_tuckr_command() {
 	fi
 
 	if grep -q "Failed to hook" "$out_file"; then
-		if [ "${SETUP_ALLOW_NIX_HOOK_FAILURE:-false}" = "true" ] && [ "$group" = "nix" ] && [ "$mode" = "set" ]; then
+		if [ "${LOCKED_DOWN:-false}" = false ] && [ "${SETUP_ALLOW_NIX_HOOK_FAILURE:-false}" = "true" ] && [ "$group" = "nix" ] && [ "$mode" = "set" ]; then
 			print_warning "Ignoring nix hook failure due to SETUP_ALLOW_NIX_HOOK_FAILURE=true"
 			rm -f "$out_file"
 			return 0
@@ -87,6 +91,16 @@ deploy_single_group() {
 	local mode
 
 	mode="$(group_deploy_mode "$group")"
+	if [ "${LOCKED_DOWN:-false}" = true ]; then
+		# Never force, adopt or ignore a failed hook. Tuckr can report
+		# hook errors with status zero, so require the verified generation.
+		if ! run_tuckr_command "$tuckr_bin" "$mode" "$group"; then
+			print_error "Check nix group conflicts and Home Manager availability, then retry with --resume."
+			DEPLOY_FAILED=true
+			return 1
+		fi
+		return
+	fi
 	if [ "$mode" = "set" ]; then
 		print_info "Deploying $group (with hooks)"
 	else
@@ -201,6 +215,14 @@ trim_ordered_groups_from_target() {
 }
 
 resolve_requested_groups() {
+	if [ "${LOCKED_DOWN:-false}" = true ]; then
+		if ! preset_group_matches nix locked-down || [ -n "$GROUP_DEPENDS_ON" ]; then
+			print_error "Expected standalone nix metadata for Locked-Down Mode"
+			return 1
+		fi
+		ORDERED_GROUPS=(nix)
+		return
+	fi
 	if [ -n "$DEPLOY_GROUPS" ]; then
 		resolve_explicit_groups "$DEPLOY_GROUPS"
 		return $?

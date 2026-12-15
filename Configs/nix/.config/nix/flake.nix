@@ -477,6 +477,7 @@
           dailyRebuild ? false,
           presets ? [ ],
           homeDirectory ? null,
+          lockedDown ? false,
         }:
         let
           pkgs = import nixpkgs {
@@ -509,7 +510,7 @@
               ;
           };
           modules = [
-            ./home.nix
+            (if lockedDown then ./locked-down-home.nix else ./home.nix)
             {
               home = {
                 homeDirectory = finalHomeDirectory;
@@ -519,6 +520,16 @@
             }
           ];
         };
+
+      # Keep the installation choice independent of the generated identity.
+      # An invalid local file must never fall back to the workstation modules.
+      localMachine = builtins.getEnv "HOME" + "/.config/dotfiles-local/machine.nix";
+      lockedDown =
+        builtins.getEnv "HOME" != ""
+        && (
+          builtins.pathExists localMachine
+          || builtins.pathExists (builtins.getEnv "HOME" + "/.local/state/dotfiles/locked-down")
+        );
 
       # Load machine-specific configuration from machine.nix
       # This file is gitignored and should exist at the flake location
@@ -542,7 +553,14 @@
           ];
           configPath = builtins.head (builtins.filter builtins.pathExists candidatePaths);
         in
-        if builtins.any builtins.pathExists candidatePaths then
+        if lockedDown then
+          assert (import localMachine).lockedDown == true;
+          {
+            lockedDown = true;
+            username = builtins.getEnv "USER";
+            system = builtins.currentSystem;
+          }
+        else if builtins.any builtins.pathExists candidatePaths then
           import configPath
         else
           throw ''
@@ -581,7 +599,7 @@
         let
           machineConfig = loadMachineConfig;
         in
-        lib.optionalAttrs (lib.hasSuffix "-darwin" machineConfig.system) {
+        lib.optionalAttrs (!lockedDown && lib.hasSuffix "-darwin" machineConfig.system) {
           default = mkDarwinConfig {
             system = machineConfig.system;
             username = machineConfig.username;
@@ -601,18 +619,28 @@
         let
           machineConfig = loadMachineConfig;
         in
-        {
-          "${machineConfig.username}@${machineConfig.system}" = makeHomeManagerConfiguration {
-            system = machineConfig.system;
-            username = machineConfig.username;
-            lite = machineConfig.lite or false;
-            isDesktop = machineConfig.isDesktop or false;
-            alwaysOn = machineConfig.alwaysOn or false;
-            unattendedSudo = machineConfig.unattendedSudo or false;
-            dailyRebuild = !(builtins.elem (machineConfig.hostname or "") autoRebuildExcludedHosts);
-            presets = machineConfig.presets or [ ];
+        if lockedDown then
+          {
+            locked-down = makeHomeManagerConfiguration {
+              inherit (machineConfig) system username lockedDown;
+              # HM probes nix-env at activation even with driver v1. Give
+              # those probes a private HOME so no login profile is created.
+              homeDirectory = builtins.getEnv "HOME" + "/.local/state/dotfiles/locked-down/home";
+            };
+          }
+        else
+          {
+            "${machineConfig.username}@${machineConfig.system}" = makeHomeManagerConfiguration {
+              system = machineConfig.system;
+              username = machineConfig.username;
+              lite = machineConfig.lite or false;
+              isDesktop = machineConfig.isDesktop or false;
+              alwaysOn = machineConfig.alwaysOn or false;
+              unattendedSudo = machineConfig.unattendedSudo or false;
+              dailyRebuild = !(builtins.elem (machineConfig.hostname or "") autoRebuildExcludedHosts);
+              presets = machineConfig.presets or [ ];
+            };
           };
-        };
 
       packages = forAllSystems (
         system:
@@ -624,6 +652,17 @@
           };
         in
         {
+          # Separate outputs keep unavailable editors and optional tools from
+          # failing the core generation. Reuse the same overlays and pins.
+          locked-down-bun = pkgs.bun;
+          locked-down-tuckr = pkgs.tuckr;
+          locked-down-helix = pkgs.helix;
+          locked-down-neovim = pkgs.neovim;
+          locked-down-codex = pkgs.codex;
+          locked-down-githubCli = pkgs.gh;
+          locked-down-claudeCode = pkgs.claude-code;
+          locked-down-nodejs = pkgs.nodejs;
+          locked-down-pnpm = inputs.ifiokjr-nixpkgs.packages.${system}.pnpm;
           ci-nushell = pkgs.nushell;
           # CI lint tools as one env so ci.yml installs them from this flake's
           # locked nixpkgs instead of fetching a github:NixOS/nixpkgs/<rev>

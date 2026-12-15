@@ -15,6 +15,7 @@
 #
 # Options:
 #   --cwd PATH          Clone dotfiles to PATH (default: ~/Developer/.dotfiles)
+#   --locked-down       Minimal Nix installation for a managed machine (nix group only)
 #   --preset NAME       Use a named setup preset: core, dev, workstation, ci
 #   --groups GROUPS     Deploy specific groups (comma-separated; overrides preset selection)
 #   --skip-nix          Skip Nix installation (use if already installed)
@@ -54,6 +55,8 @@ DEFAULT_DOTFILES_DIR="$HOME/Developer/.dotfiles"
 DOTFILES_DIR=""
 DEPLOY_GROUPS=""
 PRESET=""
+LOCKED_DOWN=false
+LOCAL_MACHINE="$HOME/.config/dotfiles-local/machine.nix"
 SKIP_NIX=false
 LITE=false
 LITE_EXPLICIT=false
@@ -115,6 +118,7 @@ Usage:
 #
 Options:
   --cwd PATH          Clone dotfiles to PATH (default: ~/Developer/.dotfiles)
+  --locked-down       Minimal Nix installation for a managed machine (nix group only)
   --preset NAME       Use a named setup preset: core, dev, workstation, ci
   --groups GROUPS     Deploy specific groups (comma-separated; overrides preset selection)
   --skip-nix          Skip Nix installation (use if already installed)
@@ -137,6 +141,45 @@ EOF
 }
 
 apply_bootstrap_defaults() {
+    if [ -e "$LOCAL_MACHINE" ] || [ -L "$LOCAL_MACHINE" ] || [ -d "$HOME/.local/state/dotfiles/locked-down" ]; then
+        LOCKED_DOWN=true
+    fi
+    if [ "$LOCKED_DOWN" = true ]; then
+        print_header "Locked-Down Mode · $PLATFORM · $(uname -m) · Nix"
+        export PATH="$PATH:/nix/var/nix/profiles/default/bin:$HOME/.nix-profile/bin"
+        # Do not inherit installer test overrides on a managed machine.
+        unset NIX_INSTALLER_URL NIX_INSTALLER_SHA256
+        case "$PLATFORM" in
+            macos|linux) ;;
+            *) print_error "Locked-Down Mode requires macOS or Linux"; exit 1 ;;
+        esac
+        if [ -n "$PRESET" ] || [ "$LITE_EXPLICIT" = true ] || [ "$SKIP_NIX" = true ] ||
+            [ "$DESKTOP" = true ] || [ "$ALWAYS_ON" = true ] || [ "$ANDROID_SDK_MODE" = true ] || [ "$WITH_RUNNER" = true ]; then
+            print_error "Locked-Down Mode requires Nix. Remove --preset, --skip-nix, --lite, --desktop, --always-on, --android-sdk and --with-runner."
+            exit 1
+        fi
+        if [ -n "$EXPLAIN_GROUP" ] && [ "$EXPLAIN_GROUP" != nix ]; then
+            print_error "Only nix is available. Use --explain-group nix."
+            exit 1
+        fi
+        if [ -n "$DEPLOY_GROUPS" ] && [ "$DEPLOY_GROUPS" != nix ]; then
+            print_error "Locked-Down Mode only accepts nix with --groups or --only."
+            exit 1
+        fi
+        if [ -n "$FROM_TARGET" ]; then
+            case "$FROM_TARGET" in
+                install-nix|install-tuckr|install-nushell|install-dot-cli|setup-tuckr-symlink|deploy|deploy:nix|nix) ;;
+                *) print_error "Use --from nix or a bootstrap phase in Locked-Down Mode."; exit 1 ;;
+            esac
+        fi
+        if [ "$RESUME" = true ] && [ -n "$FROM_TARGET" ]; then
+            print_error "--resume cannot be combined with --from"
+            exit 1
+        fi
+        ANDROID_SDK_MODE=false
+        PRESET=locked-down
+        return
+    fi
     if [ -n "$PRESET" ]; then
         case "$PRESET" in
             core|dev|workstation|ci) ;;
@@ -176,6 +219,10 @@ parse_args() {
             --cwd)
                 DOTFILES_DIR="$2"
                 shift 2
+                ;;
+            --locked-down)
+                LOCKED_DOWN=true
+                shift
                 ;;
             --preset)
                 PRESET="$2"
@@ -434,7 +481,7 @@ detect_platform() {
 check_if_in_repo() {
     if [ -f "$(dirname "$0")/setup-tuckr-symlink.sh" ] && [ -d "$(dirname "$0")/Configs" ]; then
         DOTFILES_DIR="$(cd "$(dirname "$0")" && pwd)"
-        print_info "Running from within dotfiles repository: $DOTFILES_DIR"
+        if [ "$LOCKED_DOWN" = false ]; then print_info "Running from within dotfiles repository: $DOTFILES_DIR"; fi
         return 0
     fi
     return 1
@@ -521,7 +568,11 @@ install_nix() {
     if ! sh "$nix_installer_script" "${nix_install_args[@]}" 2>&1 | tee "$nix_install_log"; then
         set +o pipefail
         print_error "Failed to install Nix"
-        print_nix_volume_mount_hint "$nix_install_log"
+        if [ "$LOCKED_DOWN" = true ]; then
+            print_error "Confirm that Determinate Nix is permitted before retrying."
+        else
+            print_nix_volume_mount_hint "$nix_install_log"
+        fi
         rm -f "$nix_installer_script" "$nix_install_log"
         exit 1
     fi
@@ -538,6 +589,11 @@ install_nix() {
     # install and exited with "already completed"). Detect that and force a
     # reinstall by removing the stale receipt first.
     if ! command -v nix &> /dev/null; then
+        if [ "$LOCKED_DOWN" = true ]; then
+            rm -f "$nix_installer_script" "$nix_install_log"
+            print_error "Nix is unavailable. Check that installation is permitted and reopen the terminal before retrying."
+            exit 1
+        fi
         print_warning "Nix installer completed but nix is not on PATH"
         print_info "Checking for stale /nix/receipt.json that may block reinstallation"
 
@@ -581,6 +637,8 @@ install_nix() {
 
     rm -f "$nix_installer_script" "$nix_install_log"
 
+    if [ "$LOCKED_DOWN" = true ]; then return; fi
+
     # Configure GitHub access token if available to avoid API rate limits when
     # fetching nixpkgs. GitHub Actions provides GITHUB_TOKEN automatically.
     if [ -n "${GITHUB_TOKEN:-}" ]; then
@@ -616,6 +674,9 @@ command_exists() {
 # Check if git is present and executable (important on fresh macOS installs,
 # where /usr/bin/git exists but fails until Command Line Tools are installed).
 can_run_git() {
+    if [ "$LOCKED_DOWN" = true ] && [ "$PLATFORM" = macos ] && [ "$(command -v git || true)" = /usr/bin/git ] && ! xcode-select -p >/dev/null 2>&1; then
+        return 1
+    fi
     command_exists git && git --version &> /dev/null
 }
 
@@ -811,6 +872,18 @@ install_git() {
         return 0
     fi
 
+    if [ "$LOCKED_DOWN" = true ]; then
+        local git_path
+        # Before cloning there is no flake on disk. Use the same nixpkgs
+        # revision as the bootstrap lock instead of invoking Apple's Git stub.
+        git_path="$(nix build github:NixOS/nixpkgs/5845f98838c97f955775009bea141c8e442b692c#git --no-link --print-out-paths | while read -r path; do
+            if [ -x "$path/bin/git" ]; then echo "$path"; fi
+        done)"
+        [ -n "$git_path" ] || { print_error "Nix Git is unavailable"; exit 1; }
+        export PATH="$git_path/bin:$PATH"
+        return
+    fi
+
     # Fresh macOS installs provide /usr/bin/git but require Command Line Tools
     # before git is actually executable.
     if [ "$PLATFORM" = "macos" ]; then
@@ -839,12 +912,27 @@ install_git() {
 }
 
 # Install tuckr via nix profile if needed
+locked_bootstrap_tool() {
+    local out path
+    if ! out="$(nix build "$DOTFILES_DIR/Configs/nix/.config/nix#$1" --no-link --print-out-paths --no-update-lock-file 2>/dev/null)"; then
+        print_error "Cannot fetch $1. Check Nix access and the flake lock before retrying."
+        exit 1
+    fi
+    while read -r path; do
+        if [ -d "$path/bin" ]; then export PATH="$path/bin:$PATH"; fi
+    done <<<"$out"
+}
+
 install_tuckr() {
     if command_exists tuckr; then
         print_success "Tuckr is already available"
         return 0
     fi
 
+    if [ "$LOCKED_DOWN" = true ]; then
+        locked_bootstrap_tool locked-down-tuckr
+        return
+    fi
     print_header "Installing tuckr temporarily"
 
     if ! run_nix profile add nixpkgs#tuckr; then
@@ -865,6 +953,10 @@ install_nushell() {
         return 0
     fi
 
+    if [ "$LOCKED_DOWN" = true ]; then
+        locked_bootstrap_tool ci-nushell
+        return
+    fi
     print_header "Installing nushell temporarily"
 
     nushell_ref="nixpkgs#nushell"
@@ -889,13 +981,13 @@ install_nushell() {
 clone_dotfiles() {
     local git_bin
 
-    if [ -d "$DOTFILES_DIR/.git" ]; then
-        print_success "Dotfiles repository already exists at $DOTFILES_DIR"
+    if [ -e "$DOTFILES_DIR/.git" ]; then
+        if [ "$LOCKED_DOWN" = true ]; then print_success "Reusing existing checkout"; else print_success "Dotfiles repository already exists at $DOTFILES_DIR"; fi
         return 0
     fi
 
     print_header "Cloning dotfiles repository"
-    print_info "Destination: $DOTFILES_DIR"
+    if [ "$LOCKED_DOWN" = false ]; then print_info "Destination: $DOTFILES_DIR"; fi
 
     # Create parent directory if it doesn't exist
     mkdir -p "$(dirname "$DOTFILES_DIR")"
@@ -914,7 +1006,9 @@ clone_dotfiles() {
         exit 1
     fi
 
-    if ! "$git_bin" clone "$DOTFILES_REPO" "$DOTFILES_DIR"; then
+    local clone_args=()
+    if [ "$LOCKED_DOWN" = true ]; then clone_args+=(--quiet); fi
+    if ! "$git_bin" clone ${clone_args[@]+"${clone_args[@]}"} "$DOTFILES_REPO" "$DOTFILES_DIR"; then
         print_error "Failed to clone dotfiles repository"
         exit 1
     fi
@@ -941,6 +1035,20 @@ clone_dotfiles() {
 
 # Setup Tuckr symlink
 setup_tuckr_symlink() {
+    if [ "$LOCKED_DOWN" = true ]; then
+        local location
+        location="$(tuckr_location)"
+        if [ -L "$location" ] || [ -e "$location" ]; then
+            if ! [ "$location" -ef "$DOTFILES_DIR" ]; then
+                print_error "Existing Tuckr location belongs to another checkout. Review it before retrying."
+                exit 1
+            fi
+        elif ! "$DOTFILES_DIR/setup-tuckr-symlink.sh" "$DOTFILES_DIR" >/dev/null; then
+            print_error "Cannot create the Tuckr symlink. Check directory permissions."
+            exit 1
+        fi
+        return
+    fi
     print_header "Setting up Tuckr symlink"
 
     if ! "$DOTFILES_DIR/setup-tuckr-symlink.sh" "$DOTFILES_DIR"; then
@@ -985,6 +1093,7 @@ apply_setup_defaults() {
         exit 1
     fi
 
+    if [ "$LOCKED_DOWN" = true ]; then return; fi
     if [ -n "$DEPLOY_GROUPS" ] && [ -n "$PRESET" ]; then
         print_info "Explicit groups override preset group selection; preset still controls default lite mode"
     fi
@@ -1229,6 +1338,38 @@ main() {
         exit $?
     fi
 
+    if [ "$LOCKED_DOWN" = true ]; then
+        if [ "$DOCTOR" = true ] || [ "$DRY_RUN" = true ]; then
+            print_info "Group: nix · standalone Home Manager · desktop apps require manual installation"
+            if ! command_exists curl; then print_error "Install curl before setup"; exit 1; fi
+            if ! command_exists nix; then
+                print_info "Determinate Nix installation required. Confirm it is permitted before proceeding."
+            elif [ "$started_in_repo" = true ]; then
+                "$DOTFILES_DIR/lib/locked-down/run.sh" status
+            else
+                print_info "Reuse Nix. Run the local doctor for the application inventory."
+            fi
+            exit 0
+        fi
+        if [ "$RESUME" = true ] && [ ! -s "$HOME/.local/state/dotfiles/locked-down-phase" ]; then
+            print_error "No interrupted minimal installation. Retry without --resume."
+            exit 1
+        fi
+        if [ -L "$HOME/.config/dotfiles-local" ] || [ -L "$LOCAL_MACHINE" ] || [ -L "$HOME/.config/nix" ] ||
+            [ -L "$HOME/.local/state/dotfiles" ] || [ -L "$HOME/.local/state/dotfiles/locked-down" ]; then
+            print_error "Review symlinks in the local configuration and state directories before installing."
+            exit 1
+        fi
+        # Record intent before bootstrap, including across remote re-entry.
+        (umask 077; mkdir -p "$(dirname "$LOCAL_MACHINE")" "$HOME/.local/state/dotfiles")
+        if [ ! -e "$LOCAL_MACHINE" ] && [ ! -L "$LOCAL_MACHINE" ]; then
+            (umask 077; set -C; printf '%s\n' '{ lockedDown = true; }' >"$LOCAL_MACHINE")
+        fi
+        if [ "$RESUME" = false ]; then
+            printf '%s\n' install-nix >"$HOME/.local/state/dotfiles/locked-down-phase"
+        fi
+    fi
+
     if [ "$DOCTOR" = true ]; then
         if [ "$started_in_repo" = false ]; then
             print_info "Doctor is running before cloning the repository"
@@ -1240,20 +1381,24 @@ main() {
     fi
 
     if [ "$started_in_repo" = false ]; then
-        print_preclone_plan
+        if [ "$LOCKED_DOWN" = false ]; then print_preclone_plan; fi
         if [ "$DRY_RUN" = true ]; then
             exit 0
         fi
 
-        ensure_rosetta
+        if [ "$LOCKED_DOWN" = false ]; then ensure_rosetta; fi
         install_nix
         install_git
         clone_dotfiles
+        if [ "$LOCKED_DOWN" = true ] && [ ! -x "$DOTFILES_DIR/lib/locked-down/run.sh" ]; then
+            print_error "Update the existing checkout to a revision supporting --locked-down."
+            exit 1
+        fi
         print_info "Switching to the repository-local setup entry point"
         exec "$DOTFILES_DIR/setup" "${original_args[@]}"
     fi
 
-    ensure_rosetta
+    if [ "$LOCKED_DOWN" = false ]; then ensure_rosetta; fi
     if ! command_exists nix && [ "$SKIP_NIX" = false ]; then
         install_nix
     fi
@@ -1270,42 +1415,52 @@ main() {
         exit 1
     fi
 
-    if [ "$DEFAULTED_PRESET" = true ]; then
+    if [ "$LOCKED_DOWN" = true ]; then
+        if [ -e "$DOTFILES_DIR/Configs/nix/.config/nix/machine.nix" ] || [ -e "$DOTFILES_DIR/Configs/nix/.config/nix/nix.conf" ]; then
+            print_error "Use a clean checkout without local Nix files in Configs/nix."
+            exit 1
+        fi
+        # Bootstrap tools live only on this process's PATH. Recheck them
+        # on every retry, even if the previous run reached deployment.
+        print_info "Deploying nix with standalone Home Manager"
+    elif [ "$DEFAULTED_PRESET" = true ]; then
         print_info "No preset specified; defaulting to the safer '$PRESET' preset"
         print_info "Preset description: $(preset_description "$PRESET")"
     elif [ -n "$PRESET" ]; then
         print_info "Using preset '$PRESET': $(preset_description "$PRESET")"
     fi
 
-    if [ "$LITE" = true ]; then
-        print_info "Lite mode enabled: GUI-heavy applications will be skipped"
-    else
-        print_info "Full mode enabled: GUI-heavy applications may be installed"
-    fi
-
-    if command_exists nu; then
-        resolve_requested_groups
-        if [ -n "$FROM_TARGET" ] && group_exists "$FROM_TARGET"; then
-            trim_ordered_groups_from_target "$FROM_TARGET" || exit 1
+    if [ "$LOCKED_DOWN" = false ]; then
+        if [ "$LITE" = true ]; then
+            print_info "Lite mode enabled: GUI-heavy applications will be skipped"
+        else
+            print_info "Full mode enabled: GUI-heavy applications may be installed"
         fi
-        print_execution_plan
-    else
-        print_bootstrap_plan
-    fi
 
-    if [ "$DRY_RUN" = true ]; then
-        exit 0
+        if command_exists nu; then
+            resolve_requested_groups
+            if [ -n "$FROM_TARGET" ] && group_exists "$FROM_TARGET"; then
+                trim_ordered_groups_from_target "$FROM_TARGET" || exit 1
+            fi
+            print_execution_plan
+        else
+            print_bootstrap_plan
+        fi
+
+        if [ "$DRY_RUN" = true ]; then
+            exit 0
+        fi
     fi
 
     trap handle_setup_exit EXIT
     # shellcheck disable=SC2034
     SETUP_TRACK_STATE=true
 
-    if should_run_phase install-tuckr; then
+    if [ "$LOCKED_DOWN" = true ] || should_run_phase install-tuckr; then
         write_setup_phase "install-tuckr"
         install_tuckr
     fi
-    if should_run_phase install-nushell; then
+    if [ "$LOCKED_DOWN" = true ] || should_run_phase install-nushell; then
         write_setup_phase "install-nushell"
         install_nushell
     fi
@@ -1315,10 +1470,14 @@ main() {
     # and generate dot-completions.nu on fresh machines.
     if should_run_phase install-dot-cli; then
         write_setup_phase "install-dot-cli"
-        install_dot_cli
+        if [ "$LOCKED_DOWN" = true ]; then
+            "$DOTFILES_DIR/lib/locked-down/run.sh" cli
+        else
+            install_dot_cli
+        fi
     fi
 
-    if should_run_phase setup-tuckr-symlink; then
+    if [ "$LOCKED_DOWN" = true ] || should_run_phase setup-tuckr-symlink; then
         write_setup_phase "setup-tuckr-symlink"
         setup_tuckr_symlink
     fi
@@ -1326,7 +1485,7 @@ main() {
     deploy_groups || deploy_exit=$?
 
     # Cleanup
-    cleanup
+    if [ "$LOCKED_DOWN" = false ]; then cleanup; fi
 
     # Exit with failure if any group deployment failed.
     # Avoid printing a success banner in this case.
@@ -1334,6 +1493,11 @@ main() {
         echo ""
         print_error "Setup completed with errors"
         exit "$deploy_exit"
+    fi
+
+    if [ "$LOCKED_DOWN" = true ]; then
+        print_success "Locked-Down Mode installation complete. Open a terminal and run dot status."
+        return
     fi
 
     # Provision the Android SDK on desktop macOS machines that act as

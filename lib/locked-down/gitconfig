@@ -1,0 +1,19 @@
+[include]
+	path = ~/.local/state/dotfiles/locked-down/aliases
+[color]
+	ui = auto
+[diff]
+	algorithm = histogram
+	renames = true
+[merge]
+	conflictStyle = zdiff3
+[rebase]
+	autoStash = true
+[rerere]
+	enabled = true
+[push]
+	default = current
+[pager]
+	branch = false
+[include]
+	path = ~/.config/dotfiles-local/gitconfig

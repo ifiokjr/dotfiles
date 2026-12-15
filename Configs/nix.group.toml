@@ -1,4 +1,5 @@
 description = "Nix flake, nix-darwin, and home-manager configuration."
 phase = "early"
 depends_on = ["scripts"]
-presets = ["core", "dev", "workstation", "ci"]
+presets = ["core", "dev", "workstation", "ci", "locked-down"]
+locked_down_depends_on = []

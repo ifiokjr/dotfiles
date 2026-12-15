@@ -5,6 +5,10 @@ setup_state_dir() {
 }
 
 setup_phase_file() {
+	if [ "${LOCKED_DOWN:-false}" = true ]; then
+		printf '%s/locked-down-phase\n' "$(setup_state_dir)"
+		return
+	fi
 	printf '%s/setup-phase\n' "$(setup_state_dir)"
 }
 
@@ -112,6 +116,15 @@ apply_resume_request() {
 	if [ -z "$saved_phase" ]; then
 		print_error "No saved setup phase found for --resume"
 		return 1
+	fi
+
+	if [ "${LOCKED_DOWN:-false}" = true ]; then
+		case "$saved_phase" in
+		install-nix | install-tuckr | install-nushell | install-dot-cli | setup-tuckr-symlink | deploy | deploy:nix) ;;
+		*)
+			print_error "Invalid saved phase. Retry with ./setup --locked-down."; return 1
+			;;
+		esac
 	fi
 
 	case "$saved_phase" in

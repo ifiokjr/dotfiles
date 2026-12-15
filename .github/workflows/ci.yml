@@ -102,6 +102,11 @@ jobs:
         run: |
           dprint check --config Configs/dprint/dprint.json
 
+      - name: Verify Locked-Down Mode in a temporary home
+        run: |
+          shellcheck -x tests/locked-down.sh lib/locked-down/run.sh lib/locked-down/codex
+          tests/locked-down.sh
+
       - name: ✅ docs consistency check
         run: |
           tests/check-docs-consistency.sh

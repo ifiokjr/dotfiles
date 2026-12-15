@@ -10,6 +10,7 @@ import {
 	runCommand,
 	VERSION,
 } from "../lib/config.ts";
+import { isLockedDown } from "./locked_down.ts";
 
 export const versionCommand = new Command()
 	.description("Print CLI version and environment info")
@@ -18,6 +19,10 @@ export const versionCommand = new Command()
 		console.log(`dotfiles v${VERSION}`);
 		console.log(`Platform: ${detectPlatform()}-${detectArch()}`);
 
+		if (opts.verbose && isLockedDown()) {
+			console.log("Locked-Down Mode");
+			return;
+		}
 		if (opts.verbose) {
 			try {
 				const dotfilesDir = await resolveDotfilesDir();

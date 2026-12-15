@@ -1,0 +1,27 @@
+theme = "ayu_dark"
+
+[editor]
+bufferline = "multiple"
+color-modes = true
+line-number = "relative"
+auto-format = false
+
+[editor.lsp]
+enable = false
+
+[editor.soft-wrap]
+enable = true
+
+[editor.file-picker]
+hidden = false
+
+[editor.cursor-shape]
+insert = "bar"
+normal = "block"
+select = "underline"
+
+[keys.normal]
+C-s = ":w"
+C-r = ":config-reload"
+d = "delete_selection_noyank"
+A-d = "delete_selection"
