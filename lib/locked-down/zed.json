@@ -1,0 +1,14 @@
+{
+	"disable_ai": true,
+	"telemetry": { "diagnostics": false, "metrics": false },
+	"auto_update": false,
+	"auto_install_extensions": { "html": false },
+	"suggest_extensions": false,
+	"granted_extension_capabilities": [],
+	"enable_language_server": false,
+	"format_on_save": "off",
+	"read_ssh_config": false,
+	"ssh_connections": [],
+	"restore_on_startup": "empty_tab",
+	"tab_size": 2
+}

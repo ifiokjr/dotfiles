@@ -34,6 +34,14 @@ This repository uses [Tuckr](https://github.com/RaphGL/Tuckr), a modern dotfile 
 
 For the canonical onboarding flow, start with [docs/getting-started.md](docs/getting-started.md). It now includes opinionated starter workflows for common goals such as a core shell/editor setup, a full workstation install, CI mode, and incremental Nix + Nushell adoption.
 
+### Locked-Down Mode
+
+For a managed machine, [review the minimal installation](docs/locked-down.md) and confirm Nix and the selected tools are permitted. Desktop applications stay externally managed.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ifiokjr/dotfiles/refs/heads/main/setup | bash -s -- --locked-down
+```
+
 ### Automated Setup (Recommended)
 
 <br />
@@ -56,12 +64,13 @@ cd ~/path/to/dotfiles
 ./setup
 ```
 
-The setup script handles everything: Nix installation, repository cloning, Tuckr configuration, and automatic deployment of all configuration groups.
+The setup script handles everything: Nix installation, repository cloning, Tuckr configuration, and automatic deployment of selected configuration groups.
 
 If you are setting up a new machine or want the human-oriented walkthrough first, use the canonical guide: [docs/getting-started.md](docs/getting-started.md).
 
 **Setup Script Options:**
 
+- `--locked-down` - Use only the standalone Nix group and portable settings
 - `--preset <name>` - Choose `core`, `dev`, `workstation`, or `ci`
 - `--groups <groups>` - Deploy specific groups (comma-separated; overrides preset selection)
 - `--cwd <path>` - Clone to custom location (default: `~/Developer/.dotfiles`)

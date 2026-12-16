@@ -7,6 +7,7 @@
 
 import { Command } from "@jsr/cliffy__command";
 import { resolveDotfilesDir, runCommand } from "../lib/config.ts";
+import { isLockedDown } from "./locked_down.ts";
 import { installDotfilesCli } from "./self.ts";
 
 export const setupCommand = new Command()
@@ -16,10 +17,8 @@ export const setupCommand = new Command()
 	.option(
 		"--preset <preset:string>",
 		"Use a named setup preset: core, dev, workstation, ci",
-		{
-			default: "core",
-		},
 	)
+	.option("--locked-down", "Minimal Nix installation for a managed machine")
 	.option(
 		"--groups <groups:string>",
 		"Deploy specific groups (comma-separated; overrides preset)",
@@ -57,7 +56,9 @@ export const setupCommand = new Command()
 
 		const args: string[] = [];
 
-		if (opts.preset) args.push("--preset", opts.preset);
+		const locked = opts.lockedDown || isLockedDown();
+		if (locked) args.push("--locked-down");
+		if (opts.preset || !locked) args.push("--preset", opts.preset ?? "core");
 		if (opts.groups) args.push("--groups", opts.groups);
 		if (opts.lite) args.push("--lite");
 		if (opts.skipNix) args.push("--skip-nix");
@@ -72,14 +73,14 @@ export const setupCommand = new Command()
 		if (opts.explainGroup) args.push("--explain-group", opts.explainGroup);
 		if (opts.cwd) args.push("--cwd", opts.cwd);
 
-		console.log(`Running: ${setupScript} ${args.join(" ")}`);
+		if (!locked) console.log(`Running: ${setupScript} ${args.join(" ")}`);
 		const { code, success } = await runCommand([setupScript, ...args]);
 
 		if (!success) {
 			process.exit(code);
 		}
 
-		if (!opts.dryRun && !opts.doctor) {
+		if (!locked && !opts.dryRun && !opts.doctor) {
 			await installDotfilesCli({ dotfilesDir });
 		}
 	});

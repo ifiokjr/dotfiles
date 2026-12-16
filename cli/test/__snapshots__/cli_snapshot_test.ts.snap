@@ -3,44 +3,46 @@
 exports[`top-level help output is stable 1`] = `
 "
 Usage:   dotfiles
-Version: 0.1.0   
+Version: 0.1.0
 
 Description:
 
-  Manage your dotfiles — setup, rebuild, reload, and more.           
-                                                                     
+  Manage your dotfiles — setup, rebuild, reload, and more.
+
   Run 'dotfiles help <command>' for detailed usage of any subcommand.
 
 Options:
 
-  -h, --help     - Show this help.                            
-  -V, --version  - Show the version number for this program.  
+  -h, --help     - Show this help.
+  -V, --version  - Show the version number for this program.
 
 Commands:
 
-  clean                  - Reclaim disk space: stale AI session transcripts, regenerable caches, project build artifacts (node_modules, build, Pods,  
-                           …), Rust target dirs, mbx shared build cache, nix GC. Dry-run by default.                                                  
-  worktrees              - Remove stale git worktrees under your project roots (~/Developer, ~/code, …). Dry-run by default; pass --apply to delete.  
-                           Branches are left alone.                                                                                                   
-  setup                  - Initial dotfiles setup — install Nix, clone repo, deploy groups                                                            
-  rebuild                - Rebuild system configuration (nix-darwin switch or home-manager switch)                                                    
-  fleet                  - Manage and rebuild your Tailscale dotfiles fleet                                                                           
-  reload                 - Reload tuckr configuration groups (non-destructive, re-applies symlinks)                                                   
-  doctor                 - Run preflight checks without changing the machine                                                                          
-  groups                 - Manage configuration groups — list, inspect, deploy, and undeploy                                                          
-  skills                 - Turn managed skill collections on and off                                                                                  
-  models                 - Inspect live provider usage and resolve usage-aware model picks                                                            
-  machine                - Manage machine.nix — inspect and modify system configuration                                                               
-  nix                    - Manage nix configuration directly                                                                                          
-  env                    - Manage environment configuration and secrets                                                                               
-  pnpm                   - Manage pnpm global packages managed by dotfiles                                                                            
-  projects               - Converge every machine on the fleet's canonical project layout (status, sync, capture)                                     
-  uninstall              - Completely remove dotfiles installation (nix, symlinks, state)                                                             
-  reset                  - Uninstall and re-setup dotfiles from scratch                                                                               
-  self                   - Manage the dotfiles CLI binary                                                                                             
-  completion  <shell>    - Generate shell completion providers                                                                                        
-  version                - Print CLI version and environment info                                                                                     
-  help        [command]  - Show this help or the help of a sub-command.                                                                               
+  status                 - Show Locked-Down Mode, selected packages and manual actions
+  packages               - Show Locked-Down Mode, selected packages and manual actions
+  clean                  - Reclaim disk space: stale AI session transcripts, regenerable caches, project build artifacts (node_modules, build, Pods,
+                           …), Rust target dirs, mbx shared build cache, nix GC. Dry-run by default.
+  worktrees              - Remove stale git worktrees under your project roots (~/Developer, ~/code, …). Dry-run by default; pass --apply to delete.
+                           Branches are left alone.
+  setup                  - Initial dotfiles setup — install Nix, clone repo, deploy groups
+  rebuild                - Rebuild system configuration (nix-darwin switch or home-manager switch)
+  fleet                  - Manage and rebuild your Tailscale dotfiles fleet
+  reload                 - Reload tuckr configuration groups (non-destructive, re-applies symlinks)
+  doctor                 - Run preflight checks without changing the machine
+  groups                 - Manage configuration groups — list, inspect, deploy, and undeploy
+  skills                 - Turn managed skill collections on and off
+  models                 - Inspect live provider usage and resolve usage-aware model picks
+  machine                - Manage machine.nix — inspect and modify system configuration
+  nix                    - Manage nix configuration directly
+  env                    - Manage environment configuration and secrets
+  pnpm                   - Manage pnpm global packages managed by dotfiles
+  projects               - Converge every machine on the fleet's canonical project layout (status, sync, capture)
+  uninstall              - Completely remove dotfiles installation (nix, symlinks, state)
+  reset                  - Uninstall and re-setup dotfiles from scratch
+  self                   - Manage the dotfiles CLI binary
+  completion  <shell>    - Generate shell completion providers
+  version                - Print CLI version and environment info
+  help        [command]  - Show this help or the help of a sub-command.
 
 "
 `;
@@ -48,7 +50,7 @@ Commands:
 exports[`fleet rebuild help output is stable 1`] = `
 "
 Usage:   dotfiles fleet rebuild
-Version: 0.1.0                 
+Version: 0.1.0
 
 Description:
 
@@ -56,14 +58,14 @@ Description:
 
 Options:
 
-  -h, --help                  - Show this help.                                                                       
-  --host          <name>      - Limit rebuild to a discovered Tailscale peer (repeatable)                             
-  --include-self              - Also rebuild the local machine (runs locally, not over SSH)                           
-  --concurrency   <n>         - Maximum number of hosts to rebuild in parallel                         (Default: 4)   
+  -h, --help                  - Show this help.
+  --host          <name>      - Limit rebuild to a discovered Tailscale peer (repeatable)
+  --include-self              - Also rebuild the local machine (runs locally, not over SSH)
+  --concurrency   <n>         - Maximum number of hosts to rebuild in parallel                         (Default: 4)
   --timeout       <duration>  - Per-host rebuild timeout (e.g. 90s, 30m, 4h)                           (Default: "4h")
-  --dry-run                   - Discover and probe hosts, print the plan, and exit without rebuilding                 
-  --json                      - Output machine-readable JSON result without the live dashboard                        
-  --plain                     - Disable the live dashboard and prefix each streamed line with [host]                  
+  --dry-run                   - Discover and probe hosts, print the plan, and exit without rebuilding
+  --json                      - Output machine-readable JSON result without the live dashboard
+  --plain                     - Disable the live dashboard and prefix each streamed line with [host]
 
 Commands:
 
@@ -86,7 +88,7 @@ _dotfiles_completion() {
   command="\${COMP_WORDS[1]}"
 
   if [[ COMP_CWORD -eq 1 ]]; then
-    COMPREPLY=( $(compgen -W "setup rebuild fleet reload doctor groups machine nix env pnpm uninstall reset self version help completion --help --version" -- "$cur") )
+    COMPREPLY=( $(compgen -W "status packages setup rebuild fleet reload doctor groups machine nix env pnpm uninstall reset self version help completion --help --version" -- "$cur") )
     return 0
   fi
 
@@ -152,7 +154,7 @@ _dotfiles_completion() {
     rebuild) COMPREPLY=( $(compgen -W "--help --groups --skip-check --update --brew --lite --no-lite --desktop --no-desktop --latest --force --rebuild-os --always-on --no-always-on --add-preset --remove-preset --dry-run" -- "$cur") ) ; return 0 ;;
     reload) COMPREPLY=( $(compgen -W "--help --force --no-hooks --dry-run" -- "$cur") ) ; return 0 ;;
     self) COMPREPLY=( $(compgen -W "--help" -- "$cur") ) ; return 0 ;;
-    setup) COMPREPLY=( $(compgen -W "--help" -- "$cur") ) ; return 0 ;;
+    setup) COMPREPLY=( $(compgen -W "--help --locked-down --doctor --dry-run --list-groups --resume --validate-metadata --no-confirm --groups --only --from --cwd --explain-group --preset --skip-nix --lite" -- "$cur") ) ; return 0 ;;
   esac
 }
 
@@ -170,7 +172,7 @@ exports[`completion output is stable nushell 1`] = `
 #   use ~/.config/nushell/completions/dot-completions.nu *
 
 export def "nu-complete dot commands" [] {
-  [setup rebuild fleet reload doctor groups machine nix env pnpm uninstall reset self version help completion]
+  [status packages setup rebuild fleet reload doctor groups machine nix env pnpm uninstall reset self version help completion]
 }
 
 export def "nu-complete dot completion shells" [] {
@@ -189,6 +191,25 @@ export extern "dotfiles" [
 
 export extern "dot completion" [
   shell?: string@"nu-complete dot completion shells"
+]
+
+export extern "dot setup" [
+  --locked-down
+  --doctor
+  --dry-run
+  --resume
+  --list-groups
+  --validate-metadata
+  --no-confirm
+  --cwd: string
+  --explain-group: string
+  --preset: string
+  --lite
+  --skip-nix
+  --groups: string
+  --only: string
+  --from: string
+  ...args: string
 ]
 
 export extern "dot rebuild" [

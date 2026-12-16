@@ -22,6 +22,7 @@ cd ~/path/to/dotfiles
 
 ## Setup Script Options
 
+- `--locked-down` selects [Locked-Down Mode](../locked-down.md). Only `nix` is allowed, including retries and explicit group selection. It requires Nix and excludes all other presets and workstation flags.
 - `--cwd PATH`: clone to custom path.
 - `--preset NAME`: choose `core`, `dev`, `workstation`, or `ci`.
 - `--groups GROUPS`: deploy specific comma-separated groups.

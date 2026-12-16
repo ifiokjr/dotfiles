@@ -1,3 +1,5 @@
+# For Locked-Down Mode, run ./setup --locked-down instead. Its separate
+# ~/.config/dotfiles-local/machine.nix survives regeneration of this file.
 # Machine-specific configuration
 # Copy this file to machine.nix and customize for your machine
 # machine.nix is gitignored and will not be committed

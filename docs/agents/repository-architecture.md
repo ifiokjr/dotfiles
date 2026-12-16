@@ -15,6 +15,12 @@
 - `Configs/<group>/.config/<tool>/...` maps to `~/.config/<tool>/...`.
 - `Configs/<group>/...` root files map to `~/...`.
 
+## Locked-Down Mode
+
+The dedicated flag selects internal preset `locked-down`. Only `nix` qualifies and its `locked_down_depends_on` replaces the usual scripts dependency. The hook dispatches before workstation setup. The local machine file and separate state directory also gate the CLI and impure flake evaluation.
+
+`locked-down.nix` supplies the allowlist for inventory and Home Manager. The standalone generation has no workstation imports, file management, services or profile migration. `lib/locked-down/run.sh` roots the generation, checks optional tools separately and seeds only missing portable settings. See [installation and recovery](../locked-down.md). Run `tests/locked-down.sh` on Linux with Nix, Git, Bun and Nushell to exercise a temporary home using the Git index.
+
 ## Ordering And Dependencies
 
 - Tuckr remains the deployment engine:

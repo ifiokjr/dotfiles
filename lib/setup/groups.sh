@@ -36,7 +36,7 @@ platform_is_valid() {
 
 preset_is_valid() {
 	case "$1" in
-	core | dev | workstation | ci)
+	core | dev | workstation | ci | locked-down)
 		return 0
 		;;
 	*)
@@ -89,12 +89,13 @@ load_group_metadata() {
 		fi
 
 		# shellcheck disable=SC2016
-		if ! metadata_lines="$(GROUP_METADATA_PATH="$metadata_file" nu -c '
+		if ! metadata_lines="$(GROUP_METADATA_PATH="$metadata_file" LOCKED_DOWN="${LOCKED_DOWN:-false}" nu -n --no-history -c '
 			let data = (open --raw $env.GROUP_METADATA_PATH | from toml)
+			let deps = if $env.LOCKED_DOWN == "true" { $data.locked_down_depends_on? | default $data.depends_on? } else { $data.depends_on? }
 			[
 			  ["description", ($data | get --optional description | default "")],
 			  ["presets", (($data | get --optional presets | default []) | str join " ")],
-			  ["depends_on", (($data | get --optional depends_on | default []) | str join " ")],
+			  ["depends_on", (($deps | default []) | str join " ")],
 			  ["phase", ($data | get --optional phase | default "normal")],
 			  ["platforms", (($data | get --optional platforms | default []) | str join " ")]
 			]
@@ -227,6 +228,11 @@ group_deploy_targets() {
 
 list_groups() {
 	local group
+	if [ "${LOCKED_DOWN:-false}" = true ]; then
+		print_header "Locked-Down Mode groups"
+		echo "  nix          Standalone Home Manager and portable configuration"
+		return
+	fi
 
 	discover_all_groups
 	if [ ${#ALL_GROUPS[@]} -eq 0 ]; then
@@ -337,7 +343,7 @@ group_deploy_mode() {
 
 preset_exists() {
 	case "$1" in
-	core | dev | workstation | ci)
+	core | dev | workstation | ci | locked-down)
 		return 0
 		;;
 	*)

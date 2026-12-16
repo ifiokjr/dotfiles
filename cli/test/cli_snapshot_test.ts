@@ -38,6 +38,7 @@ function stripAnsi(value: string): string {
 
 function scrubOutput(value: string): string {
 	return stripAnsi(value)
+		.replaceAll(/[ \t]+$/gm, "")
 		.split("\n")
 		.map((line) => {
 			if (line.startsWith("Platform: ")) return "Platform: <platform>";
@@ -59,7 +60,10 @@ function scrubOutput(value: string): string {
 				);
 			}
 			if (line.includes("• Android SDK: ")) {
-				return line.replace(/• Android SDK: .*/, "• Android SDK: <android-sdk>");
+				return line.replace(
+					/• Android SDK: .*/,
+					"• Android SDK: <android-sdk>",
+				);
 			}
 			if (line.includes("Rosetta 2 is already installed")) return "";
 

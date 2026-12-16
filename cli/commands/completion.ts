@@ -4,30 +4,46 @@
 
 import { Command } from "@jsr/cliffy__command";
 
-const commands = [
-	"setup",
-	"rebuild",
-	"fleet",
-	"reload",
-	"doctor",
-	"groups",
-	"machine",
-	"nix",
-	"env",
-	"pnpm",
-	"uninstall",
-	"reset",
-	"self",
-	"version",
-	"help",
-	"completion",
-];
+import { isLockedDown } from "./locked_down.ts";
+
+const locked = isLockedDown();
+const commands = locked
+	? [
+		"setup",
+		"rebuild",
+		"status",
+		"packages",
+		"doctor",
+		"completion",
+		"version",
+		"help",
+	]
+	: [
+		"status",
+		"packages",
+		"setup",
+		"rebuild",
+		"fleet",
+		"reload",
+		"doctor",
+		"groups",
+		"machine",
+		"nix",
+		"env",
+		"pnpm",
+		"uninstall",
+		"reset",
+		"self",
+		"version",
+		"help",
+		"completion",
+	];
 
 const optionsByCommand: Record<string, string[]> = {
 	completion: ["--help"],
-	doctor: ["--help", "--verify"],
+	doctor: locked ? ["--help"] : ["--help", "--verify"],
 	fleet: ["--help"],
-	rebuild: [
+	rebuild: locked ? ["--help", "--update", "--dry-run"] : [
 		"--help",
 		"--groups",
 		"--skip-check",
@@ -48,7 +64,22 @@ const optionsByCommand: Record<string, string[]> = {
 	],
 	reload: ["--help", "--force", "--no-hooks", "--dry-run"],
 	self: ["--help"],
-	setup: ["--help"],
+	setup: [
+		"--help",
+		"--locked-down",
+		"--doctor",
+		"--dry-run",
+		"--list-groups",
+		"--resume",
+		"--validate-metadata",
+		"--no-confirm",
+		"--groups",
+		"--only",
+		"--from",
+		"--cwd",
+		"--explain-group",
+		...(locked ? [] : ["--preset", "--skip-nix", "--lite"]),
+	],
 };
 
 const subcommandsByCommand: Record<string, string[]> = {
@@ -104,14 +135,18 @@ export const completionCommand = new Command()
 	});
 
 function bashCompletion(): string {
-	const commandCases = Object.entries(optionsByCommand).map((
+	const commandCases = Object.entries(optionsByCommand).filter(([name]) =>
+		commands.includes(name)
+	).map((
 		[command, options],
 	) =>
 		`    ${command}) COMPREPLY=( $(compgen -W "${
 			options.join(" ")
 		}" -- "$cur") ) ; return 0 ;;`
 	).join("\n");
-	const subcommandCases = Object.entries(subcommandsByCommand).map((
+	const subcommandCases = Object.entries(subcommandsByCommand).filter((
+		[name],
+	) => commands.includes(name)).map((
 		[command, subcommands],
 	) => {
 		const nested = optionsBySubcommand[command];
@@ -195,7 +230,34 @@ export extern "dot completion" [
   shell?: string@"nu-complete dot completion shells"
 ]
 
-export extern "dot rebuild" [
+export extern "dot setup" [
+  --locked-down
+  --doctor
+  --dry-run
+  --resume
+  --list-groups
+  --validate-metadata
+  --no-confirm
+  --cwd: string
+  --explain-group: string
+${
+		locked ? "" : `  --preset: string
+  --lite
+  --skip-nix
+`
+	}  --groups: string
+  --only: string
+  --from: string
+  ...args: string
+]
+
+${
+		locked
+			? `export extern "dot rebuild" [
+  --update
+  --dry-run
+]`
+			: `export extern "dot rebuild" [
   --groups: string
   --skip-check
   --update
@@ -236,7 +298,8 @@ export extern "dot doctor" [
 
 export extern "dot self install" [
   --bin-dir: string
-]
+]`
+	}
 `;
 }
 

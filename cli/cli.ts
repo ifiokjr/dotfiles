@@ -12,6 +12,11 @@ import { doctorCommand } from "./commands/doctor.ts";
 import { envCommand } from "./commands/env.ts";
 import { fleetCommand } from "./commands/fleet.ts";
 import { groupsCommand } from "./commands/groups.ts";
+import {
+	inventoryCommand,
+	isLockedDown,
+	lockedRebuild,
+} from "./commands/locked_down.ts";
 import { machineCommand } from "./commands/machine.ts";
 import { modelsCommand } from "./commands/models.ts";
 import { nixCommand } from "./commands/nix.ts";
@@ -32,13 +37,25 @@ export { VERSION };
 
 /** Construct the root dotfiles CLI command tree. */
 export function createCli() {
-	return new Command()
+	const root = new Command()
 		.name("dotfiles")
 		.version(VERSION)
 		.description(
 			"Manage your dotfiles — setup, rebuild, reload, and more.\n\n" +
 				"Run 'dotfiles help <command>' for detailed usage of any subcommand.",
 		)
+		.command("status", inventoryCommand())
+		.command("packages", inventoryCommand());
+	if (isLockedDown()) {
+		return root
+			.command("setup", setupCommand)
+			.command("rebuild", lockedRebuild)
+			.command("doctor", inventoryCommand())
+			.command("completion", completionCommand)
+			.command("version", versionCommand)
+			.command("help", new HelpCommand().global());
+	}
+	return root
 		.command("clean", cleanCommand)
 		.command("worktrees", worktreesCommand)
 		.command("setup", setupCommand)

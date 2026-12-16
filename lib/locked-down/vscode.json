@@ -1,0 +1,10 @@
+{
+	"editor.tabSize": 2,
+	"editor.lineNumbers": "relative",
+	"editor.formatOnSave": false,
+	"extensions.ignoreRecommendations": true,
+	"extensions.autoCheckUpdates": false,
+	"extensions.autoUpdate": false,
+	"chat.disableAIFeatures": true,
+	"telemetry.telemetryLevel": "off"
+}

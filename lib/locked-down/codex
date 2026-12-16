@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# Also sourced by the inventory so detection never has to execute Codex.
+find_standalone() {
+	local name="$1" dir candidate
+	local -a dirs
+	IFS=: read -r -a dirs <<<"$PATH"
+	for dir in "${dirs[@]}"; do
+		[[ "$dir" == /* ]] || continue
+		candidate="$dir/$name"
+		[ "$dir" -ef "$HOME/.local/state/dotfiles/locked-down/bin" ] && continue
+		[ "$candidate" -ef "${BASH_SOURCE[0]}" ] && continue
+		[ -f "$candidate" ] || [ -L "$candidate" ] || continue
+		# A known but inaccessible installation must not cause a second install.
+		[ -x "$candidate" ] || return 126
+		printf '%s\n' "$candidate"
+		return 0
+	done
+	return 1
+}
+
+find_codex() {
+	local app bundle
+	if find_standalone codex; then return; elif [ "$?" = 126 ]; then return 126; fi
+	for app in /Applications "$HOME/Applications"; do
+		bundle="$app/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
+		if [ -f "$bundle" ] || [ -L "$bundle" ]; then
+			[ -x "$bundle" ] && ! [ "$bundle" -ef "${BASH_SOURCE[0]}" ] || return 126
+			printf '%s\n' "$bundle"
+			return 0
+		fi
+	done
+	return 1
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+	if [ -z "${DOTFILES_CODEX_RUNNING:-}" ]; then
+		export DOTFILES_CODEX_RUNNING=1
+		if binary="$(find_codex)"; then
+			exec "$binary" "$@"
+		elif [ "$?" = 126 ]; then
+			echo "Codex is present but inaccessible. Check whether it is permitted." >&2
+			exit 126
+		fi
+		binary="$HOME/.local/state/dotfiles/locked-down/codex/bin/codex"
+		if [ -x "$binary" ] && ! [ "$binary" -ef "$0" ]; then exec "$binary" "$@"; fi
+	fi
+	echo "Codex unavailable. Check access to the CLI or enable codex in applications.nix and run dot rebuild." >&2
+	exit 127
+fi

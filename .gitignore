@@ -47,6 +47,7 @@ logs/
 
 # User-specific configuration (should not be in dotfiles)
 **/machine.nix
+**/dotfiles-local/
 **/nix.conf
 .bash_profile
 Configs/git/.gitconfig

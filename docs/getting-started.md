@@ -11,7 +11,19 @@ Windows and BSD paths exist in some setup logic, but the main tested onboarding 
 
 ## 1. Choose an Install Mode
 
-### Safest default
+| Installation | Command                        |
+| ------------ | ------------------------------ |
+| Default      | `./setup`                      |
+| Development  | `./setup --preset dev`         |
+| Workstation  | `./setup --preset workstation` |
+| Locked-Down  | `./setup --locked-down`        |
+| CI           | `./setup --preset ci`          |
+
+### Managed machine
+
+Read [Locked-Down Mode](locked-down.md) before starting. Check that Nix and the selected tools are permitted, then run `./setup --locked-down --doctor`. This mode keeps desktop applications external and uses standalone Home Manager on both platforms. Follow its own update and recovery instructions.
+
+### Default preset
 
 Use the default `core` preset when you want a smaller blast radius on a new machine.
 
@@ -127,6 +139,7 @@ Expected outcome:
 
 ### Common flags
 
+- `--locked-down` selects the minimal installation and persists across rebuilds.
 - `--preset <name>`: choose `core`, `dev`, `workstation`, or `ci`
 - `--groups <comma,list>`: deploy specific groups (comma-separated; overrides preset selection)
 - `--cwd <path>`: clone to a custom location
