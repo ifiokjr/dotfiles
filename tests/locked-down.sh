@@ -31,8 +31,8 @@ cat >"$tmp/bin/nix" <<'EOF'
 #!/usr/bin/env bash
 case "$*" in
     "flake update nixpkgs home-manager --flake "*) touch "$TEST_ROOT/updated"; exit 0 ;;
-    *locked-down-githubCli*) exit 1 ;;
-    *locked-down-codex*|*"profile "*|build*darwinConfigurations*) touch "$TEST_ROOT/forbidden"; exit 1 ;;
+    *locked-down-codex*) touch "$TEST_ROOT/codex-attempt"; exit 1 ;;
+    *locked-down-githubCli*|*"profile "*|build*darwinConfigurations*) touch "$TEST_ROOT/forbidden"; exit 1 ;;
     *activationPackage*) if [ -f "$TEST_ROOT/interrupt" ]; then exit 1; fi ;;
 esac
 exec "$REAL_NIX" "$@"
@@ -43,7 +43,9 @@ touch "$TEST_ROOT/forbidden"
 exit 1
 EOF
 chmod +x "$tmp/bin/"{blocked,nix}
-for tool in brew sudo chsh pnpm defaults launchctl; do ln -s blocked "$tmp/bin/$tool"; done
+# Simulate a preinstalled gh regardless of the runner image. Detection must
+# neither execute it nor try to install another copy.
+for tool in gh brew sudo chsh pnpm defaults launchctl; do ln -s blocked "$tmp/bin/$tool"; done
 
 reject() {
 	if "$@" >"$tmp/error" 2>&1; then
@@ -104,7 +106,7 @@ grep -q 'deploy:nix' "$state-phase"
 rm "$tmp/interrupt"
 ./setup --locked-down --resume --no-confirm >"$tmp/log"
 grep -q "Slack present (externally managed)" "$tmp/log"
-grep -q "githubCli unavailable" "$tmp/log"
+grep -q "githubCli present (external)" "$tmp/log"
 grep -q "Verified Locked-Down Mode" "$tmp/log"
 test ! -e "$state-phase"
 test "$(cat "$local_dir/machine.nix")" = '{ lockedDown = true; }'
@@ -146,6 +148,14 @@ rc=0
 "$state/bin/codex" 2>"$tmp/error" || rc=$?
 test "$rc" = 127
 grep -q "Codex unavailable" "$tmp/error"
+# Only a missing CLI may trigger a fallback. A failed optional build must
+# leave the required generation usable.
+test ! -e "$tmp/codex-attempt"
+"$dot" rebuild >"$tmp/missing"
+grep -q "codex unavailable" "$tmp/missing"
+grep -q "Verified Locked-Down Mode" "$tmp/missing"
+test -x "$state/generation/home-path/bin/nu"
+rm "$tmp/codex-attempt"
 echo '{ codex = false; helix = false; neovim = false; }' >"$local_dir/applications.nix"
 reject ./setup --preset workstation --dry-run
 reject "$dot" groups deploy agents
@@ -176,4 +186,5 @@ rm "$local_dir/applications.nix" "$local_dir/machine.nix"
 reject "$dot" rebuild
 reject ./setup --groups scripts --dry-run
 test ! -e "$tmp/forbidden"
+test ! -e "$tmp/codex-attempt"
 echo 'Locked-Down Mode checks passed'
