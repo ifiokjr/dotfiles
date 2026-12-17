@@ -111,7 +111,10 @@ effort = "xhigh"
 `;
 
 test("checked-in models.toml parses cleanly and obeys policy invariants", async () => {
-	const { config, configPath } = await readModelsConfig(repoDir, "/nonexistent");
+	const { config, configPath } = await readModelsConfig(
+		repoDir,
+		"/nonexistent",
+	);
 
 	expect(configPath).toBe(join(repoDir, MODELS_CONFIG_RELATIVE));
 	expect(config.thresholds.lowPercent).toBe(80);
@@ -129,18 +132,40 @@ test("checked-in models.toml parses cleanly and obeys policy invariants", async 
 		"orchestrate",
 	];
 	for (const tier of expectedTiers) {
-		expect(Boolean(config.tiers[tier] && config.tiers[tier].candidates.length > 0))
+		expect(
+			Boolean(config.tiers[tier] && config.tiers[tier].candidates.length > 0),
+		)
 			.toBe(true);
 	}
 
 	expect(config.tiers.simple.candidates[0].model).toBe("gemini-4-hydrogen");
-	expect(config.tiers.judgment.candidates[0].model).toBe("gemini-4-neon");
-	expect(config.tiers["computer-use"].candidates[0].model).toBe("gpt-6.1-terra");
+	expect(config.tiers.judgment.candidates[0].model).toBe("gpt-6.3-astra");
+	expect(config.tiers.judgment.candidates[0].options.reasoningEffort).toBe(
+		"high",
+	);
+	expect(config.tiers["computer-use"].candidates[0].model).toBe(
+		"gpt-6.1-terra",
+	);
 	expect(config.tiers.implement.candidates[0].model).toBe(
 		"opencode-go/deepseek-v4.1-flash",
 	);
 	expect(config.tiers.implement.candidates[1].provider).toBe("opencode-go-2");
 	expect(config.tiers.design.candidates[0].model).toBe("claude-opus-5-5");
+	expect(
+		config.tiers.design.candidates.some((candidate) =>
+			candidate.model === "gpt-6.3-astra" &&
+			candidate.options.reasoningEffort === "high"
+		),
+	).toBe(true);
+
+	// GPT-6.3 Astra is the affordable current Astra; Fable 5.2 stays out of tiers.
+	expect(config.bans.explicitOnly).not.toContain("gpt-6.3-astra");
+	expect(config.bans.explicitOnly).toContain("claude-fable-5-2");
+	for (const tier of Object.values(config.tiers)) {
+		for (const candidate of tier.candidates) {
+			expect(candidate.model).not.toBe("claude-fable-5-2");
+		}
+	}
 
 	// Reduced GLM 5.3 must not appear as a default candidate in any tier.
 	const reduced = new Set(config.bans.reduced);

@@ -219,13 +219,22 @@ note = "Codex escalation when Terra fails"
 reasoningEffort = "high"
 
 [tiers.judgment]
-description = "Ambiguous scope, architecture, complex second patch, high-intelligence reasoning"
+description = "Extra-intelligence sub-agents: architecture, complex second patches, hard debugging, performance-critical reasoning"
+
+[[tiers.judgment.candidates]]
+provider = "codex"
+model = "gpt-6.3-astra"
+usage_windows = ["primary"]
+note = "Preferred extra-intelligence pick on high: cheap frontier reasoning, native audio/video understanding, design and 3D strength"
+
+[tiers.judgment.candidates.options]
+reasoningEffort = "high"
 
 [[tiers.judgment.candidates]]
 provider = "antigravity"
 model = "gemini-4-neon"
 usage_windows = ["gemini-5h", "gemini-weekly"]
-note = "Hit heavily first: Opus 5.5 peer backed by Google Ultra headroom"
+note = "Performance-work goat and Google Ultra peer; keep xhigh for performance work and deep analysis"
 
 [tiers.judgment.candidates.options]
 thought_level = "xhigh"
@@ -234,7 +243,7 @@ thought_level = "xhigh"
 provider = "opencode"
 model = "zai-coding-plan/glm-5.4"
 usage_windows = ["zai_5h", "zai_weekly"]
-note = "Immediate second opinion behind Neon via the ZAI Coding Plan"
+note = "Second-opinion intelligence behind Astra and Neon via the ZAI Coding Plan"
 
 [tiers.judgment.candidates.options]
 variant = "max"
@@ -243,7 +252,7 @@ variant = "max"
 provider = "claudeAgent"
 model = "claude-opus-5-5"
 usage_windows = ["seven_day"]
-note = "Primary alternative and tie-breaker for subtle craft"
+note = "Pick for ambiguous scope and implicit intent; frontier tie-breaker for subtle craft"
 
 [tiers.judgment.candidates.options]
 effort = "xhigh"
@@ -297,16 +306,25 @@ note = "Third-provider review alternative"
 effort = "high"
 
 [tiers.design]
-description = "Visual and brand work: identity, landing pages, UI/UX, design systems, visual QA"
+description = "Visual, brand and media work: video understanding, logos, video/animation, design, 3D models, identity, UI/UX, visual QA"
 
 [[tiers.design.candidates]]
 provider = "claudeAgent"
 model = "claude-opus-5-5"
 usage_windows = ["seven_day"]
-note = "Primary for visual direction, art direction, and final craft QA"
+note = "Primary for visual direction, art direction, ambiguous visual intent, and final craft QA"
 
 [tiers.design.candidates.options]
 effort = "high"
+
+[[tiers.design.candidates]]
+provider = "codex"
+model = "gpt-6.3-astra"
+usage_windows = ["primary"]
+note = "Preferred for video understanding, logos, video/animation, 3D models, and visual execution on high"
+
+[tiers.design.candidates.options]
+reasoningEffort = "high"
 
 [[tiers.design.candidates]]
 provider = "claudeAgent"
@@ -321,7 +339,7 @@ effort = "high"
 provider = "antigravity"
 model = "gemini-4-neon"
 usage_windows = ["gemini-5h", "gemini-weekly"]
-note = "Fallback only when Claude subscription usage is low or exhausted"
+note = "Fallback only when Claude and Codex usage is low or exhausted"
 
 [tiers.design.candidates.options]
 thought_level = "high"
