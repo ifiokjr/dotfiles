@@ -26,9 +26,7 @@ Standard filesystem, path, TOML parsing, and process APIs come directly from Bun
    compiled binary itself embeds only local TypeScript files and Cliffy, while
    `lib/managed_skills.ts` fetches from `api.github.com`, `codeload.github.com`,
    and `registry.npmjs.org` (with SHA-512 SRI verification on npm tarballs)
-   during the explicit `dot rebuild --update` flow, and `lib/zaiUsage.ts`
-   queries `api.z.ai` for Z.AI coding-plan quota inspection. Everything else is
-   local.
+   during the explicit `dot rebuild --update` flow. Everything else is local.
 
 2. **Integrity pins.** `cli/bun.lock` pins every package (direct and
    transitive) to an exact URL and SHA-512 integrity hash. Tampering with any

@@ -35,7 +35,7 @@ stale_minutes = 60
 [bans]
 models = ["opencode-go/deepseek-v4-pro"]
 explicit_only = ["gpt-6-astra"]
-reduced = ["zai-coding-plan/glm-5.3"]
+reduced = ["example/reduced-model"]
 
 [council]
 description = "Three providers"
@@ -81,9 +81,9 @@ variant = "max"
 
 [[tiers.implement.candidates]]
 provider = "opencode"
-model = "zai-coding-plan/glm-5.3-flash"
+model = "unmetered/example-model"
 usage_windows = []
-note = "ZAI subscription"
+note = "Unmetered external quota"
 
 [tiers.implement.candidates.options]
 variant = "max"
@@ -126,6 +126,7 @@ test("checked-in models.toml parses cleanly and obeys policy invariants", async 
 		"implement",
 		"computer-use",
 		"long-horizon",
+		"performance",
 		"judgment",
 		"review",
 		"design",
@@ -138,7 +139,13 @@ test("checked-in models.toml parses cleanly and obeys policy invariants", async 
 			.toBe(true);
 	}
 
-	expect(config.tiers.simple.candidates[0].model).toBe("gemini-4-hydrogen");
+	expect(config.tiers.simple.candidates[0].model).toBe("gemini-helium");
+	expect(config.tiers.simple.candidates[0].options.thought_level).toBe("medium");
+	expect(config.tiers.performance.candidates[0].provider).toBe("antigravity");
+	expect(config.tiers.performance.candidates[0].model).toBe("gemini-4-neon");
+	expect(config.tiers.performance.candidates[0].options.thought_level).toBe(
+		"xhigh",
+	);
 	expect(config.tiers.judgment.candidates[0].model).toBe("gpt-6.3-astra");
 	expect(config.tiers.judgment.candidates[0].options.reasoningEffort).toBe(
 		"high",
@@ -167,7 +174,32 @@ test("checked-in models.toml parses cleanly and obeys policy invariants", async 
 		}
 	}
 
-	// Reduced GLM 5.3 must not appear as a default candidate in any tier.
+	// OpenCode is a DeepSeek V4.1 Flash-only provider across both instances.
+	const opencodeProviders = new Set(["opencode", "opencode-go-2"]);
+	const allCandidates = [
+		...Object.values(config.tiers).flatMap((tier) => tier.candidates),
+		...config.council.members,
+	];
+	for (const candidate of allCandidates) {
+		if (opencodeProviders.has(candidate.provider)) {
+			expect(candidate.model).toBe("opencode-go/deepseek-v4.1-flash");
+		}
+		// Z.AI is retired: no GLM candidates in any tier or council seat.
+		expect(candidate.model.startsWith("zai-coding-plan/")).toBe(false);
+		expect(candidate.model).not.toContain("glm-5.4");
+		expect(candidate.model).not.toContain("glm-5.3");
+		// Google: Helium medium is the general pick; Neon appears only at xhigh.
+		if (candidate.provider === "antigravity") {
+			if (candidate.model === "gemini-4-neon") {
+				expect(candidate.options.thought_level).toBe("xhigh");
+			} else {
+				expect(candidate.model).toBe("gemini-helium");
+				expect(candidate.options.thought_level).toBe("medium");
+			}
+		}
+	}
+
+	// Reduced models must not appear as default candidates in any tier.
 	const reduced = new Set(config.bans.reduced);
 	for (const tier of Object.values(config.tiers)) {
 		for (const candidate of tier.candidates) {
@@ -480,115 +512,7 @@ test("readProviderUsageSnapshots loads valid JSON files and skips malformed ones
 	}
 });
 
-test("readProviderUsageSnapshots merges usage overlays into existing providers", async () => {
-	const tempDir = await mkdtemp(join(tmpdir(), "usage-merge-"));
-	const t3Dir = join(tempDir, "t3");
-	const usageDir = join(tempDir, "usage");
-
-	try {
-		await mkdir(t3Dir, { recursive: true });
-		await mkdir(usageDir, { recursive: true });
-		await writeFile(
-			join(t3Dir, "opencode.json"),
-			JSON.stringify({
-				instanceId: "opencode",
-				displayName: "OpenCode",
-				enabled: true,
-				status: "ready",
-				checkedAt: "2026-11-19T07:55:00.000Z",
-				usageLimits: {
-					checkedAt: "2026-11-19T07:55:00.000Z",
-					windows: [
-						{
-							id: "go_rolling",
-							label: "Go · Session",
-							kind: "session",
-							usedPercent: 0,
-						},
-						{
-							id: "go_monthly",
-							label: "Go · Monthly",
-							kind: "monthly",
-							usedPercent: 84,
-						},
-					],
-				},
-			}),
-			"utf8",
-		);
-		await writeFile(
-			join(usageDir, "zai-coding-plan.json"),
-			JSON.stringify({
-				instanceId: "opencode",
-				displayName: "Z.AI Coding Plan",
-				enabled: true,
-				status: "ready",
-				checkedAt: "2026-11-19T06:00:00.000Z",
-				usageLimits: {
-					checkedAt: "2026-11-19T06:00:00.000Z",
-					windows: [
-						{
-							id: "go_rolling",
-							label: "Overridden",
-							kind: "session",
-							usedPercent: 12,
-						},
-						{
-							id: "zai_5h",
-							label: "Z.AI · 5-hour",
-							kind: "session",
-							usedPercent: 96,
-						},
-						{
-							id: "zai_weekly",
-							label: "Z.AI · Weekly",
-							kind: "weekly",
-							usedPercent: 4,
-						},
-					],
-				},
-			}),
-			"utf8",
-		);
-		// A provider T3 never reported must not appear just because an overlay exists.
-		await writeFile(
-			join(usageDir, "ghost.json"),
-			JSON.stringify({
-				instanceId: "ghost",
-				enabled: true,
-				status: "ready",
-				usageLimits: { windows: [{ id: "ghost_window", usedPercent: 1 }] },
-			}),
-			"utf8",
-		);
-
-		const snapshots = await readProviderUsageSnapshots(
-			t3Dir,
-			60,
-			NOW,
-			usageDir,
-		);
-		expect(snapshots.has("ghost")).toBe(false);
-
-		const opencode = snapshots.get("opencode");
-		expect(opencode?.displayName).toBe("OpenCode");
-		expect(opencode?.windows.map((window) => window.id)).toEqual([
-			"go_rolling",
-			"go_monthly",
-			"zai_5h",
-			"zai_weekly",
-		]);
-		expect(opencode?.windows[0].effectiveUsedPercent).toBe(12);
-		expect(opencode?.windows[0].label).toBe("Overridden");
-		expect(opencode?.windows[2].effectiveUsedPercent).toBe(96);
-		// The overlay is older than the TTL, so the merged snapshot is stale.
-		expect(opencode?.stale).toBe(true);
-	} finally {
-		await rm(tempDir, { recursive: true, force: true });
-	}
-});
-
-test("evaluateCandidate gates Z.AI candidates on Z.AI quota windows", () => {
+test("evaluateCandidate gates candidates on their configured usage windows", () => {
 	const thresholds = {
 		lowPercent: 80,
 		exhaustedPercent: 95,
@@ -596,9 +520,9 @@ test("evaluateCandidate gates Z.AI candidates on Z.AI quota windows", () => {
 	};
 	const candidate = {
 		provider: "opencode",
-		model: "zai-coding-plan/glm-5.3-flash",
+		model: "example/metered-model",
 		options: {},
-		usageWindows: ["zai_5h", "zai_weekly"],
+		usageWindows: ["plan_5h", "plan_weekly"],
 		note: "",
 	};
 	const snapshot = parseProviderCacheJson(
@@ -612,15 +536,15 @@ test("evaluateCandidate gates Z.AI candidates on Z.AI quota windows", () => {
 				checkedAt: "2026-11-19T07:55:00.000Z",
 				windows: [
 					{
-						id: "zai_5h",
-						label: "Z.AI · 5-hour",
+						id: "plan_5h",
+						label: "Plan · 5-hour",
 						kind: "session",
 						usedPercent: 96,
 						resetsAt: "2026-11-19T20:01:11.999Z",
 					},
 					{
-						id: "zai_weekly",
-						label: "Z.AI · Weekly",
+						id: "plan_weekly",
+						label: "Plan · Weekly",
 						kind: "weekly",
 						usedPercent: 4,
 						resetsAt: "2026-11-25T17:25:30.984Z",
@@ -634,7 +558,7 @@ test("evaluateCandidate gates Z.AI candidates on Z.AI quota windows", () => {
 
 	const exhausted = evaluateCandidate(candidate, snapshot, thresholds);
 	expect(exhausted.health).toBe("exhausted");
-	expect(exhausted.bottleneck?.id).toBe("zai_5h");
+	expect(exhausted.bottleneck?.id).toBe("plan_5h");
 
 	const relaxed = parseProviderCacheJson(
 		"opencode",
@@ -646,8 +570,8 @@ test("evaluateCandidate gates Z.AI candidates on Z.AI quota windows", () => {
 			usageLimits: {
 				checkedAt: "2026-11-19T07:55:00.000Z",
 				windows: [
-					{ id: "zai_5h", label: "Z.AI · 5-hour", usedPercent: 50 },
-					{ id: "zai_weekly", label: "Z.AI · Weekly", usedPercent: 4 },
+					{ id: "plan_5h", label: "Plan · 5-hour", usedPercent: 50 },
+					{ id: "plan_weekly", label: "Plan · Weekly", usedPercent: 4 },
 				],
 			},
 		},
@@ -765,15 +689,15 @@ test("pickModelForTier routes around low/exhausted providers and falls back clea
 	expect(implement.usedLowFallback).toBe(false);
 	expect(implement.evaluations[0].health).toBe("low");
 	expect(implement.evaluations[1].health).toBe("ok");
-	// Empty usage_windows for zai-coding-plan stays ok even though opencode Go is low.
+	// Empty usage_windows for an unmetered model stays ok even though opencode Go is low.
 	expect(implement.evaluations[2].health).toBe("ok");
 
-	// Excluding opencode-go-2 routes implement to unmetered zai-coding-plan/glm-5.3-flash.
+	// Excluding opencode-go-2 routes implement to the unmetered external model.
 	const implementExcluded = pickModelForTier("implement", config, snapshots, [
 		"opencode-go-2",
 	]);
 	expect(implementExcluded.selected?.candidate.model).toBe(
-		"zai-coding-plan/glm-5.3-flash",
+		"unmetered/example-model",
 	);
 
 	// antigravity is exhausted (96% on gemini-5h, ignoring 3p-5h); claudeAgent is low (85%) -> low fallback.
