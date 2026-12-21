@@ -24,9 +24,6 @@ export const LOCAL_MODELS_CONFIG_RELATIVE = ".config/agents/models.local.toml";
 /** Default T3 Code provider caches directory under HOME. */
 export const T3_CACHES_RELATIVE = ".t3/caches";
 
-/** Usage snapshots written by this CLI (`dot models refresh`) under HOME. */
-export const AGENT_USAGE_RELATIVE = ".config/agents/usage";
-
 export interface UsageThresholds {
 	lowPercent: number;
 	exhaustedPercent: number;
@@ -590,20 +587,8 @@ export async function readProviderUsageSnapshots(
 	t3CachesDir: string,
 	staleMinutes = DEFAULT_THRESHOLDS.staleMinutes,
 	now: Date = new Date(),
-	usageDir?: string,
 ): Promise<Map<string, ProviderUsageSnapshot>> {
-	const snapshots = await readSnapshotDirectory(t3CachesDir, staleMinutes, now);
-	if (!usageDir) return snapshots;
-
-	const overlays = await readSnapshotDirectory(usageDir, staleMinutes, now);
-	for (const [instanceId, overlay] of overlays) {
-		const base = snapshots.get(instanceId);
-		// An overlay measures quota for a provider T3 already reports; it must
-		// never make a provider look ready when T3 has no cache for it.
-		if (!base) continue;
-		snapshots.set(instanceId, mergeUsageOverlay(base, overlay));
-	}
-	return snapshots;
+	return await readSnapshotDirectory(t3CachesDir, staleMinutes, now);
 }
 
 async function readSnapshotDirectory(
@@ -637,19 +622,6 @@ async function readSnapshotDirectory(
 	}
 
 	return snapshots;
-}
-
-function mergeUsageOverlay(
-	base: ProviderUsageSnapshot,
-	overlay: ProviderUsageSnapshot,
-): ProviderUsageSnapshot {
-	const windows = new Map(base.windows.map((window) => [window.id, window]));
-	for (const window of overlay.windows) windows.set(window.id, window);
-	return {
-		...base,
-		stale: base.stale || overlay.stale,
-		windows: [...windows.values()],
-	};
 }
 
 /** Evaluate a single model candidate against its provider's live usage snapshot. */
