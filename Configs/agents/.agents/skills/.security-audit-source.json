@@ -1,7 +1,7 @@
 {
 	"repository": "https://github.com/cloudflare/security-audit-skill",
 	"ref": "main",
-	"resolvedSha": "15939b9ecd55c2dcf402c1fb053d370ac94da467",
+	"resolvedSha": "ff8913ca900023b4b50b7d0db54fb9c321d7d29f",
 	"skills": [
 		"security-audit"
 	],
