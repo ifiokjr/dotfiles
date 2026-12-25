@@ -12,7 +12,8 @@ import {
 	writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
 	cacheTargets,
 	cargoCleanAllArgs,
@@ -21,6 +22,7 @@ import {
 	fmtBytes,
 	freeBytes,
 	isSudoRemovablePath,
+	mapWithConcurrency,
 	mbxGcArgs,
 	MIN_SESSION_RETENTION_DAYS,
 	parseDfAvailableKilobytes,
@@ -512,6 +514,195 @@ test("cacheTargets gates macOS entries and dedupes paths", () => {
 		join("C:\\Users\\me\\Library/Developer/Xcode/DerivedData"),
 	);
 	expect(win32.length).toBe(new Set(win32Paths).size);
+});
+
+test("mapWithConcurrency bounds parallel work and preserves order", async () => {
+	let active = 0;
+	let peak = 0;
+	const result = await mapWithConcurrency([1, 2, 3, 4, 5], 2, async (n) => {
+		active++;
+		peak = Math.max(peak, active);
+		await Bun.sleep(5);
+		active--;
+		return n * 2;
+	});
+	expect(result).toEqual([2, 4, 6, 8, 10]);
+	expect(peak).toBe(2);
+});
+
+interface CleanCliResult {
+	code: number;
+	stderr: string;
+	stdout: string;
+}
+
+/**
+ * Run `dot clean` in a temp home with a controlled PATH. The real home is
+ * never passed: HOME, XDG dirs, project roots, and pnpm home all point inside
+ * the temp directory.
+ */
+async function runCleanCli(
+	args: string[],
+	home: string,
+	pathDir: string,
+): Promise<CleanCliResult> {
+	const cliDir = dirname(dirname(fileURLToPath(import.meta.url)));
+	const proc = Bun.spawn([
+		process.execPath,
+		join(cliDir, "cli.ts"),
+		"clean",
+		...args,
+	], {
+		cwd: cliDir,
+		env: {
+			...process.env,
+			HOME: home,
+			XDG_CACHE_HOME: join(home, "cache"),
+			XDG_DATA_HOME: join(home, "data"),
+			DOTFILES_PROJECT_ROOTS: join(home, "projects"),
+			PNPM_HOME: join(home, "pnpm"),
+			PATH: pathDir,
+			NO_COLOR: "1",
+		},
+		stdin: "ignore",
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	const [code, stdout, stderr] = await Promise.all([
+		proc.exited,
+		new Response(proc.stdout).text(),
+		new Response(proc.stderr).text(),
+	]);
+	return { code, stdout, stderr };
+}
+
+test("clean skips a missing rustup and still runs later categories", async () => {
+	const home = await mkdtemp(join(tmpdir(), "clean-cli-rustup-"));
+	const bin = join(home, "bin");
+	const toolchains = join(home, ".rustup/toolchains");
+	const oldToolchain = join(toolchains, "1.75.0-x86_64-unknown-linux-gnu");
+	const stableToolchain = join(toolchains, "stable-x86_64-unknown-linux-gnu");
+	const trashFile = join(home, "data/Trash/files/old.txt");
+	try {
+		await mkdir(bin, { recursive: true });
+		await mkdir(join(oldToolchain, "bin"), { recursive: true });
+		await mkdir(join(stableToolchain, "bin"), { recursive: true });
+		await writeFile(join(oldToolchain, "bin", "rustc"), "old", "utf8");
+		await writeFile(join(stableToolchain, "bin", "rustc"), "stable", "utf8");
+		await mkdir(dirname(trashFile), { recursive: true });
+		await writeFile(trashFile, "delete me", "utf8");
+
+		const result = await runCleanCli(
+			["--apply", "--only", "rustup", "--only", "trash"],
+			home,
+			bin,
+		);
+
+		expect(result.code).toBe(0);
+		expect(result.stdout).toContain(
+			"rustup not found; skipping old Rust toolchain cleanup",
+		);
+		expect(result.stdout).toContain("Trash: emptied");
+		expect(await pathExists(oldToolchain)).toBe(true);
+		expect(await pathExists(trashFile)).toBe(false);
+	} finally {
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
+test("a failing category is reported, later categories run, and exit status is non-zero", async () => {
+	const home = await mkdtemp(join(tmpdir(), "clean-cli-failure-"));
+	const bin = join(home, "bin");
+	const rustup = join(bin, "rustup");
+	const oldToolchain = join(
+		home,
+		".rustup/toolchains/1.75.0-x86_64-unknown-linux-gnu",
+	);
+	const trashFile = join(home, "data/Trash/files/old.txt");
+	try {
+		await mkdir(bin, { recursive: true });
+		// `commandExists("rustup")` succeeds, then the executable vanishes so the
+		// uninstall call throws ENOENT — an unexpected error mid-category.
+		await writeFile(
+			rustup,
+			[
+				"#!/bin/sh",
+				`if [ "$1" = "--version" ]; then`,
+				`  /bin/rm -f "$0"`,
+				`  echo "rustup 1.27.0"`,
+				`  exit 0`,
+				`fi`,
+				`exit 0`,
+				"",
+			].join("\n"),
+			"utf8",
+		);
+		await chmod(rustup, 0o755);
+		await mkdir(join(oldToolchain, "bin"), { recursive: true });
+		await writeFile(join(oldToolchain, "bin", "rustc"), "old", "utf8");
+		await mkdir(dirname(trashFile), { recursive: true });
+		await writeFile(trashFile, "delete me", "utf8");
+
+		const result = await runCleanCli(
+			["--apply", "--only", "rustup", "--only", "trash"],
+			home,
+			bin,
+		);
+
+		expect(result.code).not.toBe(0);
+		expect(result.stderr).toContain("rustup category failed");
+		expect(result.stdout).toContain("Trash: emptied");
+		expect(await pathExists(oldToolchain)).toBe(true);
+		expect(await pathExists(trashFile)).toBe(false);
+	} finally {
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
+test("a tool failure in one category makes exit status non-zero", async () => {
+	const home = await mkdtemp(join(tmpdir(), "clean-cli-tool-failure-"));
+	const bin = join(home, "bin");
+	const rustup = join(bin, "rustup");
+	const oldToolchain = join(
+		home,
+		".rustup/toolchains/1.75.0-x86_64-unknown-linux-gnu",
+	);
+	const trashFile = join(home, "data/Trash/files/old.txt");
+	try {
+		await mkdir(bin, { recursive: true });
+		await writeFile(
+			rustup,
+			[
+				"#!/bin/sh",
+				`if [ "$1" = "--version" ]; then`,
+				`  echo "rustup 1.27.0"`,
+				`  exit 0`,
+				`fi`,
+				`exit 1`,
+				"",
+			].join("\n"),
+			"utf8",
+		);
+		await chmod(rustup, 0o755);
+		await mkdir(join(oldToolchain, "bin"), { recursive: true });
+		await writeFile(join(oldToolchain, "bin", "rustc"), "old", "utf8");
+		await mkdir(dirname(trashFile), { recursive: true });
+		await writeFile(trashFile, "delete me", "utf8");
+
+		const result = await runCleanCli(
+			["--apply", "--only", "rustup", "--only", "trash"],
+			home,
+			bin,
+		);
+
+		expect(result.code).not.toBe(0);
+		expect(result.stderr).toContain("Failed to remove");
+		expect(result.stdout).toContain("Trash: emptied");
+		expect(await pathExists(oldToolchain)).toBe(true);
+		expect(await pathExists(trashFile)).toBe(false);
+	} finally {
+		await rm(home, { recursive: true, force: true });
+	}
 });
 
 test("pnpmGlobalInstallRoots covers the managed and platform layouts", () => {
