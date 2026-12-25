@@ -382,7 +382,10 @@ in
       };
 
       # macOS processes without an absolute XDG_CONFIG_HOME and older mbx versions.
-      "Library/Application Support/mbx/config.toml".text = mbxPolicy;
+      "Library/Application Support/mbx/config.toml" = {
+        force = true; # Replace the plain copy of the old policy when its contents change.
+        text = mbxPolicy;
+      };
 
       ".ssh/config" = {
         force = true;

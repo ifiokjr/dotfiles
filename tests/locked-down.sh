@@ -81,12 +81,14 @@ for system in aarch64-darwin x86_64-linux; do
 		files: let
 			xdg = files.".config/mbx/config.toml";
 			policy = builtins.fromTOML xdg.text;
-			fallback = files."Library/Application Support/mbx/config.toml".text or null;
+			isDarwin = builtins.currentSystem == "aarch64-darwin";
+			fallback = files."Library/Application Support/mbx/config.toml" or null;
 		in
 		assert xdg.force;
+		assert isDarwin -> fallback.force;
 		assert policy.gc.max_total_size == "120GiB";
 		assert policy.scheduler == { tests = true; reserve_cpus = 2; };
-		assert fallback == (if builtins.currentSystem == "aarch64-darwin" then xdg.text else null);
+		assert (if isDarwin then fallback.text == xdg.text else fallback == null);
 		true
 	' >/dev/null
 done
