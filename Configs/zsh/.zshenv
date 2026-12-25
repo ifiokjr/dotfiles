@@ -7,17 +7,28 @@
 [[ -f "$HOME/.cargo/env" ]] && . "$HOME/.cargo/env"
 
 # mr boxington (mbx): every Rust build goes through the shared build cache.
-# Prepended after rustup's env so the shim wins over ~/.cargo/bin for all zsh
-# shells, including the non-interactive ones agents and scripts use. The shim
-# falls back to `mbx` on PATH, and is a no-op where mbx is not installed.
-# The case guard keeps nested shells (agents spawn many) from stacking
-# duplicate entries.
-if [ -x "$HOME/Library/Application Support/mbx/bin/cargo" ]; then
-	case ":$PATH:" in
-	*":$HOME/Library/Application Support/mbx/bin:"*) ;;
-	*) export PATH="$HOME/Library/Application Support/mbx/bin:$PATH" ;;
-	esac
+# Put the shim ahead of rustup's ~/.cargo/bin and the nix profile's cargo for
+# every zsh shell, including the non-interactive ones agents and scripts use.
+# Remove any inherited copy before prepending so a shim that starts later on
+# PATH is promoted and nested shells never accumulate duplicate entries. On
+# macOS the shim lives under Application Support; Linux uses XDG data. The
+# checks are guarded, so a machine without mbx sees no error and no change.
+_mbx_shim=""
+for _mbx_candidate in \
+	"$HOME/Library/Application Support/mbx/bin" \
+	"${XDG_DATA_HOME:-$HOME/.local/share}/mbx/bin" \
+	"$HOME/.local/share/mbx/bin"; do
+	if [ -x "$_mbx_candidate/cargo" ]; then
+		_mbx_shim="$_mbx_candidate"
+		break
+	fi
+done
+if [ -n "$_mbx_shim" ]; then
+	_mbx_path=("$_mbx_shim" ${path:#"$_mbx_shim"})
+	path=("${_mbx_path[@]}")
+	unset _mbx_path
 fi
+unset _mbx_candidate _mbx_shim
 
 # LeptosKit: home-manager creates the shim and owns the Nix package it points
 # at. Promote the shim ahead of rustup's ~/.cargo/bin, where a stale

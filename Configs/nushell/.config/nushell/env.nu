@@ -147,20 +147,36 @@ $env.GC_LOG_FILE = "/dev/null"
 # ---------------------------------------------------------------------------
 # PATH (single consolidation point)
 # ---------------------------------------------------------------------------
-let path_prepend = [
-    # LeptosKit: home-manager's Nix build must win over a stale cargo `lk`.
-    $"($env.HOME)/.local/share/leptoskit/bin"
-    # macOS: the mbx Cargo shim, first so `cargo` always shares mbx's build cache.
+# mbx's Cargo shim is under Application Support on macOS and XDG data on
+# Linux. Only add it when it exists; the final `uniq` removes any inherited
+# copy so a shadowed shim is promoted without duplicating the entry.
+let mbx_shim_candidates = [
     $"($env.HOME)/Library/Application Support/mbx/bin"
-    $"($env.HOME)/.local/bin"
-    $"($env.HOME)/.cargo/bin"
-    $"($env.HOME)/.shorebird/bin"
-    $"($env.XDG_DATA_HOME? | default ($env.HOME | path join '.local/share'))/pnpm-global/node_modules/.bin"
-    ($env.PNPM_HOME | path join "bin")
-    $"($env.HOME)/.local/share/solana/install/active_release/bin"
-    $"($env.HOME)/fvm/default/bin"
-    $"($env.DENO_INSTALL)/bin"
+    $"($env.XDG_DATA_HOME? | default ($env.HOME | path join '.local/share'))/mbx/bin"
+    $"($env.HOME)/.local/share/mbx/bin"
 ]
+
+let mbx_shim = (
+    $mbx_shim_candidates
+    | where {|dir| (($dir | path join "cargo") | path exists)}
+    | get -o 0
+)
+
+let path_prepend = (
+    (if ($mbx_shim | is-not-empty) { [$mbx_shim] } else { [] })
+    | append [
+        # LeptosKit: home-manager's Nix build must win over a stale cargo `lk`.
+        $"($env.HOME)/.local/share/leptoskit/bin"
+        $"($env.HOME)/.local/bin"
+        $"($env.HOME)/.cargo/bin"
+        $"($env.HOME)/.shorebird/bin"
+        $"($env.XDG_DATA_HOME? | default ($env.HOME | path join '.local/share'))/pnpm-global/node_modules/.bin"
+        ($env.PNPM_HOME | path join "bin")
+        $"($env.HOME)/.local/share/solana/install/active_release/bin"
+        $"($env.HOME)/fvm/default/bin"
+        $"($env.DENO_INSTALL)/bin"
+    ]
+)
 
 let path_append = [
     $"($env.ANDROID_HOME)/cmdline-tools/latest/bin"
