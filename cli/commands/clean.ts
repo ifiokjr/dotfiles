@@ -10,10 +10,11 @@
  * `dotfiles worktrees` handles them separately, because deleting a worktree
  * loses uncommitted work rather than something regenerable.
  *
- * It only ever runs when invoked. An hourly scheduler used to call it whenever
- * free space ran low, and wiping ~/.gradle/caches under a live Gradle daemon
- * or ~/.pub-cache out from under globally activated Dart tools broke builds
- * mid-session, so nothing schedules it any more.
+ * It runs when invoked and from scheduled fleet cleanup jobs that call
+ * `dot clean --apply`. Dependency download caches are kept while their
+ * filesystem has ample free space or their tool is running, because wiping
+ * ~/.gradle/caches under a live Gradle daemon or ~/.pub-cache under globally
+ * activated Dart tools breaks builds mid-session.
  */
 
 import { Command } from "@jsr/cliffy__command";
