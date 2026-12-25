@@ -25,6 +25,16 @@ If an idea feels generic, say so; that's part of the job. Push back when somethi
 - Write **idiomatic code** for the environment we're working in. Don't transplant patterns between languages.
 - In **TypeScript**, never use `any`. Types stay strict and explicit.
 
+## Traps that keep catching agents here
+
+Each line comes from a failure that recurred; `evals/` reproduces them. Keep this list short.
+
+- **Start from current code.** In a repo with a remote, run `git fetch` and compare with the remote default branch before reading code to plan or change it. If the checkout is behind, update it (or branch from `origin/<default>`) first; if local work blocks that, say so.
+- **Take the narrow reading of a removal.** "Get rid of the old X" means remove the duplicate or the old name, not what it can do. Before deleting code that does something, check that what replaces it does that too; move across what is missing, or ask.
+- **An auth error is not yet a blocker.** On `ENEEDAUTH`, a 401 or "not logged in", check the repo's `monosecret.toml` and retry through `msr` before asking me to log in or run it myself.
+- **macOS here mixes GNU and BSD tools.** `stat`, `date`, `ls`, `cp` and the other coreutils are GNU (`stat -c '%a %y'`, `date -d`); `sed`, `find`, `grep` and `xargs` are BSD (`sed -i ''`, no `find -printf`).
+- **Write `rm` with literal paths.** Claude Code refuses an `rm` whose path contains a variable, brace or glob, even a guarded one, and drops the whole command. Spell the paths out, or use `find <literal dir> -name '<pattern>' -delete`.
+
 ## Rust builds
 
 Every Rust build on this machine goes through [mr boxington](https://github.com/jdx/mr-boxington) (`mbx`), installed from `ifiokjr/nixpkgs`. It shares compiler output across worktrees and keeps build data on disk under a budget.
