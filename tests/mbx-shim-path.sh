@@ -232,11 +232,126 @@ test_environment_d() {
 	fi
 }
 
+test_claude_hook() {
+	local hook="$REPO_ROOT/Configs/agents/.claude/hooks/mbx-shim-env.sh"
+	local settings="$REPO_ROOT/Configs/agents/.claude/settings.json"
+	local layout base home plain err_file out_file env_file shim_rel shim_dir path
+	local payload_file="$TMP_ROOT/session-start.json"
+
+	printf '%s\n' '{"hook_event_name":"SessionStart","source":"startup"}' >"$payload_file"
+	if [ ! -x "$hook" ]; then
+		fail "Claude SessionStart hook is missing or not executable"
+		return
+	fi
+	if ! grep -q '"SessionStart"' "$settings" || ! grep -q 'hooks/mbx-shim-env.sh' "$settings"; then
+		fail "Claude settings do not wire the mbx SessionStart hook"
+		return
+	fi
+	pass "Claude settings registers the mbx SessionStart hook"
+
+	for layout in linux macos; do
+		base="$TMP_ROOT/claude-hook-$layout"
+		home="$base/home"
+		plain="$base/plain"
+		env_file="$base/env.sh"
+		out_file="$base/stdout"
+		err_file="$base/stderr"
+		make_home "$home"
+		make_plain_cargo "$plain"
+		case "$layout" in
+		linux) shim_rel=".local/share/mbx/bin" ;;
+		macos) shim_rel="Library/Application Support/mbx/bin" ;;
+		esac
+		shim_dir="$home/$shim_rel"
+		make_fake_shim "$shim_dir"
+		# Start with the shim shadowed and duplicated, as Claude's snapshot
+		# can restore when its launch PATH carries the nix profile cargo first.
+		path="$plain:$shim_dir:$shim_dir:/usr/bin:/bin"
+		if env -i HOME="$home" USER=test PATH="$path" CLAUDE_ENV_FILE="$env_file" "$hook" <"$payload_file" >"$out_file" 2>"$err_file"; then
+			if [ -s "$out_file" ] || [ -s "$err_file" ]; then
+				fail "Claude hook ($layout): unexpected output: $(cat "$out_file" "$err_file")"
+			elif [ ! -s "$env_file" ]; then
+				fail "Claude hook ($layout): did not write to CLAUDE_ENV_FILE"
+			elif [ "$(wc -l <"$env_file" | tr -d ' ')" -ne 1 ]; then
+				fail "Claude hook ($layout): wrote more than one line to CLAUDE_ENV_FILE"
+			elif out="$(env -i HOME="$home" USER=test PATH="$path" "$BASH_BIN" --noprofile --norc -c '. "$1"; . "$1"; command -v cargo; printf "%s\n" "$PATH"' _ "$env_file" 2>"$err_file")"; then
+				assert_shadowed "Claude hook bash ($layout)" "$shim_dir" "$out" "$err_file"
+			else
+				fail "Claude hook bash ($layout): shell failed: $(cat "$err_file")"
+			fi
+			if out="$(env -i HOME="$home" USER=test PATH="$plain:/usr/bin:/bin" "$BASH_BIN" --noprofile --norc -c '. "$1"; command -v cargo; printf "%s\n" "$PATH"' _ "$env_file" 2>"$err_file")"; then
+				assert_shadowed "Claude hook bash ($layout, shim absent from PATH)" "$shim_dir" "$out" "$err_file"
+			else
+				fail "Claude hook bash ($layout, shim absent from PATH): shell failed: $(cat "$err_file")"
+			fi
+			if [ -n "$ZSH_BIN" ]; then
+				if out="$(env -i HOME="$home" USER=test PATH="$path" "$ZSH_BIN" -f -c '. "$1"; . "$1"; command -v cargo; printf "%s\n" "$PATH"' _ "$env_file" 2>"$err_file")"; then
+					assert_shadowed "Claude hook zsh ($layout)" "$shim_dir" "$out" "$err_file"
+				else
+					fail "Claude hook zsh ($layout): shell failed: $(cat "$err_file")"
+				fi
+			fi
+		else
+			fail "Claude hook ($layout): exited non-zero: $(cat "$err_file")"
+		fi
+	done
+
+	base="$TMP_ROOT/claude-hook-absent"
+	home="$base/home"
+	plain="$base/plain"
+	env_file="$base/env.sh"
+	out_file="$base/stdout"
+	err_file="$base/stderr"
+	make_home "$home"
+	make_plain_cargo "$plain"
+	: >"$env_file"
+	if env -i HOME="$home" USER=test PATH="$plain:/usr/bin:/bin" CLAUDE_ENV_FILE="$env_file" "$hook" <"$payload_file" >"$out_file" 2>"$err_file"; then
+		if [ -s "$out_file" ] || [ -s "$err_file" ]; then
+			fail "Claude hook absent mbx: unexpected output: $(cat "$out_file" "$err_file")"
+		elif [ -s "$env_file" ]; then
+			fail "Claude hook absent mbx: wrote to CLAUDE_ENV_FILE"
+		else
+			pass "Claude hook is a no-op without mbx"
+		fi
+	else
+		fail "Claude hook absent mbx: exited non-zero: $(cat "$err_file")"
+	fi
+
+	base="$TMP_ROOT/claude-hook-unwritable"
+	home="$base/home"
+	plain="$base/plain"
+	out_file="$base/stdout"
+	err_file="$base/stderr"
+	make_home "$home"
+	make_plain_cargo "$plain"
+	make_fake_shim "$home/.local/share/mbx/bin"
+	if env -i HOME="$home" USER=test PATH="$plain:/usr/bin:/bin" CLAUDE_ENV_FILE="$base/missing/env.sh" "$hook" <"$payload_file" >"$out_file" 2>"$err_file"; then
+		if [ -s "$out_file" ] || [ -s "$err_file" ]; then
+			fail "Claude hook unwritable env file: unexpected output: $(cat "$out_file" "$err_file")"
+		else
+			pass "Claude hook exits zero when CLAUDE_ENV_FILE cannot be written"
+		fi
+	else
+		fail "Claude hook unwritable env file: exited non-zero: $(cat "$err_file")"
+	fi
+
+	if env -i HOME="$home" USER=test PATH="$plain:/usr/bin:/bin" "$hook" <"$payload_file" >"$out_file" 2>"$err_file"; then
+		if [ -s "$out_file" ] || [ -s "$err_file" ]; then
+			fail "Claude hook without CLAUDE_ENV_FILE: unexpected output: $(cat "$out_file" "$err_file")"
+		else
+			pass "Claude hook exits zero without CLAUDE_ENV_FILE"
+		fi
+	else
+		fail "Claude hook without CLAUDE_ENV_FILE: exited non-zero: $(cat "$err_file")"
+	fi
+}
+
 for layout in linux macos; do
 	test_shells shadowed "$layout"
 	test_shells absent "$layout"
 done
 test_environment_d
+test_claude_hook
 
 printf '\nPassed: %d Failed: %d\n' "$PASS_COUNT" "$FAIL_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]

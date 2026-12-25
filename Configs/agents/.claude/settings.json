@@ -20,5 +20,17 @@
     "claude-opus-5-5": {
       "autoCompactWindow": 400000
     }
+  },
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$HOME/.claude/hooks/mbx-shim-env.sh\""
+          }
+        ]
+      }
+    ]
   }
 }
