@@ -287,20 +287,6 @@ export function commandMentionsToken(
 	return pattern.test(command);
 }
 
-function hasSimulatorEnv(command: string, udid: string): boolean {
-	const pattern = new RegExp(
-		`(?:^|\\s)SIMULATOR_UDID=${escapeRegExp(udid)}(?=\\s|$)`,
-		"i",
-	);
-	return pattern.test(command);
-}
-
-function commandReferencesDeviceData(command: string, udid: string): boolean {
-	return command.toLowerCase().includes(
-		`/coresimulator/devices/${udid.toLowerCase()}`,
-	);
-}
-
 /** Simulator runtime/system processes (not external clients). */
 export function isSimulatorInfrastructure(command: string): boolean {
 	return /(?:^|[/\s])launchd_sim(?:\s|$)/.test(command) ||
@@ -310,40 +296,38 @@ export function isSimulatorInfrastructure(command: string): boolean {
 		command.includes("CoreSimulatorService");
 }
 
-function executableToken(command: string): string {
-	return command.trim().split(/\s+/)[0] ?? "";
-}
-
-function isSimulatorAppProcess(command: string, udid: string): boolean {
-	return executableToken(command).toLowerCase().includes(
-		`/coresimulator/devices/${udid.toLowerCase()}/data/containers/bundle/`,
-	);
-}
-
 function isSimulatorAssociatedProcess(
 	command: string,
 	udid: string,
 ): boolean {
-	if (hasSimulatorEnv(command, udid)) return true;
-	if (
-		isSimulatorInfrastructure(command) &&
-		(commandMentionsToken(command, udid) ||
-			commandReferencesDeviceData(command, udid))
-	) {
-		return true;
-	}
-	return isSimulatorAppProcess(command, udid);
+	return commandMentionsToken(command, `SIMULATOR_UDID=${udid}`) ||
+		command.toLowerCase().includes(
+			`/coresimulator/devices/${udid.toLowerCase()}`,
+		) ||
+		(isSimulatorInfrastructure(command) &&
+			commandMentionsToken(command, udid));
 }
 
-function isEmulatorExecutable(command: string): boolean {
-	const first = command.trim().split(/\s+/)[0] ?? "";
-	return /(?:^|\/)qemu-system-[A-Za-z0-9_]+$/.test(first) ||
-		/(?:^|\/)(?:emulator|emulator-headless)$/.test(first);
+/** Claude's passive watcher: `[disclaimer -- xcrun] simctl spawn <UDID> notifyutil … -w`. */
+export function isPassiveSimulatorWatcher(
+	command: string,
+	udid: string,
+): boolean {
+	const tokens = command.trim().split(/\s+/);
+	const i = tokens.findIndex((t) => t === "simctl" || t.endsWith("/simctl"));
+	return i !== -1 &&
+		tokens[i + 1] === "spawn" &&
+		tokens[i + 2]?.toLowerCase() === udid.toLowerCase() &&
+		tokens[i + 3] === "notifyutil" &&
+		tokens.slice(i + 4).includes("-w");
 }
 
 /** Whether a process is the Android emulator/qemu process itself. */
 export function isEmulatorProcess(command: string): boolean {
-	return isEmulatorExecutable(command);
+	const binary = basename(command.trim().split(/\s+/)[0] ?? "");
+	return binary.startsWith("qemu-system-") ||
+		binary === "emulator" ||
+		binary === "emulator-headless";
 }
 
 /** Extract `<name>` from `-avd <name>` / `-avd=<name>` in an emulator arg list. */
@@ -695,13 +679,13 @@ export function planDeviceCleanup(
 			);
 		} else {
 			for (const process of processes) {
-				if (isSimulatorAssociatedProcess(process.command, udid)) {
-					if (isSimulatorAppProcess(process.command, udid)) {
-						clients.push(`app ${processClientLabel(process)}`);
-					}
+				if (isPassiveSimulatorWatcher(process.command, udid)) continue;
+				if (
+					isSimulatorAssociatedProcess(process.command, udid) ||
+					isSimulatorInfrastructure(process.command)
+				) {
 					continue;
 				}
-				if (isSimulatorInfrastructure(process.command)) continue;
 				if (
 					commandMentionsToken(process.command, udid) ||
 					commandMentionsToken(process.command, name)

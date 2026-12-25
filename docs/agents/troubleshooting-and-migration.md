@@ -40,7 +40,7 @@ dot clean --only devices --apply        # shut down only old, idle devices
 dot clean --only devices --device-hours 2
 ```
 
-Only devices older than `--device-hours` (default 6) AND with no live process naming their UDID, AVD name, or port are shut down. In-use or ambiguous devices are kept; missing `xcrun`, `adb`, or `ps` skips or keeps instead of guessing. On macOS every `dot clean` also warns, without acting, when the `fseventsd` resident set exceeds 4 GB; restarting it requires sudo (`sudo killall fseventsd`).
+Only devices older than `--device-hours` (default 6) AND with no live process naming their UDID, AVD name, or port are shut down. Simulator-internal app processes and Claude's passive `simctl spawn <UDID> notifyutil … -w` watcher are not treated as clients; simulator memory is summed across its process tree. In-use or ambiguous devices are kept; missing `xcrun`, `adb`, or `ps` skips or keeps instead of guessing. On macOS every `dot clean` also warns, without acting, when the `fseventsd` resident set exceeds 4 GB; restarting it requires sudo (`sudo killall fseventsd`).
 
 ## Migration Notes
 

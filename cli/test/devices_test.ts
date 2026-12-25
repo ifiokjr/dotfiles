@@ -15,6 +15,7 @@ import {
 	FSEVENTSD_WARN_BYTES,
 	fseventsdBytes,
 	isEmulatorProcess,
+	isPassiveSimulatorWatcher,
 	parseAdbAvdName,
 	parseAdbEmulatorDevices,
 	parseAvdArg,
@@ -89,6 +90,28 @@ function psLine(
 		etime.padStart(9)
 	} ${String(rssKb).padStart(8)} ${command}`;
 }
+
+/** Real macOS `ps -ax -ww -E -o pid=,ppid=,etime=,rss=,command=` lines. */
+const REAL_PS_LINES = {
+	emulator5556:
+		"  704     1 02-13:04:59 304208 /Users/dev/Library/Android/sdk/emulator/qemu/darwin-aarch64/qemu-system-aarch64-headless -avd whelmo-store-16x9 -no-audio -no-window -no-metrics -gpu auto -no-boot-anim -port 5556 -camera-back imagefile:/Users/dev/.cache/serve-emu/camera/emulator-5556-back.png",
+	emulator5572:
+		"51218     1 14:42:41 1399312 /Users/dev/Library/Android/sdk/emulator/qemu/darwin-aarch64/qemu-system-aarch64-headless -avd lk-spoken-34 -port 5572 -no-window -no-audio -no-boot-anim -no-snapshot -no-metrics -memory 4096 -cores 4 -gpu auto",
+	launchdSim:
+		` 9320     1 14:04:56  21568 launchd_sim /Users/dev/Library/Developer/CoreSimulator/Devices/${OLD_SIM}/data/var/run/launchd_bootstrap.plist`,
+	insetsApp:
+		`17970 73426 14:33:29  21504 /Users/dev/Library/Developer/CoreSimulator/Devices/${OLD_SIM}/data/Containers/Bundle/Application/11111111-1111-4111-8111-111111111112/Insets.app/Insets`,
+	app:
+		`59084  9320 13:44:28  66032 /Users/dev/Library/Developer/CoreSimulator/Devices/${OLD_SIM}/data/Containers/Bundle/Application/11111111-1111-4111-8111-111111111113/App.app/App`,
+	disclaimerWatcher:
+		`74329 35770 15:38:29    768 /Applications/Claude.app/Contents/Helpers/disclaimer -- xcrun simctl spawn ${OLD_SIM} notifyutil -v -w com.apple.backboardd.orientation -w com.apple.mobile.SubstantialTransition`,
+	simctlWatcher:
+		`74337 74329 15:38:29   2992 /Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/Resources/bin/simctl spawn ${OLD_SIM} notifyutil -v -w com.apple.backboardd.orientation -w com.apple.mobile.SubstantialTransition`,
+	xcodebuild:
+		`22836  3430 39:23  35024 /Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild test-without-building -project Ears.xcodeproj -scheme Ears -destination id=${OLD_SIM} -derivedDataPath /private/tmp/scratch/dd`,
+	earsRunner:
+		`23518 73426 39:20 100640 /Users/dev/Library/Developer/CoreSimulator/Devices/${OLD_SIM}/data/Containers/Bundle/Application/11111111-1111-4111-8111-111111111114/Ears-Runner.app/Ears-Runner`,
+};
 
 const simulatorProcess = (
 	pid: number,
@@ -421,11 +444,15 @@ test("parseAdbEmulatorDevices keeps only emulator transports", () => {
 });
 
 test("parseAvdArg and isEmulatorProcess recognize emulator commands", () => {
-	const qemu =
-		"/Users/me/Library/Android/sdk/emulator/qemu/darwin-aarch64/qemu-system-aarch64 -avd Pixel_9_API_35 -port 5554";
-	expect(parseAvdArg(qemu)).toBe("Pixel_9_API_35");
+	const command5556 = parsePsOutput(REAL_PS_LINES.emulator5556)[0]?.command ??
+		"";
+	const command5572 = parsePsOutput(REAL_PS_LINES.emulator5572)[0]?.command ??
+		"";
+	expect(parseAvdArg(command5556)).toBe("whelmo-store-16x9");
+	expect(parseAvdArg(command5572)).toBe("lk-spoken-34");
 	expect(parseAvdArg(`emulator -avd="Pixel 9"`)).toBe("Pixel 9");
-	expect(isEmulatorProcess(qemu)).toBe(true);
+	expect(isEmulatorProcess(command5556)).toBe(true);
+	expect(isEmulatorProcess(command5572)).toBe(true);
 	expect(isEmulatorProcess("/Users/me/android/emulator/emulator -avd Foo"))
 		.toBe(true);
 	expect(isEmulatorProcess("adb -s emulator-5554 shell")).toBe(false);
@@ -662,10 +689,180 @@ test("planDeviceCleanup handles simulator apps, fallback age, AVD derivation, an
 		selfPid: 999,
 	});
 	expect(decision[0]?.ageSeconds).toBe(4 * 86400);
-	expect(decision[0]?.eligible).toBe(false);
-	expect(decision[0]?.keepReasons.join(" ")).toContain("app");
+	expect(decision[0]?.memoryBytes).toBe(1_500_000);
+	expect(decision[0]?.eligible).toBe(true);
+	expect(decision[0]?.liveClients).toEqual([]);
 	expect(decision[1]?.name).toBe("Pixel_9_API_35");
 	expect(decision[1]?.eligible).toBe(true);
+});
+
+test("real macOS ps lines: old idle emulators are eligible with age and memory", () => {
+	const processes = parsePsOutput(
+		[REAL_PS_LINES.emulator5556, REAL_PS_LINES.emulator5572, ""].join("\n"),
+	);
+	const decisions = planDeviceCleanup({
+		simulators: [],
+		emulators: [
+			{ serial: "emulator-5556", port: 5556, state: "device", avdName: null },
+			{ serial: "emulator-5572", port: 5572, state: "device", avdName: null },
+		],
+		processes,
+		thresholdHours: DEFAULT_DEVICE_IDLE_HOURS,
+		nowMs: NOW,
+	});
+	expect(decisions.map((device) => device.eligible)).toEqual([true, true]);
+	expect(decisions[0]).toMatchObject({
+		name: "whelmo-store-16x9",
+		ageSeconds: parseElapsedSeconds("02-13:04:59"),
+		memoryBytes: 304_208 * 1024,
+		liveClients: [],
+		keepReasons: [],
+	});
+	expect(decisions[1]).toMatchObject({
+		name: "lk-spoken-34",
+		ageSeconds: parseElapsedSeconds("14:42:41"),
+		memoryBytes: 1_399_312 * 1024,
+		liveClients: [],
+		keepReasons: [],
+	});
+});
+
+test("real macOS ps lines: old simulator with only apps and notifyutil watcher is eligible", () => {
+	const processes = parsePsOutput(
+		[
+			REAL_PS_LINES.launchdSim,
+			REAL_PS_LINES.insetsApp,
+			REAL_PS_LINES.app,
+			REAL_PS_LINES.disclaimerWatcher,
+			REAL_PS_LINES.simctlWatcher,
+			"",
+		].join("\n"),
+	);
+	const [decision] = planDeviceCleanup({
+		simulators: [{
+			udid: OLD_SIM,
+			name: "iPhone 16 Pro",
+			lastBootedAtMs: Date.parse("2026-12-21T00:00:00.000Z"),
+		}],
+		emulators: [],
+		processes,
+		thresholdHours: DEFAULT_DEVICE_IDLE_HOURS,
+		nowMs: NOW,
+	});
+	expect(decision?.eligible).toBe(true);
+	expect(decision?.liveClients).toEqual([]);
+	expect(decision?.keepReasons).toEqual([]);
+	expect(decision?.memoryBytes).toBe((21_568 + 21_504 + 66_032) * 1024);
+	expect(formatDeviceAge(decision?.ageSeconds ?? 0)).toBe("4d 12h");
+});
+
+test("real macOS ps lines: xcodebuild keeps the simulator", () => {
+	const processes = parsePsOutput(
+		[
+			REAL_PS_LINES.launchdSim,
+			REAL_PS_LINES.insetsApp,
+			REAL_PS_LINES.app,
+			REAL_PS_LINES.xcodebuild,
+			REAL_PS_LINES.earsRunner,
+			"",
+		].join("\n"),
+	);
+	const [decision] = planDeviceCleanup({
+		simulators: [{
+			udid: OLD_SIM,
+			name: "iPhone 16 Pro",
+			lastBootedAtMs: Date.parse("2026-12-21T00:00:00.000Z"),
+		}],
+		emulators: [],
+		processes,
+		thresholdHours: DEFAULT_DEVICE_IDLE_HOURS,
+		nowMs: NOW,
+	});
+	expect(decision?.eligible).toBe(false);
+	expect(decision?.liveClients).toEqual(["xcodebuild (pid 22836)"]);
+	expect(decision?.keepReasons).toEqual(["in use by xcodebuild (pid 22836)"]);
+});
+
+test("real macOS ps lines: adb logcat keeps its emulator", () => {
+	const processes = parsePsOutput(
+		[
+			REAL_PS_LINES.emulator5556,
+			REAL_PS_LINES.emulator5572,
+			psLine(900, 1, "10:00", 20_000, "adb -s emulator-5556 logcat -v time"),
+			"",
+		].join("\n"),
+	);
+	const decisions = planDeviceCleanup({
+		simulators: [],
+		emulators: [
+			{
+				serial: "emulator-5556",
+				port: 5556,
+				state: "device",
+				avdName: "whelmo-store-16x9",
+			},
+			{
+				serial: "emulator-5572",
+				port: 5572,
+				state: "device",
+				avdName: "lk-spoken-34",
+			},
+		],
+		processes,
+		thresholdHours: DEFAULT_DEVICE_IDLE_HOURS,
+		nowMs: NOW,
+	});
+	expect(decisions[0]?.eligible).toBe(false);
+	expect(decisions[0]?.liveClients).toEqual(["adb (pid 900)"]);
+	expect(decisions[0]?.keepReasons).toEqual(["in use by adb (pid 900)"]);
+	expect(decisions[1]?.eligible).toBe(true);
+});
+
+test("only the passive notifyutil -w watcher form is ignored", () => {
+	expect(isPassiveSimulatorWatcher(REAL_PS_LINES.disclaimerWatcher, OLD_SIM))
+		.toBe(true);
+	expect(isPassiveSimulatorWatcher(REAL_PS_LINES.simctlWatcher, OLD_SIM))
+		.toBe(true);
+	expect(
+		isPassiveSimulatorWatcher(
+			`xcrun simctl spawn ${OLD_SIM} notifyutil -p com.example.active`,
+			OLD_SIM,
+		),
+	).toBe(false);
+	expect(
+		isPassiveSimulatorWatcher(
+			`xcrun simctl spawn ${OLD_SIM} launchctl list`,
+			OLD_SIM,
+		),
+	).toBe(false);
+
+	const processes = parsePsOutput(
+		[
+			REAL_PS_LINES.launchdSim,
+			REAL_PS_LINES.app,
+			psLine(
+				901,
+				1,
+				"01:00",
+				1_000,
+				`xcrun simctl spawn ${OLD_SIM} notifyutil -p com.example.active`,
+			),
+			"",
+		].join("\n"),
+	);
+	const [decision] = planDeviceCleanup({
+		simulators: [{
+			udid: OLD_SIM,
+			name: "iPhone 16 Pro",
+			lastBootedAtMs: Date.parse("2026-12-21T00:00:00.000Z"),
+		}],
+		emulators: [],
+		processes,
+		thresholdHours: DEFAULT_DEVICE_IDLE_HOURS,
+		nowMs: NOW,
+	});
+	expect(decision?.eligible).toBe(false);
+	expect(decision?.keepReasons.join(" ")).toContain("in use by");
 });
 
 test("fseventsd helpers warn only above 4 GiB without acting", () => {
