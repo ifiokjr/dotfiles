@@ -26,7 +26,7 @@ import {
 	statfs,
 	unlink,
 } from "node:fs/promises";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
 	commandExists,
 	printError,
@@ -65,21 +65,30 @@ export const MIN_SESSION_RETENTION_DAYS = 183;
 const SESSION_WORKTREE_RETENTION_DAYS = 30;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
+/** Keep dependency download caches while at least this fraction of their filesystem is free. */
+export const CACHE_AMPLE_FREE_SPACE_RATIO = 0.25;
+
 interface CleanOptions {
 	apply?: boolean;
 	days?: number;
 	only?: string[];
+	/** Delete dependency caches even when free space is ample. */
+	allCaches?: boolean;
 	/** Keep cargo target dirs of projects compiled within the last N days. */
 	cargoKeepDays?: number;
 	/** Keep build artifacts of projects whose source changed in the last N days. */
 	projectsKeepDays?: number;
 }
 
-interface Target {
+export interface Target {
 	label: string;
 	path: string;
 	/** Estimate the size from one sample dir instead of walking every file. */
 	estimate?: boolean;
+	/** Dependency download cache: kept when space is ample or its tool is running. */
+	dependencyCache?: boolean;
+	/** Process names that mean this cache's tool is active. */
+	toolProcesses?: string[];
 }
 
 export function fmtBytes(bytes: number): string {
@@ -141,6 +150,122 @@ export async function freeBytes(
 		// `df` is not installed; statfs was already unavailable.
 		return null;
 	}
+}
+
+/** Free fraction (0–1) of the filesystem holding `path`, read with `statfs`. */
+export async function filesystemFreeRatio(path: string): Promise<number | null> {
+	try {
+		const stats = await statfs(path);
+		const total = stats.blocks * stats.bsize;
+		const available = stats.bavail * stats.bsize;
+		if (
+			!Number.isFinite(total) || !Number.isFinite(available) || total <= 0 ||
+			available < 0
+		) {
+			return null;
+		}
+		return available / total;
+	} catch {
+		// Unreadable filesystem: callers fall back to reclaiming the cache.
+		return null;
+	}
+}
+
+/**
+ * Lower-cased process names currently running, or null when the process list
+ * cannot be read. POSIX uses `ps -A -o comm=`; Windows uses `tasklist`.
+ */
+export async function runningProcessNames(
+	platform: NodeJS.Platform = process.platform,
+): Promise<string[] | null> {
+	const command = platform === "win32"
+		? ["tasklist", "/FO", "CSV", "/NH"]
+		: ["ps", "-A", "-o", "comm="];
+	try {
+		const { success, stdout } = await runCommand(command, {
+			stdout: "piped",
+			stderr: "null",
+		});
+		if (!success || !stdout) return null;
+		const names: string[] = [];
+		if (platform === "win32") {
+			for (const line of stdout.split(/\r?\n/)) {
+				const match = /^"([^"]+)"/.exec(line.trim());
+				if (match) {
+					names.push(
+						basename(match[1]).replace(/\.exe$/i, "").toLowerCase(),
+					);
+				}
+			}
+		} else {
+			for (const line of stdout.split("\n")) {
+				const raw = line.trim();
+				if (!raw) continue;
+				const name = raw.split(/[\\/]/).pop() ?? raw;
+				names.push(name.toLowerCase());
+			}
+		}
+		return names.length > 0 ? names : null;
+	} catch {
+		// `ps`/`tasklist` unavailable: callers keep caches rather than guess.
+		return null;
+	}
+}
+
+export type DependencyCacheKeepReason =
+	| "ample-free-space"
+	| "tool-running"
+	| "processes-unavailable";
+
+export type DependencyCacheDecision =
+	| { keep: false }
+	| {
+		keep: true;
+		reason: DependencyCacheKeepReason;
+		/** Running process that matched, when reason is tool-running. */
+		process?: string;
+	};
+
+export interface DependencyCacheInput {
+	/** Free fraction (0–1) of the cache's filesystem, or null when unreadable. */
+	freeRatio: number | null;
+	/** Running process names, or null when the process list is unavailable. */
+	runningProcesses: readonly string[] | null;
+	/** Process names that mean this cache's tool is active. */
+	toolProcesses: readonly string[];
+	/** Skip the free-space check (--all-caches); never skips the in-use check. */
+	allCaches?: boolean;
+}
+
+/**
+ * Decide whether a dependency download cache must be kept. Unlistable
+ * processes always keep the cache; a running tool always keeps it even with
+ * --all-caches; ample free space keeps it unless --all-caches is set.
+ */
+export function decideDependencyCache(
+	input: DependencyCacheInput,
+): DependencyCacheDecision {
+	if (input.runningProcesses === null) {
+		return { keep: true, reason: "processes-unavailable" };
+	}
+	const running = new Set(
+		input.runningProcesses.map((name) => name.toLowerCase()),
+	);
+	const active = input.toolProcesses.find((tool) =>
+		running.has(tool.toLowerCase())
+	);
+	if (active) {
+		return { keep: true, reason: "tool-running", process: active };
+	}
+	if (
+		!input.allCaches &&
+		input.freeRatio !== null &&
+		Number.isFinite(input.freeRatio) &&
+		input.freeRatio >= CACHE_AMPLE_FREE_SPACE_RATIO
+	) {
+		return { keep: true, reason: "ample-free-space" };
+	}
+	return { keep: false };
 }
 
 /**
@@ -432,17 +557,52 @@ export function cacheTargets(
 	}
 
 	targets.push(
-		{ label: "npm cache", path: join(home, ".npm/_cacache") },
-		{ label: "cargo registry", path: join(home, ".cargo/registry") },
-		{ label: "uv cache", path: join(cache, "uv") },
-		{ label: "deno cache", path: join(cache, "deno") },
-		{ label: "gradle caches", path: join(home, ".gradle/caches") },
-		{ label: "flutter pub cache", path: join(home, ".pub-cache") },
+		{
+			label: "npm cache",
+			path: join(home, ".npm/_cacache"),
+			dependencyCache: true,
+			toolProcesses: ["npm", "npx", "yarn"],
+		},
+		{
+			label: "cargo registry",
+			path: join(home, ".cargo/registry"),
+			dependencyCache: true,
+			toolProcesses: ["cargo", "rustc"],
+		},
+		{
+			label: "uv cache",
+			path: join(cache, "uv"),
+			dependencyCache: true,
+			toolProcesses: ["uv", "uvx"],
+		},
+		{
+			label: "deno cache",
+			path: join(cache, "deno"),
+			dependencyCache: true,
+			toolProcesses: ["deno"],
+		},
+		{
+			label: "gradle caches",
+			path: join(home, ".gradle/caches"),
+			dependencyCache: true,
+			toolProcesses: ["gradle", "java"],
+		},
+		{
+			label: "flutter pub cache",
+			path: join(home, ".pub-cache"),
+			dependencyCache: true,
+			toolProcesses: ["dart", "flutter"],
+		},
 		{ label: "dart analysis cache", path: join(home, ".dartServer") },
 		{ label: "puppeteer browsers", path: join(cache, "puppeteer") },
 		{ label: "Playwright browsers", path: join(cache, "ms-playwright") },
 		{ label: "Solana build cache", path: join(cache, "solana") },
-		{ label: "Nix fetch cache", path: join(cache, "nix") },
+		{
+			label: "Nix fetch cache",
+			path: join(cache, "nix"),
+			dependencyCache: true,
+			toolProcesses: ["nix", "devenv"],
+		},
 		{ label: "gh clone cache", path: join(cache, "gh") },
 		{ label: "Codex runtimes cache", path: join(cache, "codex-runtimes") },
 	);
@@ -453,6 +613,8 @@ export function cacheTargets(
 		targets.push({
 			label: "npm cache (Windows)",
 			path: join(localAppData, "npm-cache"),
+			dependencyCache: true,
+			toolProcesses: ["npm", "npx", "yarn"],
 		});
 	}
 
@@ -547,8 +709,18 @@ async function cleanSessions(
 	return freed;
 }
 
-async function cleanCaches(apply: boolean): Promise<number> {
+async function cleanCaches(
+	apply: boolean,
+	allCaches = false,
+): Promise<number> {
 	let freed = 0;
+	let runningProcesses: string[] | null | undefined;
+	const getRunningProcesses = async () => {
+		if (runningProcesses === undefined) {
+			runningProcesses = await runningProcessNames();
+		}
+		return runningProcesses;
+	};
 
 	const clonesDir = await chromeCloneDir();
 	if (clonesDir) {
@@ -583,6 +755,27 @@ async function cleanCaches(apply: boolean): Promise<number> {
 	for (const target of cacheTargets()) {
 		const bytes = await duBytes(target.path);
 		if (bytes === null || bytes === 0) continue;
+		if (target.dependencyCache) {
+			const freeRatio = await filesystemFreeRatio(target.path);
+			const decision = decideDependencyCache({
+				freeRatio,
+				runningProcesses: await getRunningProcesses(),
+				toolProcesses: target.toolProcesses ?? [],
+				allCaches,
+			});
+			if (decision.keep) {
+				const threshold = Math.round(CACHE_AMPLE_FREE_SPACE_RATIO * 100);
+				const reason = decision.reason === "tool-running"
+					? `${decision.process} is running`
+					: decision.reason === "ample-free-space"
+					? `filesystem has ${
+						Math.round((freeRatio ?? 0) * 100)
+					}% free (threshold ${threshold}%)`
+					: "process list unavailable; cannot confirm the tool is idle";
+				printInfo(`${target.label}: kept ${fmtBytes(bytes)} — ${reason}`);
+				continue;
+			}
+		}
 		if (apply) {
 			try {
 				const privileged = await removeCachePath(target.path);
@@ -1206,6 +1399,10 @@ export const cleanCommand = new Command()
 		{ collect: true },
 	)
 	.option(
+		"--all-caches",
+		"Delete dependency download caches even when free space is ample (still keeps caches whose tool is running)",
+	)
+	.option(
 		"--cargo-keep-days <days:number>",
 		"Keep cargo target dirs of projects built within the last N days (0 = clean all)",
 	)
@@ -1243,7 +1440,7 @@ export const cleanCommand = new Command()
 		}
 		if (wants("caches")) {
 			printInfo("Regenerable caches:");
-			freed += await cleanCaches(apply);
+			freed += await cleanCaches(apply, options.allCaches ?? false);
 		}
 		if (wants("cargo")) {
 			freed += await cleanCargoTargets(apply, cargoKeepDays);

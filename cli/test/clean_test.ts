@@ -14,10 +14,13 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+	CACHE_AMPLE_FREE_SPACE_RATIO,
 	cacheTargets,
 	cargoCleanAllArgs,
 	collectOldFiles,
 	DEFAULT_SESSION_RETENTION_DAYS,
+	decideDependencyCache,
+	filesystemFreeRatio,
 	fmtBytes,
 	freeBytes,
 	isSudoRemovablePath,
@@ -79,6 +82,106 @@ test("freeBytes reads available space through statfs", async () => {
 
 test("freeBytes returns null when statfs and df both fail", async () => {
 	expect(await freeBytes(join(tmpdir(), "dot-clean-no-such-path"))).toBeNull();
+});
+
+test("filesystemFreeRatio reads a directory's filesystem and returns null when unreadable", async () => {
+	const ratio = await filesystemFreeRatio(tmpdir());
+	expect(ratio).not.toBeNull();
+	expect(ratio ?? -1).toBeGreaterThanOrEqual(0);
+	expect(ratio ?? 2).toBeLessThanOrEqual(1);
+	expect(await filesystemFreeRatio(join(tmpdir(), "dot-clean-no-such-path")))
+		.toBeNull();
+});
+
+test("decideDependencyCache keeps caches with ample free space", () => {
+	expect(
+		decideDependencyCache({
+			freeRatio: CACHE_AMPLE_FREE_SPACE_RATIO,
+			runningProcesses: [],
+			toolProcesses: ["nix", "devenv"],
+		}),
+	).toEqual({ keep: true, reason: "ample-free-space" });
+	expect(
+		decideDependencyCache({
+			freeRatio: 0.9,
+			runningProcesses: ["bash"],
+			toolProcesses: ["nix", "devenv"],
+		}),
+	).toEqual({ keep: true, reason: "ample-free-space" });
+});
+
+test("decideDependencyCache reclaims idle caches at low free space", () => {
+	expect(
+		decideDependencyCache({
+			freeRatio: CACHE_AMPLE_FREE_SPACE_RATIO - 0.01,
+			runningProcesses: ["bash"],
+			toolProcesses: ["nix", "devenv"],
+		}),
+	).toEqual({ keep: false });
+});
+
+test("decideDependencyCache keeps a running tool at low free space", () => {
+	expect(
+		decideDependencyCache({
+			freeRatio: 0.05,
+			runningProcesses: ["NIX", "devenv"],
+			toolProcesses: ["nix", "devenv"],
+		}),
+	).toEqual({ keep: true, reason: "tool-running", process: "nix" });
+});
+
+test("decideDependencyCache --all-caches skips only the ample-space check", () => {
+	expect(
+		decideDependencyCache({
+			freeRatio: 0.9,
+			runningProcesses: ["bash"],
+			toolProcesses: ["nix", "devenv"],
+			allCaches: true,
+		}),
+	).toEqual({ keep: false });
+	expect(
+		decideDependencyCache({
+			freeRatio: 0.05,
+			runningProcesses: ["devenv"],
+			toolProcesses: ["nix", "devenv"],
+			allCaches: true,
+		}),
+	).toEqual({ keep: true, reason: "tool-running", process: "devenv" });
+});
+
+test("decideDependencyCache falls back to reclaiming when free space is unreadable", () => {
+	expect(
+		decideDependencyCache({
+			freeRatio: null,
+			runningProcesses: ["bash"],
+			toolProcesses: ["nix", "devenv"],
+		}),
+	).toEqual({ keep: false });
+	expect(
+		decideDependencyCache({
+			freeRatio: null,
+			runningProcesses: ["nix"],
+			toolProcesses: ["nix", "devenv"],
+		}),
+	).toEqual({ keep: true, reason: "tool-running", process: "nix" });
+});
+
+test("decideDependencyCache keeps caches when processes cannot be listed", () => {
+	expect(
+		decideDependencyCache({
+			freeRatio: 0.05,
+			runningProcesses: null,
+			toolProcesses: ["nix", "devenv"],
+		}),
+	).toEqual({ keep: true, reason: "processes-unavailable" });
+	expect(
+		decideDependencyCache({
+			freeRatio: 0.9,
+			runningProcesses: null,
+			toolProcesses: ["nix", "devenv"],
+			allCaches: true,
+		}),
+	).toEqual({ keep: true, reason: "processes-unavailable" });
 });
 
 test("cacheHome and dataHome follow XDG then platform defaults", () => {
@@ -471,6 +574,36 @@ test("trashRoots follows each platform's trash layout", () => {
 	).toEqual([join("/data", "Trash/files"), join("/home/me", ".Trash")]);
 	// The Recycle Bin is not a plain directory, so Windows empties nothing.
 	expect(trashRoots("C:\\Users\\me", {}, "win32")).toEqual([]);
+});
+
+test("cacheTargets marks dependency download caches with their tool processes", () => {
+	const targets = cacheTargets(
+		"/home/me",
+		{ XDG_CACHE_HOME: "/cache" },
+		"linux",
+	);
+	const marked = targets.filter((target) => target.dependencyCache);
+	expect(marked.map((target) => target.label)).toEqual([
+		"npm cache",
+		"cargo registry",
+		"uv cache",
+		"deno cache",
+		"gradle caches",
+		"flutter pub cache",
+		"Nix fetch cache",
+	]);
+	expect(
+		marked.find((target) => target.label === "Nix fetch cache")
+			?.toolProcesses,
+	).toEqual(["nix", "devenv"]);
+	expect(
+		marked.find((target) => target.label === "cargo registry")
+			?.toolProcesses,
+	).toEqual(["cargo", "rustc"]);
+	expect(
+		targets.find((target) => target.label === "dart analysis cache")
+			?.dependencyCache,
+	).toBeUndefined();
 });
 
 test("cacheTargets gates macOS entries and dedupes paths", () => {
