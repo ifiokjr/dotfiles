@@ -26,6 +26,7 @@ import {
 	isSudoRemovablePath,
 	mbxGcArgs,
 	MIN_SESSION_RETENTION_DAYS,
+	normalizeProcessName,
 	parseDfAvailableKilobytes,
 	parseMbxGcReport,
 	parsePnpmStoreDir,
@@ -120,6 +121,20 @@ test("decideDependencyCache reclaims idle caches at low free space", () => {
 	).toEqual({ keep: false });
 });
 
+test("normalizeProcessName normalizes observed process names", () => {
+	expect(normalizeProcessName("/nix/store/abc/bin/.devenv-wrapped")).toBe(
+		"devenv",
+	);
+	expect(normalizeProcessName("C:\\Users\\me\\AppData\\Local\\npm.exe"))
+		.toBe("npm");
+	expect(normalizeProcessName("dart:fvm")).toBe("dart");
+	expect(normalizeProcessName("dart:dartdev_ao")).toBe("dart");
+	expect(normalizeProcessName("npm view npm ve")).toBe("npm");
+	// Linux truncates `comm` to 15 characters, cutting off `-wrapped`.
+	expect(normalizeProcessName("nix-build-wrapp")).toBe("nix-build");
+	expect(normalizeProcessName("cargo-clippy-wr")).toBe("cargo-clippy");
+});
+
 test("decideDependencyCache keeps a running tool at low free space", () => {
 	expect(
 		decideDependencyCache({
@@ -128,6 +143,93 @@ test("decideDependencyCache keeps a running tool at low free space", () => {
 			toolProcesses: ["nix", "devenv"],
 		}),
 	).toEqual({ keep: true, reason: "tool-running", process: "nix" });
+});
+
+test("decideDependencyCache matches renamed Dart, Nix, and cargo processes", () => {
+	for (const name of ["dart:fvm", "dart:dartdev_ao"]) {
+		expect(
+			decideDependencyCache({
+				freeRatio: 0.05,
+				runningProcesses: [name],
+				toolProcesses: ["dart", "flutter"],
+			}),
+		).toEqual({ keep: true, reason: "tool-running", process: "dart" });
+	}
+	const nixTools = ["nix", "devenv", "nix-*"];
+	const nixExclude = ["nix-daemon", "determinate-nix*"];
+	for (const name of [".devenv-wrapped", "nix-build", "nix-shell"]) {
+		const expected = normalizeProcessName(name);
+		expect(
+			decideDependencyCache({
+				freeRatio: 0.05,
+				runningProcesses: [name],
+				toolProcesses: nixTools,
+				excludeProcesses: nixExclude,
+			}),
+		).toEqual({ keep: true, reason: "tool-running", process: expected });
+	}
+	const cargoTools = [
+		"cargo",
+		"rustc",
+		"clippy-driver",
+		"rustdoc",
+		"mbx",
+		"mbx-rustc",
+		"cargo-*",
+	];
+	for (
+		const name of [
+			"clippy-driver",
+			"cargo-clippy",
+			"cargo-nextest",
+			"mbx",
+			"mbx-rustc",
+		]
+	) {
+		expect(
+			decideDependencyCache({
+				freeRatio: 0.05,
+				runningProcesses: [name],
+				toolProcesses: cargoTools,
+			}),
+		).toEqual({ keep: true, reason: "tool-running", process: name });
+	}
+	expect(
+		decideDependencyCache({
+			freeRatio: 0.05,
+			runningProcesses: ["npm view npm ve"],
+			toolProcesses: ["npm", "npx", "yarn"],
+		}),
+	).toEqual({ keep: true, reason: "tool-running", process: "npm" });
+});
+
+test("decideDependencyCache does not treat nix-daemon alone as cache use", () => {
+	const nixTools = ["nix", "devenv", "nix-*"];
+	const nixExclude = ["nix-daemon", "determinate-nix*"];
+	expect(
+		decideDependencyCache({
+			freeRatio: 0.05,
+			runningProcesses: ["nix-daemon"],
+			toolProcesses: nixTools,
+			excludeProcesses: nixExclude,
+		}),
+	).toEqual({ keep: false });
+	expect(
+		decideDependencyCache({
+			freeRatio: 0.05,
+			runningProcesses: ["determinate-nix"],
+			toolProcesses: nixTools,
+			excludeProcesses: nixExclude,
+		}),
+	).toEqual({ keep: false });
+	expect(
+		decideDependencyCache({
+			freeRatio: 0.9,
+			runningProcesses: ["nix-daemon"],
+			toolProcesses: nixTools,
+			excludeProcesses: nixExclude,
+		}),
+	).toEqual({ keep: true, reason: "ample-free-space" });
 });
 
 test("decideDependencyCache --all-caches skips only the ample-space check", () => {
@@ -595,11 +697,23 @@ test("cacheTargets marks dependency download caches with their tool processes", 
 	expect(
 		marked.find((target) => target.label === "Nix fetch cache")
 			?.toolProcesses,
-	).toEqual(["nix", "devenv"]);
+	).toEqual(["nix", "devenv", "nix-*"]);
+	expect(
+		marked.find((target) => target.label === "Nix fetch cache")
+			?.excludeProcesses,
+	).toEqual(["nix-daemon", "determinate-nix*"]);
 	expect(
 		marked.find((target) => target.label === "cargo registry")
 			?.toolProcesses,
-	).toEqual(["cargo", "rustc"]);
+	).toEqual([
+		"cargo",
+		"rustc",
+		"clippy-driver",
+		"rustdoc",
+		"mbx",
+		"mbx-rustc",
+		"cargo-*",
+	]);
 	expect(
 		targets.find((target) => target.label === "dart analysis cache")
 			?.dependencyCache,

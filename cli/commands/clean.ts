@@ -87,8 +87,10 @@ export interface Target {
 	estimate?: boolean;
 	/** Dependency download cache: kept when space is ample or its tool is running. */
 	dependencyCache?: boolean;
-	/** Process names that mean this cache's tool is active. */
+	/** Process name patterns that mean this cache's tool is active. */
 	toolProcesses?: string[];
+	/** Process name patterns to ignore even if a tool pattern matches. */
+	excludeProcesses?: string[];
 }
 
 export function fmtBytes(bytes: number): string {
@@ -226,13 +228,50 @@ export type DependencyCacheDecision =
 		process?: string;
 	};
 
+/**
+ * Normalize a process name observed in `ps`/`tasklist` for comparison:
+ * lower-case, keep only the basename, drop any arguments/titles from the first
+ * `:` or whitespace, strip `.exe`, a leading `.`, and a trailing `-wrapped`
+ * (including a cut-off suffix when Linux truncates `comm` to 15 characters).
+ */
+export function normalizeProcessName(raw: string): string {
+	let name = raw.trim().toLowerCase();
+	const slash = Math.max(name.lastIndexOf("/"), name.lastIndexOf("\\"));
+	if (slash >= 0) name = name.slice(slash + 1);
+	name = name.split(/[:\s]/, 1)[0] ?? "";
+	if (name.endsWith(".exe")) name = name.slice(0, -4);
+	if (name.endsWith("-wrapped")) {
+		name = name.slice(0, -"-wrapped".length);
+	} else if (name.length === 15) {
+		// Linux cuts `comm` at 15 characters, so `-wrapped` can be truncated.
+		const suffix = "-wrapped";
+		for (let length = suffix.length - 1; length >= 1; length--) {
+			if (name.endsWith(suffix.slice(0, length))) {
+				name = name.slice(0, -length);
+				break;
+			}
+		}
+	}
+	return name.replace(/^\./, "");
+}
+
+function matchesProcessPattern(name: string, pattern: string): boolean {
+	const normalized = normalizeProcessName(pattern);
+	if (normalized.endsWith("*")) {
+		return name.startsWith(normalized.slice(0, -1));
+	}
+	return name === normalized;
+}
+
 export interface DependencyCacheInput {
 	/** Free fraction (0–1) of the cache's filesystem, or null when unreadable. */
 	freeRatio: number | null;
 	/** Running process names, or null when the process list is unavailable. */
 	runningProcesses: readonly string[] | null;
-	/** Process names that mean this cache's tool is active. */
+	/** Process name patterns that mean this cache's tool is active. */
 	toolProcesses: readonly string[];
+	/** Process name patterns to ignore even if a tool pattern matches. */
+	excludeProcesses?: readonly string[];
 	/** Skip the free-space check (--all-caches); never skips the in-use check. */
 	allCaches?: boolean;
 }
@@ -248,14 +287,18 @@ export function decideDependencyCache(
 	if (input.runningProcesses === null) {
 		return { keep: true, reason: "processes-unavailable" };
 	}
-	const running = new Set(
-		input.runningProcesses.map((name) => name.toLowerCase()),
-	);
-	const active = input.toolProcesses.find((tool) =>
-		running.has(tool.toLowerCase())
-	);
-	if (active) {
-		return { keep: true, reason: "tool-running", process: active };
+	const excluded = (input.excludeProcesses ?? []).map(normalizeProcessName);
+	const running = input.runningProcesses
+		.map(normalizeProcessName)
+		.filter((name) =>
+			!excluded.some((pattern) => matchesProcessPattern(name, pattern))
+		);
+	for (const name of running) {
+		if (
+			input.toolProcesses.some((tool) => matchesProcessPattern(name, tool))
+		) {
+			return { keep: true, reason: "tool-running", process: name };
+		}
 	}
 	if (
 		!input.allCaches &&
@@ -567,7 +610,15 @@ export function cacheTargets(
 			label: "cargo registry",
 			path: join(home, ".cargo/registry"),
 			dependencyCache: true,
-			toolProcesses: ["cargo", "rustc"],
+			toolProcesses: [
+				"cargo",
+				"rustc",
+				"clippy-driver",
+				"rustdoc",
+				"mbx",
+				"mbx-rustc",
+				"cargo-*",
+			],
 		},
 		{
 			label: "uv cache",
@@ -601,7 +652,11 @@ export function cacheTargets(
 			label: "Nix fetch cache",
 			path: join(cache, "nix"),
 			dependencyCache: true,
-			toolProcesses: ["nix", "devenv"],
+			// nh and direnv spawn nix/nix-instantiate/nix-shell children, which
+			// the nix-* client pattern covers; the long-running daemons are
+			// excluded because they are always present.
+			toolProcesses: ["nix", "devenv", "nix-*"],
+			excludeProcesses: ["nix-daemon", "determinate-nix*"],
 		},
 		{ label: "gh clone cache", path: join(cache, "gh") },
 		{ label: "Codex runtimes cache", path: join(cache, "codex-runtimes") },
@@ -714,13 +769,6 @@ async function cleanCaches(
 	allCaches = false,
 ): Promise<number> {
 	let freed = 0;
-	let runningProcesses: string[] | null | undefined;
-	const getRunningProcesses = async () => {
-		if (runningProcesses === undefined) {
-			runningProcesses = await runningProcessNames();
-		}
-		return runningProcesses;
-	};
 
 	const clonesDir = await chromeCloneDir();
 	if (clonesDir) {
@@ -759,8 +807,9 @@ async function cleanCaches(
 			const freeRatio = await filesystemFreeRatio(target.path);
 			const decision = decideDependencyCache({
 				freeRatio,
-				runningProcesses: await getRunningProcesses(),
+				runningProcesses: await runningProcessNames(),
 				toolProcesses: target.toolProcesses ?? [],
+				excludeProcesses: target.excludeProcesses,
 				allCaches,
 			});
 			if (decision.keep) {
