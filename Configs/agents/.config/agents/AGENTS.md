@@ -31,7 +31,7 @@ If an idea feels generic, say so; that's part of the job. Push back when somethi
 - Never open an interactive shell (`bash -i`, `devenv shell -- bash -i`, bare `ssh`). Run non-interactive commands; for SSH use `-o BatchMode=yes -o ConnectTimeout=<seconds>` and a remote command.
 - Give long-running commands a timeout (`timeout <seconds> <command>`, or the tool's own timeout option) so one hang cannot block an agent for hours.
 - Do not scan `/` or `$HOME` (including bare `~`) with `find`, recursive `grep`, `rg`, or `du`; narrow the path to the directory you need.
-- In Claude Code, a PreToolUse hook blocks fixed sleeps of 30s or more, recursive scans rooted at `/` or `$HOME`, and `devenv shell -- bash -i`. Add the literal comment `# allow-slow-shell` only when an exception is deliberate.
+- In Claude Code, a PreToolUse hook blocks a fixed `sleep` of 30s or more when it is the first top-level foreground step or follows only `cd` steps. Add the literal comment `# allow-slow-shell` only when an exception is deliberate.
 
 ## Rust builds
 

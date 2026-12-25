@@ -69,56 +69,59 @@ expect_allow() {
 
 block_cases=(
 	'sleep 30'
-	'sleep 600; tail build.log'
+	'sleep 30s'
 	'sleep 1m'
+	'sleep 0.5m'
+	'sleep 2h'
+	'  sleep 45'
+	'sleep 600; tail build.log'
 	'sleep 30 && echo done'
-	'find / -name foo'
-	"find \"\$HOME\" -name foo"
-	'find ~ -name foo'
-	'grep -r foo /'
-	"grep -rn foo \"\$HOME\""
-	'grep -R foo ~'
-	'rg foo /'
-	'rg foo ~'
-	"rg foo \$HOME"
-	'du -sh /'
-	'du -sh ~'
-	'devenv shell -- bash -i'
+	'cd app && sleep 600'
+	'cd app; sleep 600'
+	$'cd app\nsleep 600'
+	'cd "my app" && sleep 600'
+	"cd 'my app'; sleep 600"
+	'cd app && cd sub && sleep 30'
+	'cd app&&sleep 600'
+	'cd && sleep 600'
 )
 for cmd in "${block_cases[@]}"; do
 	expect_block "$cmd"
 done
-pass "blocks fixed sleep >=30s, scans rooted at / or \$HOME, and interactive devenv shell"
+pass "blocks fixed sleep >=30s at command start or after only cd steps"
 
 allow_cases=(
-	'until true; do sleep 2; done'
-	'while true; do sleep 2; done'
 	'sleep 5 && curl https://example.com'
 	'sleep 29'
-	'grep -r foo src/'
-	"grep -r foo \$HOME/project"
-	'grep -r / src/'
-	'rg foo src/'
-	'rg foo ~/src'
-	'rg / src/'
-	'find . -name x'
-	'find /tmp -name x'
-	'du -sh /var/log'
-	'du -sh ~/projects'
-	'devenv shell -- bash -c "sleep 1"'
-	'bash -i'
-	'echo "find / -name x"'
-	'echo "devenv shell -- bash -i"'
+	'sleep 29.999'
+	'sleep 0.4m'
+	'sleep 08'
+	'sleep 600 &'
+	'while true; do sleep 2; done'
+	'until true; do sleep 2; done'
+	'for i in 1 2; do sleep 60; done'
+	'echo done; sleep 600'
+	'echo done && sleep 600'
+	'cd app && echo hi && sleep 600'
+	'echo "sleep 600"'
+	"echo 'sleep 600'"
+	'bash -c "sleep 600"'
+	'cd "foo && sleep 600" && ls'
+	'find / -name foo'
+	'grep -r foo /'
+	'rg foo ~'
+	'du -sh /'
+	'devenv shell -- bash -i'
 	'sleep 600 # allow-slow-shell'
-	'find / -name x # allow-slow-shell'
-	'devenv shell -- bash -i # allow-slow-shell'
+	'cd app && sleep 600 # allow-slow-shell'
+	'echo hi # allow-slow-shell'
 )
 for cmd in "${allow_cases[@]}"; do
 	expect_allow "$cmd"
 done
-pass "allows loops, short sleeps, narrowed paths, quoted text, and explicit escape marker"
+pass "allows short, later, looped, backgrounded, quoted, and escaped commands"
 
-heredoc_command=$'cat <<\'EOF\' > notes.txt\nsleep 600; tail build.log\nfind / -name x\ngrep -r foo /\ndevenv shell -- bash -i\nEOF'
+heredoc_command=$'cat <<\'EOF\' > notes.txt\nsleep 600; tail build.log\ncd app && sleep 600\necho done\nEOF'
 expect_allow "$heredoc_command"
 pass "ignores heredoc body text"
 
@@ -143,6 +146,23 @@ set -e
 [ "$rc" -eq 0 ] || fail "missing jq should fail open, got $rc"
 [ ! -s "$tmp/no-jq-out" ] && [ ! -s "$tmp/no-jq-err" ] || fail "missing jq produced output"
 pass "fails open on malformed input and hook errors"
+
+# A 64KB command must be checked well under 1s (rule inspection is bounded).
+big_cmd="echo $(head -c 65536 /dev/zero | tr '\0' x)"
+[ "${#big_cmd}" -ge 65536 ] || fail "64KB test command was too short: ${#big_cmd}"
+payload="$(payload_for "$big_cmd")"
+TIMEFORMAT='%R'
+min_elapsed=""
+for _ in 1 2 3 4 5; do
+	{ time run_hook "$payload"; } 2>"$tmp/time"
+	elapsed="$(cat "$tmp/time")"
+	[ "$hook_rc" -eq 0 ] || fail "64KB command should be allowed, got $hook_rc"
+	if [ -z "$min_elapsed" ] || awk -v a="$elapsed" -v b="$min_elapsed" 'BEGIN { exit !(a < b) }'; then
+		min_elapsed="$elapsed"
+	fi
+done
+awk -v t="$min_elapsed" 'BEGIN { exit !(t < 0.5) }' || fail "64KB command took ${min_elapsed}s (expected < 0.5s)"
+pass "checks a 64KB command in ${min_elapsed}s (best of 5)"
 
 # settings.json wiring and fail-open configuration.
 [ -f "$SETTINGS" ] || fail "missing $SETTINGS"
