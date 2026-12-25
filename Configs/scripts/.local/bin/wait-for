@@ -1,0 +1,181 @@
+#!/usr/bin/env bash
+# wait-for: wait until a PID exits, a file matches a regex, or a command succeeds.
+# Polls every interval, enforces a hard timeout (exit 124), stops early with
+# exit 125 if a watched PID dies, and prints the tail of a watched file.
+set -uo pipefail
+
+usage() {
+	cat <<'EOF'
+Usage: wait-for (--pid PID | --file FILE --match RE | --command CMD) [options]
+
+Wait until one condition holds, polling every interval and stopping at a hard
+timeout. With --file or --command, an optional --pid also stops early if PID
+dies first. For --file, the last lines are printed when the wait ends.
+
+Conditions:
+  --pid PID            Wait until PID exits.
+  --file FILE          Wait until FILE contains a line matching --match RE.
+  --match RE           POSIX ERE for --file.
+  --command CMD        Wait until CMD exits 0 (run with bash -c).
+
+Options:
+  --timeout SECONDS    Hard timeout in seconds (default: 300).
+  --interval SECONDS   Poll interval in seconds (default: 1).
+  --lines N            Lines of the watched file to print (default: 20).
+  --help               Show this help.
+
+Exit codes: 0 condition met, 2 usage error, 124 timeout, 125 watched PID died.
+EOF
+}
+
+usage_error() {
+	echo "wait-for: $1" >&2
+	usage >&2
+	exit 2
+}
+
+is_uint() {
+	case "$1" in
+	'' | *[!0-9]*) return 1 ;;
+	esac
+}
+
+is_positive() {
+	is_uint "$1" && [ "$1" -ge 1 ]
+}
+
+need() {
+	[ "$#" -ge 2 ] || usage_error "$1 requires a value"
+}
+
+pid="" file="" pattern="" command=""
+timeout=300 interval=1 lines=20
+have_pid=0 have_file=0 have_match=0 have_command=0
+
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+	--pid)
+		need "$@"
+		pid="$2"
+		have_pid=1; shift 2
+		;;
+	--file)
+		need "$@"
+		file="$2"
+		have_file=1; shift 2
+		;;
+	--match)
+		need "$@"
+		pattern="$2"
+		have_match=1; shift 2
+		;;
+	--command)
+		need "$@"
+		command="$2"
+		have_command=1; shift 2
+		;;
+	--timeout)
+		need "$@"
+		timeout="$2"; shift 2
+		;;
+	--interval)
+		need "$@"
+		interval="$2"; shift 2
+		;;
+	--lines)
+		need "$@"
+		lines="$2"; shift 2
+		;;
+	-h | --help)
+		usage; exit 0
+		;;
+	*) usage_error "unknown argument: $1" ;;
+	esac
+done
+
+{ [ "$have_file" -eq 0 ] || [ "$have_command" -eq 0 ]; } || usage_error "--file and --command are mutually exclusive"
+[ "$have_pid$have_file$have_command" != 000 ] || usage_error "specify --pid, --file, or --command"
+{ [ "$have_file" -eq 0 ] || [ "$have_match" -eq 1 ]; } || usage_error "--file requires --match"
+{ [ "$have_match" -eq 0 ] || [ "$have_file" -eq 1 ]; } || usage_error "--match requires --file"
+is_positive "$timeout" || usage_error "--timeout must be a positive integer"
+is_positive "$interval" || usage_error "--interval must be a positive integer"
+is_positive "$lines" || usage_error "--lines must be a positive integer"
+{ [ "$have_pid" -eq 0 ] || is_positive "$pid"; } || usage_error "--pid must be a positive integer"
+
+if [ "$have_file" -eq 1 ]; then
+	# Validate the regex once instead of polling an invalid pattern until timeout.
+	rc=0
+	printf '' | grep -Eq -e "$pattern" 2>/dev/null || rc=$?
+	[ "$rc" -ne 2 ] || usage_error "invalid --match regex: $pattern"
+	mode="file"
+elif [ "$have_command" -eq 1 ]; then
+	mode="command"
+else
+	mode="pid"
+fi
+
+watch_pid=""
+{ [ "$have_pid" -eq 0 ] || [ "$mode" = pid ]; } || watch_pid="$pid"
+timeout_bin="$(command -v timeout || command -v gtimeout || true)"
+deadline=$((SECONDS + timeout))
+
+pid_alive() {
+	kill -0 "$1" 2>/dev/null
+}
+
+condition_met() {
+	case "$mode" in
+	pid) ! pid_alive "$pid" ;;
+	file) [ -f "$file" ] && grep -Eq -e "$pattern" <"$file" 2>/dev/null ;;
+	command)
+		local limit=$((deadline - SECONDS))
+		[ "$limit" -ge 1 ] || limit=1
+		if [ -n "$timeout_bin" ]; then
+			"$timeout_bin" "$limit" bash -c "$command" >/dev/null 2>&1
+		else
+			bash -c "$command" >/dev/null 2>&1
+		fi
+		;;
+	esac
+}
+
+print_tail() {
+	if [ "$mode" = file ] && [ -f "$file" ]; then
+		tail -n "$lines" <"$file" 2>/dev/null || true
+	fi
+}
+
+describe() {
+	case "$mode" in
+	pid) echo "PID $pid to exit" ;;
+	file) echo "file $file to match /$pattern/" ;;
+	command) echo "command: $command" ;;
+	esac
+}
+
+while :; do
+	if condition_met; then
+		print_tail
+		exit 0
+	fi
+	if [ -n "$watch_pid" ] && ! pid_alive "$watch_pid"; then
+		# Re-check once so a process that writes its final result and exits is a success.
+		if condition_met; then
+			print_tail
+			exit 0
+		fi
+		print_tail
+		echo "wait-for: PID $watch_pid exited before condition was met ($(describe))" >&2
+		exit 125
+	fi
+	now=$SECONDS
+	if [ "$now" -ge "$deadline" ]; then
+		print_tail
+		echo "wait-for: timed out after ${timeout}s waiting for $(describe)" >&2
+		exit 124
+	fi
+	remaining=$((deadline - now))
+	step=$interval
+	[ "$step" -le "$remaining" ] || step=$remaining
+	sleep "$step"
+done

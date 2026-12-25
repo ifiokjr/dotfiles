@@ -25,6 +25,14 @@ If an idea feels generic, say so; that's part of the job. Push back when somethi
 - Write **idiomatic code** for the environment we're working in. Don't transplant patterns between languages.
 - In **TypeScript**, never use `any`. Types stay strict and explicit.
 
+## Waiting and long shell commands
+
+- Never poll with a fixed `sleep`. Use `wait-for`: wait on a PID (`wait-for --pid <pid>`), a log line (`wait-for --file <log> --match '<regex>' --pid <pid> --timeout <seconds>`), or a command (`wait-for --command '<cmd>'`). It polls every second, stops when the condition holds or the watched PID dies, prints the last lines of a watched file, and exits `124` on timeout (default 300s) or `125` if the watched PID died first.
+- Never open an interactive shell (`bash -i`, `devenv shell -- bash -i`, bare `ssh`). Run non-interactive commands; for SSH use `-o BatchMode=yes -o ConnectTimeout=<seconds>` and a remote command.
+- Give long-running commands a timeout (`timeout <seconds> <command>`, or the tool's own timeout option) so one hang cannot block an agent for hours.
+- Do not scan `/` or `$HOME` (including bare `~`) with `find`, recursive `grep`, `rg`, or `du`; narrow the path to the directory you need.
+- In Claude Code, a PreToolUse hook blocks a fixed `sleep` of 30s or more when it is the first top-level foreground step or follows only `cd` steps. Add the literal comment `# allow-slow-shell` only when an exception is deliberate.
+
 ## Rust builds
 
 Every Rust build on this machine goes through [mr boxington](https://github.com/jdx/mr-boxington) (`mbx`), installed from `ifiokjr/nixpkgs`. It shares compiler output across worktrees and keeps build data on disk under a budget.
