@@ -76,6 +76,19 @@ mkdir -p "$HOME/.config/nix"
 for system in aarch64-darwin x86_64-linux; do
 	printf '{ username = "example-user"; system = "%s"; }\n' "$system" >"$HOME/.config/nix/machine.nix"
 	test "$(nix eval --impure --json "$flake#homeConfigurations" --apply builtins.attrNames)" = "[\"example-user@$system\"]"
+	# The regular home owns the XDG policy and only Darwin needs a fallback.
+	nix eval --impure --eval-system "$system" "$flake#homeConfigurations.\"example-user@$system\".config.home.file" --apply '
+		files: let
+			xdg = files.".config/mbx/config.toml";
+			policy = builtins.fromTOML xdg.text;
+			fallback = files."Library/Application Support/mbx/config.toml".text or null;
+		in
+		assert xdg.force;
+		assert policy.gc.max_total_size == "120GiB";
+		assert policy.scheduler == { tests = true; reserve_cpus = 2; };
+		assert fallback == (if builtins.currentSystem == "aarch64-darwin" then xdg.text else null);
+		true
+	' >/dev/null
 done
 rm "$HOME/.config/nix/machine.nix"
 
