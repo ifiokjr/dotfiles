@@ -51,6 +51,7 @@ There is no published schema for the array form, so this file omits `$schema` â€
 Claude Code's user settings, deployed to `~/.claude/settings.json`:
 
 - `permissions.defaultMode` set to `bypassPermissions`, so sessions skip permission prompts instead of stopping to ask
+- `cleanupPeriodDays` set to `365`, so Claude Code keeps conversation transcripts for a year instead of deleting them after its 30-day default
 - `skipDangerousModePermissionPrompt`, which suppresses the one-time dialog that otherwise has to be accepted before the mode takes effect
 - `env` setting `DISABLE_ERROR_REPORTING=1`, which turns off Sentry crash reports
 - `DISABLE_TELEMETRY` is deliberately **not** set. Statsig feature-flag evaluation has to stay on because Claude Code's Remote Control refuses to attach a session started remotely on this machine while it is off, failing with `cannot take a session started remotely on it: the version such sessions require cannot be received while feature-flag evaluation is off (DISABLE_TELEMETRY or DO_NOT_TRACK is set)`. Leaving it unset means local sessions can be driven from claude.ai, at the cost of Statsig usage telemetry from this machine. `DO_NOT_TRACK` is unset for the same reason.
