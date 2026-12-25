@@ -38,6 +38,22 @@ import {
 	runCommand,
 } from "../lib/config.ts";
 import {
+	type AdbEmulator,
+	DEFAULT_DEVICE_IDLE_HOURS,
+	discoverBootedSimulators,
+	discoverRunningEmulators,
+	formatDeviceAge,
+	FSEVENTSD_WARN_BYTES,
+	fseventsdBytes,
+	planDeviceCleanup,
+	type ProcessEntry,
+	queryAdbAvdName,
+	readProcessTable,
+	shutdownEmulator,
+	shutdownSimulator,
+	type SimulatorDevice,
+} from "../lib/devices.ts";
+import {
 	type ArtifactHit,
 	duBytes,
 	existingProjectRoots,
@@ -61,6 +77,7 @@ const HOME = homeDir();
 export const DEFAULT_SESSION_RETENTION_DAYS = 365;
 /** Minimum age threshold for AI session transcripts: 6 months. */
 export const MIN_SESSION_RETENTION_DAYS = 183;
+export { DEFAULT_DEVICE_IDLE_HOURS };
 /** Pi session worktrees are regenerable, so they keep their original sweep age. */
 const SESSION_WORKTREE_RETENTION_DAYS = 30;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -73,6 +90,8 @@ interface CleanOptions {
 	cargoKeepDays?: number;
 	/** Keep build artifacts of projects whose source changed in the last N days. */
 	projectsKeepDays?: number;
+	/** Shut down simulators/emulators idle for more than N hours (macOS, opt-in). */
+	deviceHours?: number;
 }
 
 interface Target {
@@ -226,6 +245,28 @@ export function validateSessionRetentionDays(days: number): string | null {
 		return `Invalid --days value ${days}: AI session history must be kept for at least ${MIN_SESSION_RETENTION_DAYS} days (6 months)`;
 	}
 	return null;
+}
+
+/** Clear error message for an invalid device idle threshold, or null. */
+export function validateDeviceHours(hours: number): string | null {
+	if (!Number.isFinite(hours) || hours < 0) {
+		return `Invalid --device-hours value ${hours}: must be a non-negative number of hours`;
+	}
+	return null;
+}
+
+/**
+ * Whether a `dot clean` category is selected. `devices` is never part of the
+ * default set: shutting down a simulator/emulator is destructive and opt-in
+ * via `--only devices`.
+ */
+export function cleanCategoryWanted(
+	only: readonly string[],
+	category: string,
+): boolean {
+	const selected = new Set(only);
+	if (category === "devices") return selected.has("devices");
+	return selected.size === 0 || selected.has(category);
 }
 
 /** Recursively collect regular files older than cutoff, skipping symlinks. */
@@ -1106,6 +1147,168 @@ async function cleanRustup(apply: boolean): Promise<number> {
 	return bytes;
 }
 
+/** Warning text when fseventsd's resident set exceeds the 4 GiB threshold. */
+export function fseventsdWarningMessage(bytes: number | null): string | null {
+	if (bytes === null || bytes <= FSEVENTSD_WARN_BYTES) return null;
+	return `fseventsd is using ${fmtBytes(bytes)} RSS (> ${
+		fmtBytes(FSEVENTSD_WARN_BYTES)
+	}); restarting it needs sudo — \`sudo killall fseventsd\``;
+}
+
+/**
+ * Print the fseventsd warning without taking any action. Restarting it is
+ * privileged, so this only informs the user.
+ */
+export async function warnFseventsdMemory(
+	processes?: ProcessEntry[] | null,
+): Promise<number | null> {
+	const table = processes === undefined ? await readProcessTable() : processes;
+	if (table === null) return null;
+	const bytes = fseventsdBytes(table);
+	const message = fseventsdWarningMessage(bytes);
+	if (message) printWarning(message);
+	return bytes;
+}
+
+interface CleanDevicesOptions {
+	apply: boolean;
+	hours?: number;
+	platform?: NodeJS.Platform;
+	now?: number;
+	processes?: ProcessEntry[] | null;
+}
+
+/**
+ * Preview or shut down idle booted iOS simulators and running Android
+ * emulators on macOS. Only devices older than `hours` with no live client are
+ * candidates; preview is strictly read-only. No-op on other platforms.
+ */
+export async function cleanDevices(
+	options: CleanDevicesOptions,
+): Promise<number> {
+	const apply = options.apply;
+	const hours = options.hours ?? DEFAULT_DEVICE_IDLE_HOURS;
+	const platform = options.platform ?? process.platform;
+	if (platform !== "darwin") {
+		printInfo("Device shutdown is macOS-only; skipping");
+		return 0;
+	}
+	const hoursError = validateDeviceHours(hours);
+	if (hoursError) {
+		printError(hoursError);
+		return 0;
+	}
+
+	const processes = options.processes === undefined
+		? await readProcessTable()
+		: options.processes;
+	await warnFseventsdMemory(processes);
+
+	const simulators: SimulatorDevice[] = [];
+	if (await commandExists("xcrun")) {
+		const listed = await discoverBootedSimulators();
+		if (listed === null) {
+			printWarning(
+				"Could not list booted iOS simulators with xcrun; skipping iOS simulators",
+			);
+		} else {
+			simulators.push(...listed);
+		}
+	} else {
+		printWarning("xcrun not found; skipping iOS simulators");
+	}
+
+	const emulators: AdbEmulator[] = [];
+	if (await commandExists("adb")) {
+		const listed = await discoverRunningEmulators();
+		if (listed === null) {
+			printWarning(
+				"Could not list running Android emulators with adb; skipping Android emulators",
+			);
+		} else {
+			for (const emulator of listed) {
+				if (emulator.state === "device") {
+					emulator.avdName = await queryAdbAvdName(emulator.serial);
+				}
+				emulators.push(emulator);
+			}
+		}
+	} else {
+		printWarning("adb not found; skipping Android emulators");
+	}
+
+	if (
+		processes === null && (simulators.length > 0 || emulators.length > 0)
+	) {
+		printWarning(
+			"ps unavailable; keeping all devices (cannot verify live clients)",
+		);
+	}
+
+	const decisions = planDeviceCleanup({
+		simulators,
+		emulators,
+		processes,
+		thresholdHours: hours,
+		nowMs: options.now ?? Date.now(),
+		selfPid: process.pid,
+	});
+
+	if (decisions.length === 0) {
+		printInfo("No booted iOS simulators or running Android emulators found");
+		return 0;
+	}
+	const simulatorCount = decisions.filter((device) => device.kind === "ios")
+		.length;
+	const emulatorCount = decisions.length - simulatorCount;
+	printInfo(
+		`Found ${simulatorCount} booted simulator(s) and ${emulatorCount} running emulator(s):`,
+	);
+	for (const device of decisions) {
+		const kind = device.kind === "ios" ? "simulator" : "emulator";
+		const age = device.ageSeconds === null
+			? "age unknown"
+			: `up ${formatDeviceAge(device.ageSeconds)}`;
+		const memory = device.memoryBytes === null
+			? "memory unknown"
+			: `${fmtBytes(device.memoryBytes)} RSS`;
+		const status = device.eligible
+			? apply ? "shutting down" : `would shut down (idle > ${hours}h)`
+			: `kept (${device.keepReasons.join("; ")})`;
+		printInfo(
+			`  ${kind} ${device.name} [${device.id}] — ${age}, ${memory} — ${status}`,
+		);
+	}
+
+	const eligible = decisions.filter((device) => device.eligible);
+	if (eligible.length === 0) {
+		printInfo(`No devices idle for more than ${hours}h without live clients`);
+		return 0;
+	}
+	if (!apply) {
+		printInfo(
+			`${eligible.length} idle device(s) older than ${hours}h; pass --apply to shut them down`,
+		);
+		return 0;
+	}
+
+	let shutDown = 0;
+	for (const device of eligible) {
+		const success = device.kind === "ios"
+			? await shutdownSimulator(device.id)
+			: await shutdownEmulator(device.id);
+		const kind = device.kind === "ios" ? "simulator" : "emulator";
+		if (success) {
+			shutDown++;
+			printSuccess(`Shut down ${kind} ${device.name} [${device.id}]`);
+		} else {
+			printError(`Failed to shut down ${kind} ${device.name} [${device.id}]`);
+		}
+	}
+	if (shutDown > 0) printSuccess(`Shut down ${shutDown} idle device(s)`);
+	return 0;
+}
+
 /** Big items that need human judgment; never auto-deleted. */
 async function printManualReviewTargets(): Promise<void> {
 	printHeader("Also worth reviewing manually (not auto-deleted)");
@@ -1192,7 +1395,7 @@ function printSummary(freed: number, apply: boolean): void {
 
 export const cleanCommand = new Command()
 	.description(
-		"Reclaim disk space: stale AI session transcripts, regenerable caches, project build artifacts (node_modules, build, Pods, …), Rust target dirs, mbx shared build cache, nix GC. Dry-run by default.",
+		"Reclaim disk space: stale AI session transcripts, regenerable caches, project build artifacts (node_modules, build, Pods, …), Rust target dirs, mbx shared build cache, nix GC; opt-in idle simulator/emulator shutdown on macOS. Dry-run by default.",
 	)
 	.option("--apply", "Actually delete files (default is a dry-run report)")
 	.option(
@@ -1202,7 +1405,7 @@ export const cleanCommand = new Command()
 	)
 	.option(
 		"--only <category:string>",
-		"Limit to a category: sessions, caches, cargo, mbx, projects, nix, rustup, trash (repeatable)",
+		"Limit to a category: sessions, caches, cargo, mbx, projects, nix, rustup, trash, devices (opt-in, macOS; repeatable)",
 		{ collect: true },
 	)
 	.option(
@@ -1214,6 +1417,11 @@ export const cleanCommand = new Command()
 		"Keep project build artifacts whose source changed within the last N days (0 = clean all)",
 		{ default: 30 },
 	)
+	.option(
+		"--device-hours <hours:number>",
+		"Shut down simulators/emulators idle for more than N hours (macOS, requires --only devices)",
+		{ default: DEFAULT_DEVICE_IDLE_HOURS },
+	)
 	.action(async (options: CleanOptions) => {
 		const apply = options.apply ?? false;
 		const days = options.days ?? DEFAULT_SESSION_RETENTION_DAYS;
@@ -1222,10 +1430,16 @@ export const cleanCommand = new Command()
 			printError(daysError);
 			process.exit(1);
 		}
+		const deviceHours = options.deviceHours ?? DEFAULT_DEVICE_IDLE_HOURS;
+		const deviceHoursError = validateDeviceHours(deviceHours);
+		if (deviceHoursError) {
+			printError(deviceHoursError);
+			process.exit(1);
+		}
 		const cargoKeepDays = options.cargoKeepDays ?? 0;
 		const projectsKeepDays = options.projectsKeepDays ?? 30;
-		const only = new Set(options.only ?? []);
-		const wants = (category: string) => only.size === 0 || only.has(category);
+		const only = options.only ?? [];
+		const wants = (category: string) => cleanCategoryWanted(only, category);
 
 		printHeader(
 			`Cleaning disk space${
@@ -1235,6 +1449,9 @@ export const cleanCommand = new Command()
 
 		const free = await freeBytes();
 		if (free !== null) printInfo(`Disk space free: ${fmtBytes(free)}`);
+		if (process.platform === "darwin" && !wants("devices")) {
+			await warnFseventsdMemory();
+		}
 
 		let freed = 0;
 		if (wants("sessions")) {
@@ -1270,6 +1487,12 @@ export const cleanCommand = new Command()
 		}
 		if (wants("trash")) {
 			freed += await cleanTrash(apply);
+		}
+		if (wants("devices")) {
+			printInfo(
+				`Idle iOS simulators and Android emulators (older than ${deviceHours}h; macOS only):`,
+			);
+			freed += await cleanDevices({ apply, hours: deviceHours });
 		}
 
 		if (!apply) await printManualReviewTargets();
