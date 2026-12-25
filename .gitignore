@@ -132,3 +132,6 @@ build.gradle.kts
 
 # ZCode Desktop session state (plans, paste attachments)
 .zcode/
+
+# Agent eval runs
+evals/results/
