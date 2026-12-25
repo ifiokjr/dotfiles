@@ -8,6 +8,7 @@ import {
 	rm,
 	symlink,
 	unlink,
+	utimes,
 	writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -15,16 +16,21 @@ import { join } from "node:path";
 import {
 	cacheTargets,
 	cargoCleanAllArgs,
+	collectOldFiles,
+	DEFAULT_SESSION_RETENTION_DAYS,
 	fmtBytes,
 	freeBytes,
 	isSudoRemovablePath,
 	mbxGcArgs,
+	MIN_SESSION_RETENTION_DAYS,
 	parseDfAvailableKilobytes,
 	parseMbxGcReport,
 	parsePnpmStoreDir,
 	pnpmGlobalInstallRoots,
 	removeCachePath,
 	selectPnpmStoresToRemove,
+	sessionRetentionCutoffMs,
+	validateSessionRetentionDays,
 } from "../commands/clean.ts";
 import { isPermissionError } from "../lib/fs.ts";
 import {
@@ -158,6 +164,48 @@ test("parseMbxGcReport sums evicted and remaining bytes", () => {
 		removedBytes: 0,
 		remainingBytes: 0,
 	});
+});
+
+test("session retention defaults to 365 days", () => {
+	expect(DEFAULT_SESSION_RETENTION_DAYS).toBe(365);
+	const now = Date.UTC(2026, 0, 1);
+	expect(sessionRetentionCutoffMs(DEFAULT_SESSION_RETENTION_DAYS, now)).toBe(
+		now - 365 * 24 * 60 * 60 * 1000,
+	);
+});
+
+test("session retention rejects values below 183 days", () => {
+	expect(MIN_SESSION_RETENTION_DAYS).toBe(183);
+	expect(validateSessionRetentionDays(182)).toContain("183");
+	expect(validateSessionRetentionDays(30)).not.toBeNull();
+	expect(validateSessionRetentionDays(MIN_SESSION_RETENTION_DAYS)).toBeNull();
+	expect(validateSessionRetentionDays(DEFAULT_SESSION_RETENTION_DAYS))
+		.toBeNull();
+});
+
+test("session cleanup keeps old transcripts under the 365-day threshold", async () => {
+	const dir = await mkdtemp(join(tmpdir(), "clean-sessions-"));
+	const now = Date.UTC(2026, 0, 1);
+	const dayMs = 24 * 60 * 60 * 1000;
+	const stale = join(dir, "stale.jsonl");
+	const recentOld = join(dir, "recent-old.jsonl");
+	try {
+		await writeFile(stale, "stale", "utf8");
+		await writeFile(recentOld, "recent", "utf8");
+		const staleTime = new Date(now - 400 * dayMs);
+		const recentOldTime = new Date(now - 120 * dayMs);
+		await utimes(stale, staleTime, staleTime);
+		await utimes(recentOld, recentOldTime, recentOldTime);
+
+		const cutoff = sessionRetentionCutoffMs(
+			DEFAULT_SESSION_RETENTION_DAYS,
+			now,
+		);
+		const { files } = await collectOldFiles(dir, cutoff);
+		expect(files).toEqual([stale]);
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
 });
 
 async function pathExists(path: string): Promise<boolean> {

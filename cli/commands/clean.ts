@@ -57,6 +57,14 @@ import {
 
 const HOME = homeDir();
 
+/** Default age threshold for AI session transcripts: one year. */
+export const DEFAULT_SESSION_RETENTION_DAYS = 365;
+/** Minimum age threshold for AI session transcripts: 6 months. */
+export const MIN_SESSION_RETENTION_DAYS = 183;
+/** Pi session worktrees are regenerable, so they keep their original sweep age. */
+const SESSION_WORKTREE_RETENTION_DAYS = 30;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
 interface CleanOptions {
 	apply?: boolean;
 	days?: number;
@@ -204,8 +212,24 @@ export function parseMbxGcReport(
 	};
 }
 
+/** Cutoff timestamp for session transcripts retained for `days` days. */
+export function sessionRetentionCutoffMs(
+	days: number,
+	now = Date.now(),
+): number {
+	return now - days * DAY_MS;
+}
+
+/** Clear error message for an unsafe session retention threshold, or null. */
+export function validateSessionRetentionDays(days: number): string | null {
+	if (!Number.isFinite(days) || days < MIN_SESSION_RETENTION_DAYS) {
+		return `Invalid --days value ${days}: AI session history must be kept for at least ${MIN_SESSION_RETENTION_DAYS} days (6 months)`;
+	}
+	return null;
+}
+
 /** Recursively collect regular files older than cutoff, skipping symlinks. */
-async function collectOldFiles(
+export async function collectOldFiles(
 	root: string,
 	cutoffMs: number,
 ): Promise<{ files: string[]; bytes: number }> {
@@ -445,7 +469,10 @@ async function cleanSessions(
 	days: number,
 	apply: boolean,
 ): Promise<number> {
-	const cutoffMs = Date.now() - days * 24 * 60 * 60 * 1000;
+	const cutoffMs = sessionRetentionCutoffMs(days);
+	const worktreeCutoffMs = sessionRetentionCutoffMs(
+		SESSION_WORKTREE_RETENTION_DAYS,
+	);
 	const roots: Target[] = [
 		{ label: "Codex sessions", path: `${HOME}/.codex/sessions` },
 		{
@@ -487,7 +514,7 @@ async function cleanSessions(
 	}
 
 	const worktreeRoot = `${HOME}/.pi/agent/worktrees`;
-	const staleWorktrees = await collectOldDirs(worktreeRoot, cutoffMs);
+	const staleWorktrees = await collectOldDirs(worktreeRoot, worktreeCutoffMs);
 	if (staleWorktrees.length > 0) {
 		let bytes = 0;
 		for (const dir of staleWorktrees) {
@@ -1109,7 +1136,7 @@ async function printManualReviewTargets(): Promise<void> {
 			"`ollama list`, then `ollama rm <model>`",
 		],
 		[
-			"~/.codex/thread_history_1.sqlite + logs_2.sqlite — Codex chat DBs",
+			"~/.codex/logs_2.sqlite — Codex logs DB",
 			"delete manually only while no Codex session is running",
 		],
 	];
@@ -1170,8 +1197,8 @@ export const cleanCommand = new Command()
 	.option("--apply", "Actually delete files (default is a dry-run report)")
 	.option(
 		"--days <days:number>",
-		"Age threshold in days for session transcripts",
-		{ default: 30 },
+		`Age threshold in days for session transcripts (minimum ${MIN_SESSION_RETENTION_DAYS})`,
+		{ default: DEFAULT_SESSION_RETENTION_DAYS },
 	)
 	.option(
 		"--only <category:string>",
@@ -1189,7 +1216,12 @@ export const cleanCommand = new Command()
 	)
 	.action(async (options: CleanOptions) => {
 		const apply = options.apply ?? false;
-		const days = options.days ?? 30;
+		const days = options.days ?? DEFAULT_SESSION_RETENTION_DAYS;
+		const daysError = validateSessionRetentionDays(days);
+		if (daysError) {
+			printError(daysError);
+			process.exit(1);
+		}
 		const cargoKeepDays = options.cargoKeepDays ?? 0;
 		const projectsKeepDays = options.projectsKeepDays ?? 30;
 		const only = new Set(options.only ?? []);
