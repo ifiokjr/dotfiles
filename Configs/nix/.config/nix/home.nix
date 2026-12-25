@@ -23,6 +23,21 @@ let
   # Install this or `t3code`, never both: each provides `bin/t3`.
   t3codeNightly = extra.t3code-nightly;
 
+  # Home Manager owns both mbx paths. Edit this policy instead of running
+  # `mbx settings set`. The budget covers actions, targets and incremental state.
+  mbxPolicy = ''
+    [gc]
+    max_total_size = "120GiB"
+    rustc_max_age = "90d"
+
+    [target]
+    evict_first = [".claude/worktrees", ".codex/worktrees", ".t3/worktrees"]
+
+    [scheduler]
+    tests = true
+    reserve_cpus = 2
+  '';
+
   # Consumer VPNs can intercept Tailscale's IPv4 range and MagicDNS. Resolve
   # the peer locally and use its IPv6 address without requiring a TUN route.
   tailscaleSshProxy = pkgs.writeShellScript "tailscale-ssh-proxy" ''
@@ -343,6 +358,13 @@ in
   # Home Manager is pretty good at managing dotfiles. The primary way to manage
   # plain files is through 'home.file'.
   home.file = lib.mkMerge [
+    {
+      # Linux and macOS shells with XDG_CONFIG_HOME=$HOME/.config.
+      ".config/mbx/config.toml" = {
+        force = true; # Replace an existing plain file, including an empty one.
+        text = mbxPolicy;
+      };
+    }
     (lib.mkIf pkgs.stdenv.hostPlatform.isDarwin {
       # ZCode ships its CLI inside the app bundle, so point at the bundled binary
       # instead of adding a second install to keep the two in lockstep.
@@ -359,19 +381,11 @@ in
         '';
       };
 
-      # Machine-wide mbx policy. 120 GiB is the combined budget for the action
-      # store, managed target directories, and learned incremental state; agent
-      # worktrees are evicted before long-lived checkouts. Home-manager owns this
-      # file, so `mbx settings set` must not be used to change these values — edit
-      # home.nix and rebuild instead.
-      "Library/Application Support/mbx/config.toml".text = ''
-        [gc]
-        max_total_size = "120GiB"
-        rustc_max_age = "90d"
-
-        [target]
-        evict_first = [".claude/worktrees", ".codex/worktrees", ".t3/worktrees"]
-      '';
+      # macOS processes without an absolute XDG_CONFIG_HOME and older mbx versions.
+      "Library/Application Support/mbx/config.toml" = {
+        force = true; # Replace the plain copy of the old policy when its contents change.
+        text = mbxPolicy;
+      };
 
       ".ssh/config" = {
         force = true;

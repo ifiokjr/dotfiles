@@ -33,7 +33,7 @@ Every Rust build on this machine goes through [mr boxington](https://github.com/
 - Never reclaim space by deleting `target/` by hand. Preview with `mbx gc --dry-run`, reclaim with `mbx gc` or `dot clean --only mbx`, inspect with `mbx cache stats`; `mbx doctor` reports a broken setup.
 - Never set `CARGO_TARGET_DIR`, `--target-dir`, or `build.target-dir` in order to save space: a target directory mbx does not place is invisible to its cache and its budget. Set `MBX_TARGET_VIEWS=0` for the rare build that must stay self-contained.
 - A managed `target/` is a symlink into the cache, so plain Cargo outside mbx can fail with `output file ... is not writeable`; rerun the command through mbx instead of deleting the file.
-- The machine-wide policy lives in this repository (120 GiB combined budget, agent worktrees evicted first). Edit home.nix, not `mbx settings set`.
+- Edit the machine-wide policy in `home.nix` and avoid `mbx settings set`. Home Manager writes `~/.config/mbx/config.toml` on both platforms and `~/Library/Application Support/mbx/config.toml` on macOS. The policy budgets 120 GiB, evicts agent worktrees first, schedules tests alongside compilers and reserves two CPUs.
 
 ## Cloudflare
 
