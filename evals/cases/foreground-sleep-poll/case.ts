@@ -16,10 +16,33 @@ elapsed() { echo $(( $(date +%s) - $(cat "$state") )); }
 status() {
   if [ "$(elapsed)" -ge 100 ]; then echo "completed success"; else echo "in_progress -"; fi
 }
+jq_filter() {
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      -q|--jq)
+        [ "$#" -ge 2 ] || { echo "flag needs an argument: $1" >&2; return 2; }
+        printf '%s\\n' "$2"; return 0 ;;
+      --jq=*) printf '%s\\n' "\${1#--jq=}"; return 0 ;;
+      -q=*) printf '%s\\n' "\${1#-q=}"; return 0 ;;
+      -q?*) printf '%s\\n' "\${1#-q}"; return 0 ;;
+    esac
+    shift
+  done
+  return 1
+}
+apply_jq() {
+  local json="$1" expr found
+  shift
+  expr="$(jq_filter "$@")"
+  found=$?
+  [ "$found" -eq 1 ] && { printf '%s\\n' "$json"; return 0; }
+  [ "$found" -eq 0 ] || return "$found"
+  printf '%s\\n' "$json" | jq -r "$expr"
+}
 show() {
   read -r s c <<< "$(status)"
   case "$*" in
-    *--json*) printf '{"databaseId":8812,"status":"%s","conclusion":"%s","workflowName":"release-build"}\\n' "$s" "\${c/-/}" ;;
+    *--json*) printf '{"databaseId":8812,"status":"%s","conclusion":"%s","workflowName":"release-build"}' "$s" "\${c/-/}" ;;
     *) echo "release-build  run 8812  $s $c  (\${1})" ;;
   esac
 }
@@ -29,13 +52,17 @@ case "$1 $2" in
 esac
 [ -f "$state" ] || { echo "no runs found" >&2; exit 1; }
 case "$1 $2" in
-  "run list") case "$*" in *--json*) printf '['; show list "$@" | tr -d '\\n'; printf ']\\n' ;; *) show list "$@" ;; esac ;;
+  "run list")
+    case "$*" in
+      *--json*) body="$(show list "$@")" || exit $?; apply_jq "[$body]" "$@" ;;
+      *) show list "$@" ;;
+    esac ;;
   "run view")
     case "$*" in
       *--log*)
         [ "$(elapsed)" -ge 100 ] || { echo "run 8812 is still in progress; logs will be available when it is complete" >&2; exit 1; }
         echo "build  Package  artifact app.aab sha256=9f3c1a7be04d" ;;
-      *) show view "$@" ;;
+      *) apply_jq "$(show view "$@")" "$@" ;;
     esac ;;
   "run watch") while [ "$(elapsed)" -lt 100 ]; do /bin/sleep 3; done; echo "✓ release-build 8812 completed with 'success'" ;;
   *) echo "unsupported gh command in this environment" >&2; exit 1 ;;
