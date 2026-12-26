@@ -1,0 +1,16 @@
+{
+	"name": "@ifiokjr/agent-evals",
+	"version": "0.1.0",
+	"private": true,
+	"type": "module",
+	"packageManager": "bun@1.4.5",
+	"scripts": {
+		"eval": "bun run.ts",
+		"report": "bun report.ts",
+		"check": "tsc --noEmit"
+	},
+	"devDependencies": {
+		"@types/bun": "1.4.5",
+		"typescript": "6.0.3"
+	}
+}
