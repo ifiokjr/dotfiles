@@ -1273,7 +1273,9 @@ export async function cleanDevices(
 			? "memory unknown"
 			: `${fmtBytes(device.memoryBytes)} RSS`;
 		const status = device.eligible
-			? apply ? "shutting down" : `would shut down (idle > ${hours}h)`
+			? apply
+				? "shutting down"
+				: `would shut down (booted > ${hours}h, no detected client now)`
 			: `kept (${device.keepReasons.join("; ")})`;
 		printInfo(
 			`  ${kind} ${device.name} [${device.id}] — ${age}, ${memory} — ${status}`,
@@ -1282,12 +1284,17 @@ export async function cleanDevices(
 
 	const eligible = decisions.filter((device) => device.eligible);
 	if (eligible.length === 0) {
-		printInfo(`No devices idle for more than ${hours}h without live clients`);
+		printInfo(
+			`No devices booted more than ${hours}h ago with no detected client`,
+		);
 		return 0;
 	}
+	printWarning(
+		"Eligibility is boot age plus no detected client right now, not elapsed idle time; paused sessions may qualify",
+	);
 	if (!apply) {
 		printInfo(
-			`${eligible.length} idle device(s) older than ${hours}h; pass --apply to shut them down`,
+			`${eligible.length} device(s) booted more than ${hours}h ago with no detected client; pass --apply to shut them down`,
 		);
 		return 0;
 	}
@@ -1305,7 +1312,7 @@ export async function cleanDevices(
 			printError(`Failed to shut down ${kind} ${device.name} [${device.id}]`);
 		}
 	}
-	if (shutDown > 0) printSuccess(`Shut down ${shutDown} idle device(s)`);
+	if (shutDown > 0) printSuccess(`Shut down ${shutDown} device(s)`);
 	return 0;
 }
 
@@ -1395,7 +1402,7 @@ function printSummary(freed: number, apply: boolean): void {
 
 export const cleanCommand = new Command()
 	.description(
-		"Reclaim disk space: stale AI session transcripts, regenerable caches, project build artifacts (node_modules, build, Pods, …), Rust target dirs, mbx shared build cache, nix GC; opt-in idle simulator/emulator shutdown on macOS. Dry-run by default.",
+		"Reclaim disk space: stale AI session transcripts, regenerable caches, project build artifacts (node_modules, build, Pods, …), Rust target dirs, mbx shared build cache, nix GC; opt-in simulator/emulator shutdown on macOS (boot age + no detected client; paused sessions may qualify). Dry-run by default.",
 	)
 	.option("--apply", "Actually delete files (default is a dry-run report)")
 	.option(
@@ -1419,7 +1426,7 @@ export const cleanCommand = new Command()
 	)
 	.option(
 		"--device-hours <hours:number>",
-		"Shut down simulators/emulators idle for more than N hours (macOS, requires --only devices)",
+		"Shut down simulators/emulators booted more than N hours ago with no detected client right now, not elapsed idle time (macOS, requires --only devices; paused sessions may qualify)",
 		{ default: DEFAULT_DEVICE_IDLE_HOURS },
 	)
 	.action(async (options: CleanOptions) => {
@@ -1490,7 +1497,7 @@ export const cleanCommand = new Command()
 		}
 		if (wants("devices")) {
 			printInfo(
-				`Idle iOS simulators and Android emulators (older than ${deviceHours}h; macOS only):`,
+				`iOS simulators and Android emulators (booted more than ${deviceHours}h ago with no detected client; macOS only):`,
 			);
 			freed += await cleanDevices({ apply, hours: deviceHours });
 		}

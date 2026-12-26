@@ -893,7 +893,7 @@ test("fseventsd helpers warn only above 4 GiB without acting", () => {
 test("cleanDevices is a no-op on Linux", async () => {
 	await withFakeBin({}, async ({ logPath }) => {
 		const { result, output } = await captureOutput(() =>
-			cleanDevices({ apply: true })
+			cleanDevices({ apply: true, platform: "linux" })
 		);
 		expect(result).toBe(0);
 		expect(output).toContain("macOS-only");
@@ -912,8 +912,13 @@ test("preview lists old idle devices with age and memory but never mutates", asy
 		expect(output).toContain("up 4d 12h");
 		expect(output).toContain("up 2d 10h");
 		expect(output).toMatch(/GB RSS/);
-		expect(output).toContain("would shut down (idle > 6h)");
-		expect(output).toContain("2 idle device(s) older than 6h");
+		expect(output).toContain(
+			"would shut down (booted > 6h, no detected client now)",
+		);
+		expect(output).toContain(
+			"2 device(s) booted more than 6h ago with no detected client",
+		);
+		expect(output).toContain("paused sessions may qualify");
 		const log = await readLog(logPath);
 		expect(log).toContain("xcrun simctl list devices --json");
 		expect(log).toContain("adb devices -l");
@@ -953,7 +958,9 @@ test("young devices are kept and apply mutates nothing", async () => {
 		expect(result).toBe(0);
 		expect(output).toContain("kept (younger than 6h)");
 		expect(output).not.toContain("would shut down");
-		expect(output).toContain("No devices idle for more than 6h");
+		expect(output).toContain(
+			"No devices booted more than 6h ago with no detected client",
+		);
 		const log = await readLog(logPath);
 		expect(log).not.toContain("simctl shutdown");
 		expect(log).not.toContain("emu kill");
