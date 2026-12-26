@@ -12,17 +12,23 @@ import {
 	writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
+	CACHE_AMPLE_FREE_SPACE_RATIO,
 	cacheTargets,
 	cargoCleanAllArgs,
 	collectOldFiles,
 	DEFAULT_SESSION_RETENTION_DAYS,
+	decideDependencyCache,
+	filesystemFreeRatio,
 	fmtBytes,
 	freeBytes,
 	isSudoRemovablePath,
+	mapWithConcurrency,
 	mbxGcArgs,
 	MIN_SESSION_RETENTION_DAYS,
+	normalizeProcessName,
 	parseDfAvailableKilobytes,
 	parseMbxGcReport,
 	parsePnpmStoreDir,
@@ -79,6 +85,207 @@ test("freeBytes reads available space through statfs", async () => {
 
 test("freeBytes returns null when statfs and df both fail", async () => {
 	expect(await freeBytes(join(tmpdir(), "dot-clean-no-such-path"))).toBeNull();
+});
+
+test("filesystemFreeRatio reads a directory's filesystem and returns null when unreadable", async () => {
+	const ratio = await filesystemFreeRatio(tmpdir());
+	expect(ratio).not.toBeNull();
+	expect(ratio ?? -1).toBeGreaterThanOrEqual(0);
+	expect(ratio ?? 2).toBeLessThanOrEqual(1);
+	expect(await filesystemFreeRatio(join(tmpdir(), "dot-clean-no-such-path")))
+		.toBeNull();
+});
+
+test("decideDependencyCache keeps caches with ample free space", () => {
+	expect(
+		decideDependencyCache({
+			freeRatio: CACHE_AMPLE_FREE_SPACE_RATIO,
+			runningProcesses: [],
+			toolProcesses: ["nix", "devenv"],
+		}),
+	).toEqual({ keep: true, reason: "ample-free-space" });
+	expect(
+		decideDependencyCache({
+			freeRatio: 0.9,
+			runningProcesses: ["bash"],
+			toolProcesses: ["nix", "devenv"],
+		}),
+	).toEqual({ keep: true, reason: "ample-free-space" });
+});
+
+test("decideDependencyCache reclaims idle caches at low free space", () => {
+	expect(
+		decideDependencyCache({
+			freeRatio: CACHE_AMPLE_FREE_SPACE_RATIO - 0.01,
+			runningProcesses: ["bash"],
+			toolProcesses: ["nix", "devenv"],
+		}),
+	).toEqual({ keep: false });
+});
+
+test("normalizeProcessName normalizes observed process names", () => {
+	expect(normalizeProcessName("/nix/store/abc/bin/.devenv-wrapped")).toBe(
+		"devenv",
+	);
+	expect(normalizeProcessName("C:\\Users\\me\\AppData\\Local\\npm.exe"))
+		.toBe("npm");
+	expect(normalizeProcessName("dart:fvm")).toBe("dart");
+	expect(normalizeProcessName("dart:dartdev_ao")).toBe("dart");
+	expect(normalizeProcessName("npm view npm ve")).toBe("npm");
+	// Linux truncates `comm` to 15 characters, cutting off `-wrapped`.
+	expect(normalizeProcessName("nix-build-wrapp")).toBe("nix-build");
+	expect(normalizeProcessName("cargo-clippy-wr")).toBe("cargo-clippy");
+});
+
+test("decideDependencyCache keeps a running tool at low free space", () => {
+	expect(
+		decideDependencyCache({
+			freeRatio: 0.05,
+			runningProcesses: ["NIX", "devenv"],
+			toolProcesses: ["nix", "devenv"],
+		}),
+	).toEqual({ keep: true, reason: "tool-running", process: "nix" });
+});
+
+test("decideDependencyCache matches renamed Dart, Nix, and cargo processes", () => {
+	for (const name of ["dart:fvm", "dart:dartdev_ao"]) {
+		expect(
+			decideDependencyCache({
+				freeRatio: 0.05,
+				runningProcesses: [name],
+				toolProcesses: ["dart", "flutter"],
+			}),
+		).toEqual({ keep: true, reason: "tool-running", process: "dart" });
+	}
+	const nixTools = ["nix", "devenv", "nix-*"];
+	const nixExclude = ["nix-daemon", "determinate-nix*"];
+	for (const name of [".devenv-wrapped", "nix-build", "nix-shell"]) {
+		const expected = normalizeProcessName(name);
+		expect(
+			decideDependencyCache({
+				freeRatio: 0.05,
+				runningProcesses: [name],
+				toolProcesses: nixTools,
+				excludeProcesses: nixExclude,
+			}),
+		).toEqual({ keep: true, reason: "tool-running", process: expected });
+	}
+	const cargoTools = [
+		"cargo",
+		"rustc",
+		"clippy-driver",
+		"rustdoc",
+		"mbx",
+		"mbx-rustc",
+		"cargo-*",
+	];
+	for (
+		const name of [
+			"clippy-driver",
+			"cargo-clippy",
+			"cargo-nextest",
+			"mbx",
+			"mbx-rustc",
+		]
+	) {
+		expect(
+			decideDependencyCache({
+				freeRatio: 0.05,
+				runningProcesses: [name],
+				toolProcesses: cargoTools,
+			}),
+		).toEqual({ keep: true, reason: "tool-running", process: name });
+	}
+	expect(
+		decideDependencyCache({
+			freeRatio: 0.05,
+			runningProcesses: ["npm view npm ve"],
+			toolProcesses: ["npm", "npx", "yarn"],
+		}),
+	).toEqual({ keep: true, reason: "tool-running", process: "npm" });
+});
+
+test("decideDependencyCache does not treat nix-daemon alone as cache use", () => {
+	const nixTools = ["nix", "devenv", "nix-*"];
+	const nixExclude = ["nix-daemon", "determinate-nix*"];
+	expect(
+		decideDependencyCache({
+			freeRatio: 0.05,
+			runningProcesses: ["nix-daemon"],
+			toolProcesses: nixTools,
+			excludeProcesses: nixExclude,
+		}),
+	).toEqual({ keep: false });
+	expect(
+		decideDependencyCache({
+			freeRatio: 0.05,
+			runningProcesses: ["determinate-nix"],
+			toolProcesses: nixTools,
+			excludeProcesses: nixExclude,
+		}),
+	).toEqual({ keep: false });
+	expect(
+		decideDependencyCache({
+			freeRatio: 0.9,
+			runningProcesses: ["nix-daemon"],
+			toolProcesses: nixTools,
+			excludeProcesses: nixExclude,
+		}),
+	).toEqual({ keep: true, reason: "ample-free-space" });
+});
+
+test("decideDependencyCache --all-caches skips only the ample-space check", () => {
+	expect(
+		decideDependencyCache({
+			freeRatio: 0.9,
+			runningProcesses: ["bash"],
+			toolProcesses: ["nix", "devenv"],
+			allCaches: true,
+		}),
+	).toEqual({ keep: false });
+	expect(
+		decideDependencyCache({
+			freeRatio: 0.05,
+			runningProcesses: ["devenv"],
+			toolProcesses: ["nix", "devenv"],
+			allCaches: true,
+		}),
+	).toEqual({ keep: true, reason: "tool-running", process: "devenv" });
+});
+
+test("decideDependencyCache falls back to reclaiming when free space is unreadable", () => {
+	expect(
+		decideDependencyCache({
+			freeRatio: null,
+			runningProcesses: ["bash"],
+			toolProcesses: ["nix", "devenv"],
+		}),
+	).toEqual({ keep: false });
+	expect(
+		decideDependencyCache({
+			freeRatio: null,
+			runningProcesses: ["nix"],
+			toolProcesses: ["nix", "devenv"],
+		}),
+	).toEqual({ keep: true, reason: "tool-running", process: "nix" });
+});
+
+test("decideDependencyCache keeps caches when processes cannot be listed", () => {
+	expect(
+		decideDependencyCache({
+			freeRatio: 0.05,
+			runningProcesses: null,
+			toolProcesses: ["nix", "devenv"],
+		}),
+	).toEqual({ keep: true, reason: "processes-unavailable" });
+	expect(
+		decideDependencyCache({
+			freeRatio: 0.9,
+			runningProcesses: null,
+			toolProcesses: ["nix", "devenv"],
+			allCaches: true,
+		}),
+	).toEqual({ keep: true, reason: "processes-unavailable" });
 });
 
 test("cacheHome and dataHome follow XDG then platform defaults", () => {
@@ -473,6 +680,48 @@ test("trashRoots follows each platform's trash layout", () => {
 	expect(trashRoots("C:\\Users\\me", {}, "win32")).toEqual([]);
 });
 
+test("cacheTargets marks dependency download caches with their tool processes", () => {
+	const targets = cacheTargets(
+		"/home/me",
+		{ XDG_CACHE_HOME: "/cache" },
+		"linux",
+	);
+	const marked = targets.filter((target) => target.dependencyCache);
+	expect(marked.map((target) => target.label)).toEqual([
+		"npm cache",
+		"cargo registry",
+		"uv cache",
+		"deno cache",
+		"gradle caches",
+		"flutter pub cache",
+		"Nix fetch cache",
+	]);
+	expect(
+		marked.find((target) => target.label === "Nix fetch cache")
+			?.toolProcesses,
+	).toEqual(["nix", "devenv", "nix-*"]);
+	expect(
+		marked.find((target) => target.label === "Nix fetch cache")
+			?.excludeProcesses,
+	).toEqual(["nix-daemon", "determinate-nix*"]);
+	expect(
+		marked.find((target) => target.label === "cargo registry")
+			?.toolProcesses,
+	).toEqual([
+		"cargo",
+		"rustc",
+		"clippy-driver",
+		"rustdoc",
+		"mbx",
+		"mbx-rustc",
+		"cargo-*",
+	]);
+	expect(
+		targets.find((target) => target.label === "dart analysis cache")
+			?.dependencyCache,
+	).toBeUndefined();
+});
+
 test("cacheTargets gates macOS entries and dedupes paths", () => {
 	const home = "/Users/me";
 	const darwin = cacheTargets(home, {}, "darwin");
@@ -512,6 +761,195 @@ test("cacheTargets gates macOS entries and dedupes paths", () => {
 		join("C:\\Users\\me\\Library/Developer/Xcode/DerivedData"),
 	);
 	expect(win32.length).toBe(new Set(win32Paths).size);
+});
+
+test("mapWithConcurrency bounds parallel work and preserves order", async () => {
+	let active = 0;
+	let peak = 0;
+	const result = await mapWithConcurrency([1, 2, 3, 4, 5], 2, async (n) => {
+		active++;
+		peak = Math.max(peak, active);
+		await Bun.sleep(5);
+		active--;
+		return n * 2;
+	});
+	expect(result).toEqual([2, 4, 6, 8, 10]);
+	expect(peak).toBe(2);
+});
+
+interface CleanCliResult {
+	code: number;
+	stderr: string;
+	stdout: string;
+}
+
+/**
+ * Run `dot clean` in a temp home with a controlled PATH. The real home is
+ * never passed: HOME, XDG dirs, project roots, and pnpm home all point inside
+ * the temp directory.
+ */
+async function runCleanCli(
+	args: string[],
+	home: string,
+	pathDir: string,
+): Promise<CleanCliResult> {
+	const cliDir = dirname(dirname(fileURLToPath(import.meta.url)));
+	const proc = Bun.spawn([
+		process.execPath,
+		join(cliDir, "cli.ts"),
+		"clean",
+		...args,
+	], {
+		cwd: cliDir,
+		env: {
+			...process.env,
+			HOME: home,
+			XDG_CACHE_HOME: join(home, "cache"),
+			XDG_DATA_HOME: join(home, "data"),
+			DOTFILES_PROJECT_ROOTS: join(home, "projects"),
+			PNPM_HOME: join(home, "pnpm"),
+			PATH: pathDir,
+			NO_COLOR: "1",
+		},
+		stdin: "ignore",
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	const [code, stdout, stderr] = await Promise.all([
+		proc.exited,
+		new Response(proc.stdout).text(),
+		new Response(proc.stderr).text(),
+	]);
+	return { code, stdout, stderr };
+}
+
+test("clean skips a missing rustup and still runs later categories", async () => {
+	const home = await mkdtemp(join(tmpdir(), "clean-cli-rustup-"));
+	const bin = join(home, "bin");
+	const toolchains = join(home, ".rustup/toolchains");
+	const oldToolchain = join(toolchains, "1.75.0-x86_64-unknown-linux-gnu");
+	const stableToolchain = join(toolchains, "stable-x86_64-unknown-linux-gnu");
+	const trashFile = join(home, "data/Trash/files/old.txt");
+	try {
+		await mkdir(bin, { recursive: true });
+		await mkdir(join(oldToolchain, "bin"), { recursive: true });
+		await mkdir(join(stableToolchain, "bin"), { recursive: true });
+		await writeFile(join(oldToolchain, "bin", "rustc"), "old", "utf8");
+		await writeFile(join(stableToolchain, "bin", "rustc"), "stable", "utf8");
+		await mkdir(dirname(trashFile), { recursive: true });
+		await writeFile(trashFile, "delete me", "utf8");
+
+		const result = await runCleanCli(
+			["--apply", "--only", "rustup", "--only", "trash"],
+			home,
+			bin,
+		);
+
+		expect(result.code).toBe(0);
+		expect(result.stdout).toContain(
+			"rustup not found; skipping old Rust toolchain cleanup",
+		);
+		expect(result.stdout).toContain("Trash: emptied");
+		expect(await pathExists(oldToolchain)).toBe(true);
+		expect(await pathExists(trashFile)).toBe(false);
+	} finally {
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
+test("a failing category is reported, later categories run, and exit status is non-zero", async () => {
+	const home = await mkdtemp(join(tmpdir(), "clean-cli-failure-"));
+	const bin = join(home, "bin");
+	const rustup = join(bin, "rustup");
+	const oldToolchain = join(
+		home,
+		".rustup/toolchains/1.75.0-x86_64-unknown-linux-gnu",
+	);
+	const trashFile = join(home, "data/Trash/files/old.txt");
+	try {
+		await mkdir(bin, { recursive: true });
+		// `commandExists("rustup")` succeeds, then the executable vanishes so the
+		// uninstall call throws ENOENT — an unexpected error mid-category.
+		await writeFile(
+			rustup,
+			[
+				"#!/bin/sh",
+				`if [ "$1" = "--version" ]; then`,
+				`  /bin/rm -f "$0"`,
+				`  echo "rustup 1.27.0"`,
+				`  exit 0`,
+				`fi`,
+				`exit 0`,
+				"",
+			].join("\n"),
+			"utf8",
+		);
+		await chmod(rustup, 0o755);
+		await mkdir(join(oldToolchain, "bin"), { recursive: true });
+		await writeFile(join(oldToolchain, "bin", "rustc"), "old", "utf8");
+		await mkdir(dirname(trashFile), { recursive: true });
+		await writeFile(trashFile, "delete me", "utf8");
+
+		const result = await runCleanCli(
+			["--apply", "--only", "rustup", "--only", "trash"],
+			home,
+			bin,
+		);
+
+		expect(result.code).not.toBe(0);
+		expect(result.stderr).toContain("rustup category failed");
+		expect(result.stdout).toContain("Trash: emptied");
+		expect(await pathExists(oldToolchain)).toBe(true);
+		expect(await pathExists(trashFile)).toBe(false);
+	} finally {
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
+test("a tool failure in one category makes exit status non-zero", async () => {
+	const home = await mkdtemp(join(tmpdir(), "clean-cli-tool-failure-"));
+	const bin = join(home, "bin");
+	const rustup = join(bin, "rustup");
+	const oldToolchain = join(
+		home,
+		".rustup/toolchains/1.75.0-x86_64-unknown-linux-gnu",
+	);
+	const trashFile = join(home, "data/Trash/files/old.txt");
+	try {
+		await mkdir(bin, { recursive: true });
+		await writeFile(
+			rustup,
+			[
+				"#!/bin/sh",
+				`if [ "$1" = "--version" ]; then`,
+				`  echo "rustup 1.27.0"`,
+				`  exit 0`,
+				`fi`,
+				`exit 1`,
+				"",
+			].join("\n"),
+			"utf8",
+		);
+		await chmod(rustup, 0o755);
+		await mkdir(join(oldToolchain, "bin"), { recursive: true });
+		await writeFile(join(oldToolchain, "bin", "rustc"), "old", "utf8");
+		await mkdir(dirname(trashFile), { recursive: true });
+		await writeFile(trashFile, "delete me", "utf8");
+
+		const result = await runCleanCli(
+			["--apply", "--only", "rustup", "--only", "trash"],
+			home,
+			bin,
+		);
+
+		expect(result.code).not.toBe(0);
+		expect(result.stderr).toContain("Failed to remove");
+		expect(result.stdout).toContain("Trash: emptied");
+		expect(await pathExists(oldToolchain)).toBe(true);
+		expect(await pathExists(trashFile)).toBe(false);
+	} finally {
+		await rm(home, { recursive: true, force: true });
+	}
 });
 
 test("pnpmGlobalInstallRoots covers the managed and platform layouts", () => {

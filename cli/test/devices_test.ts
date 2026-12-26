@@ -895,7 +895,7 @@ test("cleanDevices is a no-op on Linux", async () => {
 		const { result, output } = await captureOutput(() =>
 			cleanDevices({ apply: true, platform: "linux" })
 		);
-		expect(result).toBe(0);
+		expect(result).toEqual({ freed: 0, failed: false });
 		expect(output).toContain("macOS-only");
 		expect(await readLog(logPath)).toBe("");
 	});
@@ -906,7 +906,7 @@ test("preview lists old idle devices with age and memory but never mutates", asy
 		const { result, output } = await captureOutput(() =>
 			cleanDevices({ apply: false, platform: "darwin", now: NOW })
 		);
-		expect(result).toBe(0);
+		expect(result).toEqual({ freed: 0, failed: false });
 		expect(output).toContain("iPhone 16 Pro");
 		expect(output).toContain("Pixel_9_API_35");
 		expect(output).toContain("up 4d 12h");
@@ -933,7 +933,7 @@ test("apply shuts down only old idle devices", async () => {
 		const { result, output } = await captureOutput(() =>
 			cleanDevices({ apply: true, platform: "darwin", now: NOW })
 		);
-		expect(result).toBe(0);
+		expect(result).toEqual({ freed: 0, failed: false });
 		expect(output).toContain("Shut down simulator iPhone 16 Pro");
 		expect(output).toContain("Shut down emulator Pixel_9_API_35");
 		const log = await readLog(logPath);
@@ -955,7 +955,7 @@ test("young devices are kept and apply mutates nothing", async () => {
 				hours: DEFAULT_DEVICE_IDLE_HOURS,
 			})
 		);
-		expect(result).toBe(0);
+		expect(result).toEqual({ freed: 0, failed: false });
 		expect(output).toContain("kept (younger than 6h)");
 		expect(output).not.toContain("would shut down");
 		expect(output).toContain(
@@ -972,7 +972,7 @@ test("in-use devices are kept and apply mutates nothing", async () => {
 		const { result, output } = await captureOutput(() =>
 			cleanDevices({ apply: true, platform: "darwin", now: NOW })
 		);
-		expect(result).toBe(0);
+		expect(result).toEqual({ freed: 0, failed: false });
 		expect(output).toContain("kept (in use by xcodebuild");
 		expect(output).toContain("kept (in use by adb");
 		const log = await readLog(logPath);
@@ -1012,7 +1012,7 @@ test("missing xcrun or adb skips that platform and handles the other", async () 
 		const { result, output } = await captureOutput(() =>
 			cleanDevices({ apply: true, platform: "darwin", now: NOW })
 		);
-		expect(result).toBe(0);
+		expect(result).toEqual({ freed: 0, failed: false });
 		expect(output).toContain("xcrun not found");
 		expect(output).toContain("adb not found");
 		expect(output).toContain(
@@ -1027,7 +1027,7 @@ test("missing ps keeps every device even with --apply", async () => {
 		const { result, output } = await captureOutput(() =>
 			cleanDevices({ apply: true, platform: "darwin", now: NOW })
 		);
-		expect(result).toBe(0);
+		expect(result).toEqual({ freed: 0, failed: false });
 		expect(output).toContain(
 			"ps unavailable; keeping all devices (cannot verify live clients)",
 		);
@@ -1048,7 +1048,7 @@ test("failing discovery and AVD queries keep devices safely", async () => {
 		const { result, output } = await captureOutput(() =>
 			cleanDevices({ apply: true, platform: "darwin", now: NOW })
 		);
-		expect(result).toBe(0);
+		expect(result).toEqual({ freed: 0, failed: false });
 		expect(output).toContain("Could not list booted iOS simulators");
 		expect(output).toContain("Could not list running Android emulators");
 		const log = await readLog(logPath);
@@ -1067,7 +1067,7 @@ test("failing discovery and AVD queries keep devices safely", async () => {
 		const { result, output } = await captureOutput(() =>
 			cleanDevices({ apply: true, platform: "darwin", now: NOW })
 		);
-		expect(result).toBe(0);
+		expect(result).toEqual({ freed: 0, failed: false });
 		expect(output).toContain("AVD name unknown");
 		const log = await readLog(logPath);
 		expect(log).not.toContain("emu kill");
@@ -1082,12 +1082,26 @@ test("apply reports failed shutdowns without throwing", async () => {
 		const { result, output, errors } = await captureOutput(() =>
 			cleanDevices({ apply: true, platform: "darwin", now: NOW })
 		);
-		expect(result).toBe(0);
+		expect(result).toEqual({ freed: 0, failed: true });
 		expect(output).not.toContain("Shut down");
 		expect(errors).toContain("Failed to shut down simulator");
 		expect(errors).toContain("Failed to shut down emulator");
 		const log = await readLog(logPath);
 		expect(log).toContain("emu kill");
+	});
+});
+
+test("a failed shutdown does not prevent attempts on other devices", async () => {
+	await withFakeBin({ xcrunShutdownFails: true }, async ({ logPath }) => {
+		const { result, output, errors } = await captureOutput(() =>
+			cleanDevices({ apply: true, platform: "darwin", now: NOW })
+		);
+		expect(result).toEqual({ freed: 0, failed: true });
+		expect(errors).toContain("Failed to shut down simulator");
+		expect(output).toContain("Shut down emulator Pixel_9_API_35");
+		const log = await readLog(logPath);
+		expect(log).toContain(`xcrun simctl shutdown ${OLD_SIM}`);
+		expect(log).toContain("adb -s emulator-5554 emu kill");
 	});
 });
 

@@ -10,10 +10,11 @@
  * `dotfiles worktrees` handles them separately, because deleting a worktree
  * loses uncommitted work rather than something regenerable.
  *
- * It only ever runs when invoked. An hourly scheduler used to call it whenever
- * free space ran low, and wiping ~/.gradle/caches under a live Gradle daemon
- * or ~/.pub-cache out from under globally activated Dart tools broke builds
- * mid-session, so nothing schedules it any more.
+ * It runs when invoked and from scheduled fleet cleanup jobs that call
+ * `dot clean --apply`. Dependency download caches are kept while their
+ * filesystem has ample free space or their tool is running, because wiping
+ * ~/.gradle/caches under a live Gradle daemon or ~/.pub-cache under globally
+ * activated Dart tools breaks builds mid-session.
  */
 
 import { Command } from "@jsr/cliffy__command";
@@ -26,7 +27,7 @@ import {
 	statfs,
 	unlink,
 } from "node:fs/promises";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
 	commandExists,
 	printError,
@@ -82,10 +83,15 @@ export { DEFAULT_DEVICE_IDLE_HOURS };
 const SESSION_WORKTREE_RETENTION_DAYS = 30;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
+/** Keep dependency download caches while at least this fraction of their filesystem is free. */
+export const CACHE_AMPLE_FREE_SPACE_RATIO = 0.25;
+
 interface CleanOptions {
 	apply?: boolean;
 	days?: number;
 	only?: string[];
+	/** Delete dependency caches even when free space is ample. */
+	allCaches?: boolean;
 	/** Keep cargo target dirs of projects compiled within the last N days. */
 	cargoKeepDays?: number;
 	/** Keep build artifacts of projects whose source changed in the last N days. */
@@ -94,11 +100,77 @@ interface CleanOptions {
 	deviceHours?: number;
 }
 
-interface Target {
+export interface Target {
 	label: string;
 	path: string;
 	/** Estimate the size from one sample dir instead of walking every file. */
 	estimate?: boolean;
+	/** Dependency download cache: kept when space is ample or its tool is running. */
+	dependencyCache?: boolean;
+	/** Process name patterns that mean this cache's tool is active. */
+	toolProcesses?: string[];
+	/** Process name patterns to ignore even if a tool pattern matches. */
+	excludeProcesses?: string[];
+}
+
+interface CleanCategoryResult {
+	freed: number;
+	failed: boolean;
+}
+
+const cleanSuccess = (freed = 0): CleanCategoryResult => ({
+	freed,
+	failed: false,
+});
+
+const cleanFailure = (freed = 0): CleanCategoryResult => ({
+	freed,
+	failed: true,
+});
+
+/**
+ * Maximum number of `du` children spawned at once while sizing a batch.
+ * Sizing every cache, artifact, trash entry, and toolchain sequentially is a
+ * large part of `dot clean`'s wall time; unbounded `du` would saturate I/O.
+ */
+const SIZE_SCAN_CONCURRENCY = 4;
+
+/** Map over `items` with at most `limit` pending promises, preserving order. */
+export async function mapWithConcurrency<T, R>(
+	items: readonly T[],
+	limit: number,
+	fn: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+	const results: R[] = [];
+	results.length = items.length;
+	let next = 0;
+	const workers = Math.min(items.length, Math.max(1, Math.floor(limit)));
+	await Promise.all(
+		Array.from({ length: workers }, async () => {
+			while (true) {
+				const index = next++;
+				if (index >= items.length) return;
+				results[index] = await fn(items[index], index);
+			}
+		}),
+	);
+	return results;
+}
+
+async function measureSizes(
+	paths: readonly string[],
+): Promise<(number | null)[]> {
+	return await mapWithConcurrency(
+		paths,
+		SIZE_SCAN_CONCURRENCY,
+		(path) => duBytes(path),
+	);
+}
+
+function sumSizes(sizes: readonly (number | null)[]): number {
+	let total = 0;
+	for (const size of sizes) total += size ?? 0;
+	return total;
 }
 
 export function fmtBytes(bytes: number): string {
@@ -160,6 +232,163 @@ export async function freeBytes(
 		// `df` is not installed; statfs was already unavailable.
 		return null;
 	}
+}
+
+/** Free fraction (0–1) of the filesystem holding `path`, read with `statfs`. */
+export async function filesystemFreeRatio(path: string): Promise<number | null> {
+	try {
+		const stats = await statfs(path);
+		const total = stats.blocks * stats.bsize;
+		const available = stats.bavail * stats.bsize;
+		if (
+			!Number.isFinite(total) || !Number.isFinite(available) || total <= 0 ||
+			available < 0
+		) {
+			return null;
+		}
+		return available / total;
+	} catch {
+		// Unreadable filesystem: callers fall back to reclaiming the cache.
+		return null;
+	}
+}
+
+/**
+ * Lower-cased process names currently running, or null when the process list
+ * cannot be read. POSIX uses `ps -A -o comm=`; Windows uses `tasklist`.
+ */
+export async function runningProcessNames(
+	platform: NodeJS.Platform = process.platform,
+): Promise<string[] | null> {
+	const command = platform === "win32"
+		? ["tasklist", "/FO", "CSV", "/NH"]
+		: ["ps", "-A", "-o", "comm="];
+	try {
+		const { success, stdout } = await runCommand(command, {
+			stdout: "piped",
+			stderr: "null",
+		});
+		if (!success || !stdout) return null;
+		const names: string[] = [];
+		if (platform === "win32") {
+			for (const line of stdout.split(/\r?\n/)) {
+				const match = /^"([^"]+)"/.exec(line.trim());
+				if (match) {
+					names.push(
+						basename(match[1]).replace(/\.exe$/i, "").toLowerCase(),
+					);
+				}
+			}
+		} else {
+			for (const line of stdout.split("\n")) {
+				const raw = line.trim();
+				if (!raw) continue;
+				const name = raw.split(/[\\/]/).pop() ?? raw;
+				names.push(name.toLowerCase());
+			}
+		}
+		return names.length > 0 ? names : null;
+	} catch {
+		// `ps`/`tasklist` unavailable: callers keep caches rather than guess.
+		return null;
+	}
+}
+
+export type DependencyCacheKeepReason =
+	| "ample-free-space"
+	| "tool-running"
+	| "processes-unavailable";
+
+export type DependencyCacheDecision =
+	| { keep: false }
+	| {
+		keep: true;
+		reason: DependencyCacheKeepReason;
+		/** Running process that matched, when reason is tool-running. */
+		process?: string;
+	};
+
+/**
+ * Normalize a process name observed in `ps`/`tasklist` for comparison:
+ * lower-case, keep only the basename, drop any arguments/titles from the first
+ * `:` or whitespace, strip `.exe`, a leading `.`, and a trailing `-wrapped`
+ * (including a cut-off suffix when Linux truncates `comm` to 15 characters).
+ */
+export function normalizeProcessName(raw: string): string {
+	let name = raw.trim().toLowerCase();
+	const slash = Math.max(name.lastIndexOf("/"), name.lastIndexOf("\\"));
+	if (slash >= 0) name = name.slice(slash + 1);
+	name = name.split(/[:\s]/, 1)[0] ?? "";
+	if (name.endsWith(".exe")) name = name.slice(0, -4);
+	if (name.endsWith("-wrapped")) {
+		name = name.slice(0, -"-wrapped".length);
+	} else if (name.length === 15) {
+		// Linux cuts `comm` at 15 characters, so `-wrapped` can be truncated.
+		const suffix = "-wrapped";
+		for (let length = suffix.length - 1; length >= 1; length--) {
+			if (name.endsWith(suffix.slice(0, length))) {
+				name = name.slice(0, -length);
+				break;
+			}
+		}
+	}
+	return name.replace(/^\./, "");
+}
+
+function matchesProcessPattern(name: string, pattern: string): boolean {
+	const normalized = normalizeProcessName(pattern);
+	if (normalized.endsWith("*")) {
+		return name.startsWith(normalized.slice(0, -1));
+	}
+	return name === normalized;
+}
+
+export interface DependencyCacheInput {
+	/** Free fraction (0–1) of the cache's filesystem, or null when unreadable. */
+	freeRatio: number | null;
+	/** Running process names, or null when the process list is unavailable. */
+	runningProcesses: readonly string[] | null;
+	/** Process name patterns that mean this cache's tool is active. */
+	toolProcesses: readonly string[];
+	/** Process name patterns to ignore even if a tool pattern matches. */
+	excludeProcesses?: readonly string[];
+	/** Skip the free-space check (--all-caches); never skips the in-use check. */
+	allCaches?: boolean;
+}
+
+/**
+ * Decide whether a dependency download cache must be kept. Unlistable
+ * processes always keep the cache; a running tool always keeps it even with
+ * --all-caches; ample free space keeps it unless --all-caches is set.
+ */
+export function decideDependencyCache(
+	input: DependencyCacheInput,
+): DependencyCacheDecision {
+	if (input.runningProcesses === null) {
+		return { keep: true, reason: "processes-unavailable" };
+	}
+	const excluded = (input.excludeProcesses ?? []).map(normalizeProcessName);
+	const running = input.runningProcesses
+		.map(normalizeProcessName)
+		.filter((name) =>
+			!excluded.some((pattern) => matchesProcessPattern(name, pattern))
+		);
+	for (const name of running) {
+		if (
+			input.toolProcesses.some((tool) => matchesProcessPattern(name, tool))
+		) {
+			return { keep: true, reason: "tool-running", process: name };
+		}
+	}
+	if (
+		!input.allCaches &&
+		input.freeRatio !== null &&
+		Number.isFinite(input.freeRatio) &&
+		input.freeRatio >= CACHE_AMPLE_FREE_SPACE_RATIO
+	) {
+		return { keep: true, reason: "ample-free-space" };
+	}
+	return { keep: false };
 }
 
 /**
@@ -473,17 +702,64 @@ export function cacheTargets(
 	}
 
 	targets.push(
-		{ label: "npm cache", path: join(home, ".npm/_cacache") },
-		{ label: "cargo registry", path: join(home, ".cargo/registry") },
-		{ label: "uv cache", path: join(cache, "uv") },
-		{ label: "deno cache", path: join(cache, "deno") },
-		{ label: "gradle caches", path: join(home, ".gradle/caches") },
-		{ label: "flutter pub cache", path: join(home, ".pub-cache") },
+		{
+			label: "npm cache",
+			path: join(home, ".npm/_cacache"),
+			dependencyCache: true,
+			toolProcesses: ["npm", "npx", "yarn"],
+		},
+		{
+			label: "cargo registry",
+			path: join(home, ".cargo/registry"),
+			dependencyCache: true,
+			toolProcesses: [
+				"cargo",
+				"rustc",
+				"clippy-driver",
+				"rustdoc",
+				"mbx",
+				"mbx-rustc",
+				"cargo-*",
+			],
+		},
+		{
+			label: "uv cache",
+			path: join(cache, "uv"),
+			dependencyCache: true,
+			toolProcesses: ["uv", "uvx"],
+		},
+		{
+			label: "deno cache",
+			path: join(cache, "deno"),
+			dependencyCache: true,
+			toolProcesses: ["deno"],
+		},
+		{
+			label: "gradle caches",
+			path: join(home, ".gradle/caches"),
+			dependencyCache: true,
+			toolProcesses: ["gradle", "java"],
+		},
+		{
+			label: "flutter pub cache",
+			path: join(home, ".pub-cache"),
+			dependencyCache: true,
+			toolProcesses: ["dart", "flutter"],
+		},
 		{ label: "dart analysis cache", path: join(home, ".dartServer") },
 		{ label: "puppeteer browsers", path: join(cache, "puppeteer") },
 		{ label: "Playwright browsers", path: join(cache, "ms-playwright") },
 		{ label: "Solana build cache", path: join(cache, "solana") },
-		{ label: "Nix fetch cache", path: join(cache, "nix") },
+		{
+			label: "Nix fetch cache",
+			path: join(cache, "nix"),
+			dependencyCache: true,
+			// nh and direnv spawn nix/nix-instantiate/nix-shell children, which
+			// the nix-* client pattern covers; the long-running daemons are
+			// excluded because they are always present.
+			toolProcesses: ["nix", "devenv", "nix-*"],
+			excludeProcesses: ["nix-daemon", "determinate-nix*"],
+		},
 		{ label: "gh clone cache", path: join(cache, "gh") },
 		{ label: "Codex runtimes cache", path: join(cache, "codex-runtimes") },
 	);
@@ -494,6 +770,8 @@ export function cacheTargets(
 		targets.push({
 			label: "npm cache (Windows)",
 			path: join(localAppData, "npm-cache"),
+			dependencyCache: true,
+			toolProcesses: ["npm", "npx", "yarn"],
 		});
 	}
 
@@ -509,7 +787,7 @@ export function cacheTargets(
 async function cleanSessions(
 	days: number,
 	apply: boolean,
-): Promise<number> {
+): Promise<CleanCategoryResult> {
 	const cutoffMs = sessionRetentionCutoffMs(days);
 	const worktreeCutoffMs = sessionRetentionCutoffMs(
 		SESSION_WORKTREE_RETENTION_DAYS,
@@ -557,11 +835,7 @@ async function cleanSessions(
 	const worktreeRoot = `${HOME}/.pi/agent/worktrees`;
 	const staleWorktrees = await collectOldDirs(worktreeRoot, worktreeCutoffMs);
 	if (staleWorktrees.length > 0) {
-		let bytes = 0;
-		for (const dir of staleWorktrees) {
-			const size = await duBytes(dir);
-			bytes += size ?? 0;
-		}
+		const bytes = sumSizes(await measureSizes(staleWorktrees));
 		if (apply) {
 			for (const dir of staleWorktrees) {
 				try {
@@ -585,11 +859,15 @@ async function cleanSessions(
 		freed += bytes;
 	}
 
-	return freed;
+	return cleanSuccess(freed);
 }
 
-async function cleanCaches(apply: boolean): Promise<number> {
+async function cleanCaches(
+	apply: boolean,
+	allCaches = false,
+): Promise<CleanCategoryResult> {
 	let freed = 0;
+	let failed = false;
 
 	const clonesDir = await chromeCloneDir();
 	if (clonesDir) {
@@ -613,6 +891,7 @@ async function cleanCaches(apply: boolean): Promise<number> {
 					printInfo(`Chrome code-sign clones: removed ${note}`);
 				} catch (error) {
 					printError(`Failed to remove Chrome code-sign clones: ${error}`);
+					failed = true;
 				}
 			} else {
 				printInfo(`Chrome code-sign clones: ${note}`);
@@ -621,9 +900,36 @@ async function cleanCaches(apply: boolean): Promise<number> {
 		}
 	}
 
-	for (const target of cacheTargets()) {
-		const bytes = await duBytes(target.path);
-		if (bytes === null || bytes === 0) continue;
+	const targets = cacheTargets();
+	const targetSizes = await measureSizes(
+		targets.map((target) => target.path),
+	);
+	for (let index = 0; index < targets.length; index++) {
+		const target = targets[index];
+		const bytes = targetSizes[index];
+		if (bytes === null || bytes === undefined || bytes === 0) continue;
+		if (target.dependencyCache) {
+			const freeRatio = await filesystemFreeRatio(target.path);
+			const decision = decideDependencyCache({
+				freeRatio,
+				runningProcesses: await runningProcessNames(),
+				toolProcesses: target.toolProcesses ?? [],
+				excludeProcesses: target.excludeProcesses,
+				allCaches,
+			});
+			if (decision.keep) {
+				const threshold = Math.round(CACHE_AMPLE_FREE_SPACE_RATIO * 100);
+				const reason = decision.reason === "tool-running"
+					? `${decision.process} is running`
+					: decision.reason === "ample-free-space"
+					? `filesystem has ${
+						Math.round((freeRatio ?? 0) * 100)
+					}% free (threshold ${threshold}%)`
+					: "process list unavailable; cannot confirm the tool is idle";
+				printInfo(`${target.label}: kept ${fmtBytes(bytes)} — ${reason}`);
+				continue;
+			}
+		}
 		if (apply) {
 			try {
 				const privileged = await removeCachePath(target.path);
@@ -635,6 +941,7 @@ async function cleanCaches(apply: boolean): Promise<number> {
 				printInfo(
 					`Clear it with \`sudo rm -rf "${target.path}"\` once sudo is available`,
 				);
+				failed = true;
 				continue;
 			}
 		} else {
@@ -674,9 +981,7 @@ async function cleanCaches(apply: boolean): Promise<number> {
 			} else if (removable.length === 0) {
 				printInfo(`pnpm store (${storeRoot}): nothing to remove`);
 			} else {
-				for (const target of removable) {
-					bytes += (await duBytes(target)) ?? 0;
-				}
+				bytes = sumSizes(await measureSizes(removable));
 				if (apply) {
 					for (const target of removable) {
 						try {
@@ -690,6 +995,7 @@ async function cleanCaches(apply: boolean): Promise<number> {
 								`Clear it with \`sudo rm -rf "${target}"\` once sudo is available`,
 							);
 							bytes = 0;
+							failed = true;
 						}
 					}
 				} else {
@@ -705,7 +1011,15 @@ async function cleanCaches(apply: boolean): Promise<number> {
 				// no project or global package points at.
 				if (apply && referenced.length > 0) {
 					printInfo("Pruning the active pnpm store…");
-					await runCommand(["pnpm", "store", "prune"]);
+					const { success } = await runCommand([
+						"pnpm",
+						"store",
+						"prune",
+					]);
+					if (!success) {
+						printError("pnpm store prune failed; see output above");
+						failed = true;
+					}
 				}
 			}
 		}
@@ -720,13 +1034,18 @@ async function cleanCaches(apply: boolean): Promise<number> {
 				"delete",
 				"unavailable",
 			]);
-			if (success) printSuccess("Unavailable simulators deleted");
+			if (success) {
+				printSuccess("Unavailable simulators deleted");
+			} else {
+				printError("xcrun simctl delete unavailable failed");
+				failed = true;
+			}
 		} else {
 			printInfo("Simulators: `xcrun simctl delete unavailable` on --apply");
 		}
 	}
 
-	return freed;
+	return failed ? cleanFailure(freed) : cleanSuccess(freed);
 }
 
 /** `pnpm store path` — the content-addressable package cache location. */
@@ -837,12 +1156,12 @@ async function readDirNames(path: string): Promise<string[]> {
 async function cleanCargoTargets(
 	apply: boolean,
 	keepDays: number,
-): Promise<number> {
+): Promise<CleanCategoryResult> {
 	if (!(await commandExists("cargo-clean-all"))) {
 		printWarning(
 			"cargo-clean-all not found; skipping Rust target directory cleanup",
 		);
-		return 0;
+		return cleanSuccess();
 	}
 
 	const note = keepDays > 0
@@ -853,18 +1172,22 @@ async function cleanCargoTargets(
 			arg === "--yes" ? "--dry-run" : arg
 		);
 		printInfo(`Rust target directories (${note}); previewing:`);
-		await runCommand(args);
-		return 0;
+		const { success } = await runCommand(args);
+		if (!success) {
+			printError("cargo-clean-all preview failed; see output above");
+			return cleanFailure();
+		}
+		return cleanSuccess();
 	}
 
 	printInfo(`Rust target directories (${note}):`);
 	const { success } = await runCommand(cargoCleanAllArgs(keepDays, HOME));
 	if (!success) {
 		printError("cargo-clean-all failed; see output above");
-		return 0;
+		return cleanFailure();
 	}
 	printSuccess("Rust target directories cleaned");
-	return 0;
+	return cleanSuccess();
 }
 
 /**
@@ -872,10 +1195,10 @@ async function cleanCargoTargets(
  * object store and managed target directories, so deleting them by hand is not
  * safe; its GC protects active builds and evicts to the configured budgets.
  */
-async function cleanMbx(apply: boolean): Promise<number> {
+async function cleanMbx(apply: boolean): Promise<CleanCategoryResult> {
 	if (!(await commandExists("mbx"))) {
 		printWarning("mbx not found; skipping shared Rust build cache cleanup");
-		return 0;
+		return cleanSuccess();
 	}
 
 	const { success, stdout } = await runCommand(mbxGcArgs(apply), {
@@ -884,7 +1207,7 @@ async function cleanMbx(apply: boolean): Promise<number> {
 	const report = parseMbxGcReport(stdout ?? "");
 	if (!success) {
 		printError("mbx gc failed; see output above");
-		return 0;
+		return cleanFailure();
 	}
 
 	const verb = apply ? "evicted" : "would evict";
@@ -894,7 +1217,7 @@ async function cleanMbx(apply: boolean): Promise<number> {
 		} remains)`,
 	);
 	if (apply) printSuccess("mbx shared build cache collected");
-	return report.removedBytes;
+	return cleanSuccess(report.removedBytes);
 }
 
 /**
@@ -910,7 +1233,7 @@ async function cleanMbx(apply: boolean): Promise<number> {
 async function cleanProjects(
 	apply: boolean,
 	keepDays: number,
-): Promise<number> {
+): Promise<CleanCategoryResult> {
 	const roots = await existingProjectRoots();
 	if (roots.length === 0) {
 		const configured = projectRoots().map((root) => displayPath(root));
@@ -919,11 +1242,11 @@ async function cleanProjects(
 				configured.join(", ")
 			}); skipping project build artifacts`,
 		);
-		return 0;
+		return cleanSuccess();
 	}
 	if (!(await commandExists("git"))) {
 		printWarning("git not found; skipping project build artifacts");
-		return 0;
+		return cleanSuccess();
 	}
 
 	const cutoff = keepDays > 0
@@ -949,23 +1272,25 @@ async function cleanProjects(
 	}
 	if (stale.length === 0) {
 		printInfo("No stale project artifacts");
-		return 0;
+		return cleanSuccess();
 	}
 
-	const sized: { hit: ArtifactHit; bytes: number }[] = [];
-	for (const hit of stale) {
-		sized.push({ hit, bytes: (await duBytes(hit.path)) ?? 0 });
-	}
+	const sizes = await measureSizes(stale.map((hit) => hit.path));
+	const sized = stale.map((hit, index) => ({
+		hit,
+		bytes: sizes[index] ?? 0,
+	}));
 	sized.sort((a, b) => b.bytes - a.bytes);
 
 	if (!apply) {
 		for (const { hit, bytes } of sized) {
 			printInfo(`  ${hit.path} — ${fmtBytes(bytes)}`);
 		}
-		return sized.reduce((total, { bytes }) => total + bytes, 0);
+		return cleanSuccess(sized.reduce((total, { bytes }) => total + bytes, 0));
 	}
 
 	let freed = 0;
+	let failed = false;
 	for (const { hit, bytes } of sized) {
 		try {
 			const privileged = await removeCachePath(hit.path);
@@ -980,17 +1305,18 @@ async function cleanProjects(
 			printInfo(
 				`Clear it with \`sudo rm -rf "${hit.path}"\` once sudo is available`,
 			);
+			failed = true;
 		}
 	}
-	return freed;
+	return failed ? cleanFailure(freed) : cleanSuccess(freed);
 }
 
-async function cleanNix(apply: boolean): Promise<number> {
+async function cleanNix(apply: boolean): Promise<CleanCategoryResult> {
 	if (!(await commandExists("nix-collect-garbage"))) {
 		printWarning(
 			"nix-collect-garbage not found; skipping nix garbage collection",
 		);
-		return 0;
+		return cleanSuccess();
 	}
 
 	// `nh clean user` never needs elevation (unlike `nh clean all`, which wants
@@ -998,6 +1324,7 @@ async function cleanNix(apply: boolean): Promise<number> {
 	// user profiles, direnv gcroots, and a full store GC, so it is a superset of
 	// the old `nix-collect-garbage -d`.
 	if (await commandExists("nh")) {
+		let failed = false;
 		if (apply) {
 			printInfo(
 				"Running `nh clean user` (old generations, gcroots, store GC)…",
@@ -1007,6 +1334,7 @@ async function cleanNix(apply: boolean): Promise<number> {
 				printSuccess("Nix user profiles and store garbage collected");
 			} else {
 				printError("nh clean user failed; see output above");
+				failed = true;
 			}
 			// Opportunistic: also clean system generations when sudo happens to be
 			// cached (e.g. right after a rebuild). Fails silently otherwise.
@@ -1028,12 +1356,16 @@ async function cleanNix(apply: boolean): Promise<number> {
 			}
 		} else {
 			printInfo("Running `nh clean user --dry`:");
-			await runCommand(["nh", "clean", "user", "--dry"]);
+			const { success } = await runCommand(["nh", "clean", "user", "--dry"]);
+			if (!success) {
+				printError("nh clean user --dry failed; see output above");
+				failed = true;
+			}
 			printInfo(
 				"System profiles: `sudo nh clean all` when sudo is available",
 			);
 		}
-		return 0;
+		return failed ? cleanFailure() : cleanSuccess();
 	}
 
 	if (apply) {
@@ -1041,16 +1373,19 @@ async function cleanNix(apply: boolean): Promise<number> {
 			"Running `nix-collect-garbage -d` (old generations + unreferenced store paths)…",
 		);
 		const { success } = await runCommand(["nix-collect-garbage", "-d"]);
-		if (success) printSuccess("Nix store garbage collected");
-		return 0;
+		if (success) {
+			printSuccess("Nix store garbage collected");
+			return cleanSuccess();
+		}
+		printError("nix-collect-garbage -d failed; see output above");
+		return cleanFailure();
 	}
 	printInfo("Nix store: `nix-collect-garbage -d` on --apply");
-	return 0;
+	return cleanSuccess();
 }
 
-async function cleanTrash(apply: boolean): Promise<number> {
+async function cleanTrash(apply: boolean): Promise<CleanCategoryResult> {
 	const removals: string[] = [];
-	let bytes = 0;
 	for (const trash of trashRoots(HOME, process.env, process.platform)) {
 		let names: string[];
 		try {
@@ -1060,12 +1395,12 @@ async function cleanTrash(apply: boolean): Promise<number> {
 			continue;
 		}
 		for (const name of names) {
-			const path = join(trash, name);
-			bytes += (await duBytes(path)) ?? 0;
-			removals.push(path);
+			removals.push(join(trash, name));
 		}
 	}
-	if (removals.length === 0 || bytes === 0) return 0;
+	if (removals.length === 0) return cleanSuccess();
+	const bytes = sumSizes(await measureSizes(removals));
+	if (bytes === 0) return cleanSuccess();
 	if (apply) {
 		try {
 			for (const path of removals) {
@@ -1074,26 +1409,29 @@ async function cleanTrash(apply: boolean): Promise<number> {
 			printInfo(`Trash: emptied ${fmtBytes(bytes)}`);
 		} catch (error) {
 			printError(`Failed to empty Trash: ${error}`);
-			return 0;
+			return cleanFailure();
 		}
 	} else {
 		printInfo(`Trash: ${fmtBytes(bytes)}`);
 	}
-	return bytes;
+	return cleanSuccess(bytes);
 }
 
 /** Uninstall rust toolchains except stable and the newest nightly. */
-async function cleanRustup(apply: boolean): Promise<number> {
+async function cleanRustup(apply: boolean): Promise<CleanCategoryResult> {
 	const toolchainsDir = `${HOME}/.rustup/toolchains`;
 	const names: string[] = [];
 	try {
 		for (const entry of await readdir(toolchainsDir, { withFileTypes: true })) {
 			if (entry.isDirectory()) names.push(entry.name);
 		}
-	} catch {
-		return 0;
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+			return cleanSuccess();
+		}
+		throw error;
 	}
-	if (names.length === 0) return 0;
+	if (names.length === 0) return cleanSuccess();
 
 	// The floating `nightly-<target>` dir is what `rustfmt +nightly` resolves to;
 	// keep it plus stable and the newest dated nightly. `.bak-*` dirs are always
@@ -1111,16 +1449,25 @@ async function cleanRustup(apply: boolean): Promise<number> {
 	if (nightlies.length > 0) keep.add(nightlies[nightlies.length - 1]);
 
 	const removals = names.filter((name) => !keep.has(name));
-	if (removals.length === 0) return 0;
+	if (removals.length === 0) return cleanSuccess();
 
-	let bytes = 0;
-	for (const name of removals) {
-		const size = await duBytes(`${toolchainsDir}/${name}`);
-		bytes += size ?? 0;
+	// `rustup` owns its toolchain directories; never delete them by hand when
+	// the binary is missing. Skip only this category so later ones still run.
+	if (!(await commandExists("rustup"))) {
+		printWarning("rustup not found; skipping old Rust toolchain cleanup");
+		return cleanSuccess();
 	}
 
+	const sizes = await measureSizes(
+		removals.map((name) => `${toolchainsDir}/${name}`),
+	);
+	const bytes = sumSizes(sizes);
+
 	if (apply) {
-		for (const name of removals) {
+		let freed = 0;
+		let failed = false;
+		for (let index = 0; index < removals.length; index++) {
+			const name = removals[index];
 			printInfo(`rustup toolchain uninstall ${name}…`);
 			const { success } = await runCommand([
 				"rustup",
@@ -1130,21 +1477,23 @@ async function cleanRustup(apply: boolean): Promise<number> {
 			]);
 			if (success) {
 				printSuccess(`Removed ${name}`);
+				freed += sizes[index] ?? 0;
 			} else {
 				printError(`Failed to remove ${name}`);
+				failed = true;
 			}
 		}
-	} else {
-		printInfo(
-			`${removals.length} old toolchains (keeping stable + ${
-				nightlies[nightlies.length - 1] ?? "none"
-			}): ${fmtBytes(bytes)}`,
-		);
-		for (const name of removals) {
-			printInfo(`  - ${name}`);
-		}
+		return failed ? cleanFailure(freed) : cleanSuccess(freed);
 	}
-	return bytes;
+	printInfo(
+		`${removals.length} old toolchains (keeping stable + ${
+			nightlies[nightlies.length - 1] ?? "none"
+		}): ${fmtBytes(bytes)}`,
+	);
+	for (const name of removals) {
+		printInfo(`  - ${name}`);
+	}
+	return cleanSuccess(bytes);
 }
 
 /** Warning text when fseventsd's resident set exceeds the 4 GiB threshold. */
@@ -1185,18 +1534,18 @@ interface CleanDevicesOptions {
  */
 export async function cleanDevices(
 	options: CleanDevicesOptions,
-): Promise<number> {
+): Promise<CleanCategoryResult> {
 	const apply = options.apply;
 	const hours = options.hours ?? DEFAULT_DEVICE_IDLE_HOURS;
 	const platform = options.platform ?? process.platform;
 	if (platform !== "darwin") {
 		printInfo("Device shutdown is macOS-only; skipping");
-		return 0;
+		return cleanSuccess();
 	}
 	const hoursError = validateDeviceHours(hours);
 	if (hoursError) {
 		printError(hoursError);
-		return 0;
+		return cleanFailure();
 	}
 
 	const processes = options.processes === undefined
@@ -1256,7 +1605,7 @@ export async function cleanDevices(
 
 	if (decisions.length === 0) {
 		printInfo("No booted iOS simulators or running Android emulators found");
-		return 0;
+		return cleanSuccess();
 	}
 	const simulatorCount = decisions.filter((device) => device.kind === "ios")
 		.length;
@@ -1287,7 +1636,7 @@ export async function cleanDevices(
 		printInfo(
 			`No devices booted more than ${hours}h ago with no detected client`,
 		);
-		return 0;
+		return cleanSuccess();
 	}
 	printWarning(
 		"Eligibility is boot age plus no detected client right now, not elapsed idle time; paused sessions may qualify",
@@ -1296,10 +1645,11 @@ export async function cleanDevices(
 		printInfo(
 			`${eligible.length} device(s) booted more than ${hours}h ago with no detected client; pass --apply to shut them down`,
 		);
-		return 0;
+		return cleanSuccess();
 	}
 
 	let shutDown = 0;
+	let failed = false;
 	for (const device of eligible) {
 		const success = device.kind === "ios"
 			? await shutdownSimulator(device.id)
@@ -1309,11 +1659,12 @@ export async function cleanDevices(
 			shutDown++;
 			printSuccess(`Shut down ${kind} ${device.name} [${device.id}]`);
 		} else {
+			failed = true;
 			printError(`Failed to shut down ${kind} ${device.name} [${device.id}]`);
 		}
 	}
 	if (shutDown > 0) printSuccess(`Shut down ${shutDown} device(s)`);
-	return 0;
+	return failed ? cleanFailure() : cleanSuccess();
 }
 
 /** Big items that need human judgment; never auto-deleted. */
@@ -1400,6 +1751,23 @@ function printSummary(freed: number, apply: boolean): void {
 	}
 }
 
+/**
+ * Run one cleanup category, reporting an unexpected error instead of letting
+ * it abort the remaining categories.
+ */
+async function runCleanCategory(
+	category: string,
+	run: () => Promise<CleanCategoryResult>,
+): Promise<CleanCategoryResult> {
+	try {
+		return await run();
+	} catch (error) {
+		const message = error instanceof Error ? error.message : String(error);
+		printError(`${category} category failed: ${message}`);
+		return cleanFailure();
+	}
+}
+
 export const cleanCommand = new Command()
 	.description(
 		"Reclaim disk space: stale AI session transcripts, regenerable caches, project build artifacts (node_modules, build, Pods, …), Rust target dirs, mbx shared build cache, nix GC; opt-in simulator/emulator shutdown on macOS (boot age + no detected client; paused sessions may qualify). Dry-run by default.",
@@ -1414,6 +1782,10 @@ export const cleanCommand = new Command()
 		"--only <category:string>",
 		"Limit to a category: sessions, caches, cargo, mbx, projects, nix, rustup, trash, devices (opt-in, macOS; repeatable)",
 		{ collect: true },
+	)
+	.option(
+		"--all-caches",
+		"Delete dependency download caches even when free space is ample (still keeps caches whose tool is running)",
 	)
 	.option(
 		"--cargo-keep-days <days:number>",
@@ -1461,45 +1833,63 @@ export const cleanCommand = new Command()
 		}
 
 		let freed = 0;
+		let failed = false;
+		const runCategory = async (
+			category: string,
+			run: () => Promise<CleanCategoryResult>,
+		) => {
+			const result = await runCleanCategory(category, run);
+			freed += result.freed;
+			if (result.failed) failed = true;
+		};
+
 		if (wants("sessions")) {
 			printInfo(`AI session history older than ${days} days:`);
-			freed += await cleanSessions(days, apply);
+			await runCategory("sessions", () => cleanSessions(days, apply));
 		}
 		if (wants("caches")) {
 			printInfo("Regenerable caches:");
-			freed += await cleanCaches(apply);
+			await runCategory(
+				"caches",
+				() => cleanCaches(apply, options.allCaches ?? false),
+			);
 		}
 		if (wants("cargo")) {
-			freed += await cleanCargoTargets(apply, cargoKeepDays);
+			await runCategory("cargo", () => cleanCargoTargets(apply, cargoKeepDays));
 		}
 		if (wants("mbx")) {
-			freed += await cleanMbx(apply);
+			await runCategory("mbx", () => cleanMbx(apply));
 		}
 		if (wants("projects")) {
-			const roots = await existingProjectRoots();
-			const displayRoots = (roots.length > 0 ? roots : projectRoots())
-				.map((root) => displayPath(root))
-				.join(", ");
-			printInfo(
-				`Project build artifacts in ${displayRoots} (keeping projects touched in the last ${projectsKeepDays} days):`,
-			);
-			freed += await cleanProjects(apply, projectsKeepDays);
+			await runCategory("projects", async () => {
+				const roots = await existingProjectRoots();
+				const displayRoots = (roots.length > 0 ? roots : projectRoots())
+					.map((root) => displayPath(root))
+					.join(", ");
+				printInfo(
+					`Project build artifacts in ${displayRoots} (keeping projects touched in the last ${projectsKeepDays} days):`,
+				);
+				return await cleanProjects(apply, projectsKeepDays);
+			});
 		}
 		if (wants("nix")) {
-			freed += await cleanNix(apply);
+			await runCategory("nix", () => cleanNix(apply));
 		}
 		if (wants("rustup")) {
 			printInfo("Rust toolchains (keeping stable + newest nightly):");
-			freed += await cleanRustup(apply);
+			await runCategory("rustup", () => cleanRustup(apply));
 		}
 		if (wants("trash")) {
-			freed += await cleanTrash(apply);
+			await runCategory("trash", () => cleanTrash(apply));
 		}
 		if (wants("devices")) {
 			printInfo(
 				`iOS simulators and Android emulators (booted more than ${deviceHours}h ago with no detected client; macOS only):`,
 			);
-			freed += await cleanDevices({ apply, hours: deviceHours });
+			await runCategory(
+				"devices",
+				() => cleanDevices({ apply, hours: deviceHours }),
+			);
 		}
 
 		if (!apply) await printManualReviewTargets();
@@ -1512,5 +1902,10 @@ export const cleanCommand = new Command()
 					`Free space: ${fmtBytes(free)} → ${fmtBytes(after)}`,
 				);
 			}
+		}
+
+		if (failed) {
+			printError("One or more cleanup categories failed");
+			process.exitCode = 1;
 		}
 	});
