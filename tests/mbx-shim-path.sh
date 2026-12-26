@@ -56,7 +56,16 @@ make_home() {
 
 run_zsh() {
 	local home="$1" path="$2"
-	env -i HOME="$home" USER=test PATH="$path" "$ZSH_BIN" -c 'command -v cargo; printf "%s\n" "$PATH"'
+	# Skip startup files because system rc such as nix-darwin's /etc/zshenv
+	# resets PATH. Restore the fixture PATH after startup, then source the
+	# local .zshenv explicitly to exercise the real configuration.
+	env -i HOME="$home" USER=test PATH="$path" "$ZSH_BIN" -f -c '
+		PATH="$1"
+		export PATH
+		. "$HOME/.zshenv"
+		command -v cargo
+		printf "%s\n" "$PATH"
+	' _ "$path"
 }
 
 run_bash() {
