@@ -82,6 +82,66 @@ interface Target {
 	estimate?: boolean;
 }
 
+interface CleanCategoryResult {
+	freed: number;
+	failed: boolean;
+}
+
+const cleanSuccess = (freed = 0): CleanCategoryResult => ({
+	freed,
+	failed: false,
+});
+
+const cleanFailure = (freed = 0): CleanCategoryResult => ({
+	freed,
+	failed: true,
+});
+
+/**
+ * Maximum number of `du` children spawned at once while sizing a batch.
+ * Sizing every cache, artifact, trash entry, and toolchain sequentially is a
+ * large part of `dot clean`'s wall time; unbounded `du` would saturate I/O.
+ */
+const SIZE_SCAN_CONCURRENCY = 4;
+
+/** Map over `items` with at most `limit` pending promises, preserving order. */
+export async function mapWithConcurrency<T, R>(
+	items: readonly T[],
+	limit: number,
+	fn: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+	const results: R[] = [];
+	results.length = items.length;
+	let next = 0;
+	const workers = Math.min(items.length, Math.max(1, Math.floor(limit)));
+	await Promise.all(
+		Array.from({ length: workers }, async () => {
+			while (true) {
+				const index = next++;
+				if (index >= items.length) return;
+				results[index] = await fn(items[index], index);
+			}
+		}),
+	);
+	return results;
+}
+
+async function measureSizes(
+	paths: readonly string[],
+): Promise<(number | null)[]> {
+	return await mapWithConcurrency(
+		paths,
+		SIZE_SCAN_CONCURRENCY,
+		(path) => duBytes(path),
+	);
+}
+
+function sumSizes(sizes: readonly (number | null)[]): number {
+	let total = 0;
+	for (const size of sizes) total += size ?? 0;
+	return total;
+}
+
 export function fmtBytes(bytes: number): string {
 	if (bytes < 1024) return `${bytes} B`;
 	const units = ["KB", "MB", "GB", "TB"];
@@ -468,7 +528,7 @@ export function cacheTargets(
 async function cleanSessions(
 	days: number,
 	apply: boolean,
-): Promise<number> {
+): Promise<CleanCategoryResult> {
 	const cutoffMs = sessionRetentionCutoffMs(days);
 	const worktreeCutoffMs = sessionRetentionCutoffMs(
 		SESSION_WORKTREE_RETENTION_DAYS,
@@ -516,11 +576,7 @@ async function cleanSessions(
 	const worktreeRoot = `${HOME}/.pi/agent/worktrees`;
 	const staleWorktrees = await collectOldDirs(worktreeRoot, worktreeCutoffMs);
 	if (staleWorktrees.length > 0) {
-		let bytes = 0;
-		for (const dir of staleWorktrees) {
-			const size = await duBytes(dir);
-			bytes += size ?? 0;
-		}
+		const bytes = sumSizes(await measureSizes(staleWorktrees));
 		if (apply) {
 			for (const dir of staleWorktrees) {
 				try {
@@ -544,11 +600,12 @@ async function cleanSessions(
 		freed += bytes;
 	}
 
-	return freed;
+	return cleanSuccess(freed);
 }
 
-async function cleanCaches(apply: boolean): Promise<number> {
+async function cleanCaches(apply: boolean): Promise<CleanCategoryResult> {
 	let freed = 0;
+	let failed = false;
 
 	const clonesDir = await chromeCloneDir();
 	if (clonesDir) {
@@ -572,6 +629,7 @@ async function cleanCaches(apply: boolean): Promise<number> {
 					printInfo(`Chrome code-sign clones: removed ${note}`);
 				} catch (error) {
 					printError(`Failed to remove Chrome code-sign clones: ${error}`);
+					failed = true;
 				}
 			} else {
 				printInfo(`Chrome code-sign clones: ${note}`);
@@ -580,9 +638,14 @@ async function cleanCaches(apply: boolean): Promise<number> {
 		}
 	}
 
-	for (const target of cacheTargets()) {
-		const bytes = await duBytes(target.path);
-		if (bytes === null || bytes === 0) continue;
+	const targets = cacheTargets();
+	const targetSizes = await measureSizes(
+		targets.map((target) => target.path),
+	);
+	for (let index = 0; index < targets.length; index++) {
+		const target = targets[index];
+		const bytes = targetSizes[index];
+		if (bytes === null || bytes === undefined || bytes === 0) continue;
 		if (apply) {
 			try {
 				const privileged = await removeCachePath(target.path);
@@ -594,6 +657,7 @@ async function cleanCaches(apply: boolean): Promise<number> {
 				printInfo(
 					`Clear it with \`sudo rm -rf "${target.path}"\` once sudo is available`,
 				);
+				failed = true;
 				continue;
 			}
 		} else {
@@ -633,9 +697,7 @@ async function cleanCaches(apply: boolean): Promise<number> {
 			} else if (removable.length === 0) {
 				printInfo(`pnpm store (${storeRoot}): nothing to remove`);
 			} else {
-				for (const target of removable) {
-					bytes += (await duBytes(target)) ?? 0;
-				}
+				bytes = sumSizes(await measureSizes(removable));
 				if (apply) {
 					for (const target of removable) {
 						try {
@@ -649,6 +711,7 @@ async function cleanCaches(apply: boolean): Promise<number> {
 								`Clear it with \`sudo rm -rf "${target}"\` once sudo is available`,
 							);
 							bytes = 0;
+							failed = true;
 						}
 					}
 				} else {
@@ -664,7 +727,15 @@ async function cleanCaches(apply: boolean): Promise<number> {
 				// no project or global package points at.
 				if (apply && referenced.length > 0) {
 					printInfo("Pruning the active pnpm store…");
-					await runCommand(["pnpm", "store", "prune"]);
+					const { success } = await runCommand([
+						"pnpm",
+						"store",
+						"prune",
+					]);
+					if (!success) {
+						printError("pnpm store prune failed; see output above");
+						failed = true;
+					}
 				}
 			}
 		}
@@ -679,13 +750,18 @@ async function cleanCaches(apply: boolean): Promise<number> {
 				"delete",
 				"unavailable",
 			]);
-			if (success) printSuccess("Unavailable simulators deleted");
+			if (success) {
+				printSuccess("Unavailable simulators deleted");
+			} else {
+				printError("xcrun simctl delete unavailable failed");
+				failed = true;
+			}
 		} else {
 			printInfo("Simulators: `xcrun simctl delete unavailable` on --apply");
 		}
 	}
 
-	return freed;
+	return failed ? cleanFailure(freed) : cleanSuccess(freed);
 }
 
 /** `pnpm store path` — the content-addressable package cache location. */
@@ -796,12 +872,12 @@ async function readDirNames(path: string): Promise<string[]> {
 async function cleanCargoTargets(
 	apply: boolean,
 	keepDays: number,
-): Promise<number> {
+): Promise<CleanCategoryResult> {
 	if (!(await commandExists("cargo-clean-all"))) {
 		printWarning(
 			"cargo-clean-all not found; skipping Rust target directory cleanup",
 		);
-		return 0;
+		return cleanSuccess();
 	}
 
 	const note = keepDays > 0
@@ -812,18 +888,22 @@ async function cleanCargoTargets(
 			arg === "--yes" ? "--dry-run" : arg
 		);
 		printInfo(`Rust target directories (${note}); previewing:`);
-		await runCommand(args);
-		return 0;
+		const { success } = await runCommand(args);
+		if (!success) {
+			printError("cargo-clean-all preview failed; see output above");
+			return cleanFailure();
+		}
+		return cleanSuccess();
 	}
 
 	printInfo(`Rust target directories (${note}):`);
 	const { success } = await runCommand(cargoCleanAllArgs(keepDays, HOME));
 	if (!success) {
 		printError("cargo-clean-all failed; see output above");
-		return 0;
+		return cleanFailure();
 	}
 	printSuccess("Rust target directories cleaned");
-	return 0;
+	return cleanSuccess();
 }
 
 /**
@@ -831,10 +911,10 @@ async function cleanCargoTargets(
  * object store and managed target directories, so deleting them by hand is not
  * safe; its GC protects active builds and evicts to the configured budgets.
  */
-async function cleanMbx(apply: boolean): Promise<number> {
+async function cleanMbx(apply: boolean): Promise<CleanCategoryResult> {
 	if (!(await commandExists("mbx"))) {
 		printWarning("mbx not found; skipping shared Rust build cache cleanup");
-		return 0;
+		return cleanSuccess();
 	}
 
 	const { success, stdout } = await runCommand(mbxGcArgs(apply), {
@@ -843,7 +923,7 @@ async function cleanMbx(apply: boolean): Promise<number> {
 	const report = parseMbxGcReport(stdout ?? "");
 	if (!success) {
 		printError("mbx gc failed; see output above");
-		return 0;
+		return cleanFailure();
 	}
 
 	const verb = apply ? "evicted" : "would evict";
@@ -853,7 +933,7 @@ async function cleanMbx(apply: boolean): Promise<number> {
 		} remains)`,
 	);
 	if (apply) printSuccess("mbx shared build cache collected");
-	return report.removedBytes;
+	return cleanSuccess(report.removedBytes);
 }
 
 /**
@@ -869,7 +949,7 @@ async function cleanMbx(apply: boolean): Promise<number> {
 async function cleanProjects(
 	apply: boolean,
 	keepDays: number,
-): Promise<number> {
+): Promise<CleanCategoryResult> {
 	const roots = await existingProjectRoots();
 	if (roots.length === 0) {
 		const configured = projectRoots().map((root) => displayPath(root));
@@ -878,11 +958,11 @@ async function cleanProjects(
 				configured.join(", ")
 			}); skipping project build artifacts`,
 		);
-		return 0;
+		return cleanSuccess();
 	}
 	if (!(await commandExists("git"))) {
 		printWarning("git not found; skipping project build artifacts");
-		return 0;
+		return cleanSuccess();
 	}
 
 	const cutoff = keepDays > 0
@@ -908,23 +988,25 @@ async function cleanProjects(
 	}
 	if (stale.length === 0) {
 		printInfo("No stale project artifacts");
-		return 0;
+		return cleanSuccess();
 	}
 
-	const sized: { hit: ArtifactHit; bytes: number }[] = [];
-	for (const hit of stale) {
-		sized.push({ hit, bytes: (await duBytes(hit.path)) ?? 0 });
-	}
+	const sizes = await measureSizes(stale.map((hit) => hit.path));
+	const sized = stale.map((hit, index) => ({
+		hit,
+		bytes: sizes[index] ?? 0,
+	}));
 	sized.sort((a, b) => b.bytes - a.bytes);
 
 	if (!apply) {
 		for (const { hit, bytes } of sized) {
 			printInfo(`  ${hit.path} — ${fmtBytes(bytes)}`);
 		}
-		return sized.reduce((total, { bytes }) => total + bytes, 0);
+		return cleanSuccess(sized.reduce((total, { bytes }) => total + bytes, 0));
 	}
 
 	let freed = 0;
+	let failed = false;
 	for (const { hit, bytes } of sized) {
 		try {
 			const privileged = await removeCachePath(hit.path);
@@ -939,17 +1021,18 @@ async function cleanProjects(
 			printInfo(
 				`Clear it with \`sudo rm -rf "${hit.path}"\` once sudo is available`,
 			);
+			failed = true;
 		}
 	}
-	return freed;
+	return failed ? cleanFailure(freed) : cleanSuccess(freed);
 }
 
-async function cleanNix(apply: boolean): Promise<number> {
+async function cleanNix(apply: boolean): Promise<CleanCategoryResult> {
 	if (!(await commandExists("nix-collect-garbage"))) {
 		printWarning(
 			"nix-collect-garbage not found; skipping nix garbage collection",
 		);
-		return 0;
+		return cleanSuccess();
 	}
 
 	// `nh clean user` never needs elevation (unlike `nh clean all`, which wants
@@ -957,6 +1040,7 @@ async function cleanNix(apply: boolean): Promise<number> {
 	// user profiles, direnv gcroots, and a full store GC, so it is a superset of
 	// the old `nix-collect-garbage -d`.
 	if (await commandExists("nh")) {
+		let failed = false;
 		if (apply) {
 			printInfo(
 				"Running `nh clean user` (old generations, gcroots, store GC)…",
@@ -966,6 +1050,7 @@ async function cleanNix(apply: boolean): Promise<number> {
 				printSuccess("Nix user profiles and store garbage collected");
 			} else {
 				printError("nh clean user failed; see output above");
+				failed = true;
 			}
 			// Opportunistic: also clean system generations when sudo happens to be
 			// cached (e.g. right after a rebuild). Fails silently otherwise.
@@ -987,12 +1072,16 @@ async function cleanNix(apply: boolean): Promise<number> {
 			}
 		} else {
 			printInfo("Running `nh clean user --dry`:");
-			await runCommand(["nh", "clean", "user", "--dry"]);
+			const { success } = await runCommand(["nh", "clean", "user", "--dry"]);
+			if (!success) {
+				printError("nh clean user --dry failed; see output above");
+				failed = true;
+			}
 			printInfo(
 				"System profiles: `sudo nh clean all` when sudo is available",
 			);
 		}
-		return 0;
+		return failed ? cleanFailure() : cleanSuccess();
 	}
 
 	if (apply) {
@@ -1000,16 +1089,19 @@ async function cleanNix(apply: boolean): Promise<number> {
 			"Running `nix-collect-garbage -d` (old generations + unreferenced store paths)…",
 		);
 		const { success } = await runCommand(["nix-collect-garbage", "-d"]);
-		if (success) printSuccess("Nix store garbage collected");
-		return 0;
+		if (success) {
+			printSuccess("Nix store garbage collected");
+			return cleanSuccess();
+		}
+		printError("nix-collect-garbage -d failed; see output above");
+		return cleanFailure();
 	}
 	printInfo("Nix store: `nix-collect-garbage -d` on --apply");
-	return 0;
+	return cleanSuccess();
 }
 
-async function cleanTrash(apply: boolean): Promise<number> {
+async function cleanTrash(apply: boolean): Promise<CleanCategoryResult> {
 	const removals: string[] = [];
-	let bytes = 0;
 	for (const trash of trashRoots(HOME, process.env, process.platform)) {
 		let names: string[];
 		try {
@@ -1019,12 +1111,12 @@ async function cleanTrash(apply: boolean): Promise<number> {
 			continue;
 		}
 		for (const name of names) {
-			const path = join(trash, name);
-			bytes += (await duBytes(path)) ?? 0;
-			removals.push(path);
+			removals.push(join(trash, name));
 		}
 	}
-	if (removals.length === 0 || bytes === 0) return 0;
+	if (removals.length === 0) return cleanSuccess();
+	const bytes = sumSizes(await measureSizes(removals));
+	if (bytes === 0) return cleanSuccess();
 	if (apply) {
 		try {
 			for (const path of removals) {
@@ -1033,26 +1125,29 @@ async function cleanTrash(apply: boolean): Promise<number> {
 			printInfo(`Trash: emptied ${fmtBytes(bytes)}`);
 		} catch (error) {
 			printError(`Failed to empty Trash: ${error}`);
-			return 0;
+			return cleanFailure();
 		}
 	} else {
 		printInfo(`Trash: ${fmtBytes(bytes)}`);
 	}
-	return bytes;
+	return cleanSuccess(bytes);
 }
 
 /** Uninstall rust toolchains except stable and the newest nightly. */
-async function cleanRustup(apply: boolean): Promise<number> {
+async function cleanRustup(apply: boolean): Promise<CleanCategoryResult> {
 	const toolchainsDir = `${HOME}/.rustup/toolchains`;
 	const names: string[] = [];
 	try {
 		for (const entry of await readdir(toolchainsDir, { withFileTypes: true })) {
 			if (entry.isDirectory()) names.push(entry.name);
 		}
-	} catch {
-		return 0;
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+			return cleanSuccess();
+		}
+		throw error;
 	}
-	if (names.length === 0) return 0;
+	if (names.length === 0) return cleanSuccess();
 
 	// The floating `nightly-<target>` dir is what `rustfmt +nightly` resolves to;
 	// keep it plus stable and the newest dated nightly. `.bak-*` dirs are always
@@ -1070,16 +1165,25 @@ async function cleanRustup(apply: boolean): Promise<number> {
 	if (nightlies.length > 0) keep.add(nightlies[nightlies.length - 1]);
 
 	const removals = names.filter((name) => !keep.has(name));
-	if (removals.length === 0) return 0;
+	if (removals.length === 0) return cleanSuccess();
 
-	let bytes = 0;
-	for (const name of removals) {
-		const size = await duBytes(`${toolchainsDir}/${name}`);
-		bytes += size ?? 0;
+	// `rustup` owns its toolchain directories; never delete them by hand when
+	// the binary is missing. Skip only this category so later ones still run.
+	if (!(await commandExists("rustup"))) {
+		printWarning("rustup not found; skipping old Rust toolchain cleanup");
+		return cleanSuccess();
 	}
 
+	const sizes = await measureSizes(
+		removals.map((name) => `${toolchainsDir}/${name}`),
+	);
+	const bytes = sumSizes(sizes);
+
 	if (apply) {
-		for (const name of removals) {
+		let freed = 0;
+		let failed = false;
+		for (let index = 0; index < removals.length; index++) {
+			const name = removals[index];
 			printInfo(`rustup toolchain uninstall ${name}…`);
 			const { success } = await runCommand([
 				"rustup",
@@ -1089,21 +1193,23 @@ async function cleanRustup(apply: boolean): Promise<number> {
 			]);
 			if (success) {
 				printSuccess(`Removed ${name}`);
+				freed += sizes[index] ?? 0;
 			} else {
 				printError(`Failed to remove ${name}`);
+				failed = true;
 			}
 		}
-	} else {
-		printInfo(
-			`${removals.length} old toolchains (keeping stable + ${
-				nightlies[nightlies.length - 1] ?? "none"
-			}): ${fmtBytes(bytes)}`,
-		);
-		for (const name of removals) {
-			printInfo(`  - ${name}`);
-		}
+		return failed ? cleanFailure(freed) : cleanSuccess(freed);
 	}
-	return bytes;
+	printInfo(
+		`${removals.length} old toolchains (keeping stable + ${
+			nightlies[nightlies.length - 1] ?? "none"
+		}): ${fmtBytes(bytes)}`,
+	);
+	for (const name of removals) {
+		printInfo(`  - ${name}`);
+	}
+	return cleanSuccess(bytes);
 }
 
 /** Big items that need human judgment; never auto-deleted. */
@@ -1190,6 +1296,23 @@ function printSummary(freed: number, apply: boolean): void {
 	}
 }
 
+/**
+ * Run one cleanup category, reporting an unexpected error instead of letting
+ * it abort the remaining categories.
+ */
+async function runCleanCategory(
+	category: string,
+	run: () => Promise<CleanCategoryResult>,
+): Promise<CleanCategoryResult> {
+	try {
+		return await run();
+	} catch (error) {
+		const message = error instanceof Error ? error.message : String(error);
+		printError(`${category} category failed: ${message}`);
+		return cleanFailure();
+	}
+}
+
 export const cleanCommand = new Command()
 	.description(
 		"Reclaim disk space: stale AI session transcripts, regenerable caches, project build artifacts (node_modules, build, Pods, …), Rust target dirs, mbx shared build cache, nix GC. Dry-run by default.",
@@ -1237,39 +1360,51 @@ export const cleanCommand = new Command()
 		if (free !== null) printInfo(`Disk space free: ${fmtBytes(free)}`);
 
 		let freed = 0;
+		let failed = false;
+		const runCategory = async (
+			category: string,
+			run: () => Promise<CleanCategoryResult>,
+		) => {
+			const result = await runCleanCategory(category, run);
+			freed += result.freed;
+			if (result.failed) failed = true;
+		};
+
 		if (wants("sessions")) {
 			printInfo(`AI session history older than ${days} days:`);
-			freed += await cleanSessions(days, apply);
+			await runCategory("sessions", () => cleanSessions(days, apply));
 		}
 		if (wants("caches")) {
 			printInfo("Regenerable caches:");
-			freed += await cleanCaches(apply);
+			await runCategory("caches", () => cleanCaches(apply));
 		}
 		if (wants("cargo")) {
-			freed += await cleanCargoTargets(apply, cargoKeepDays);
+			await runCategory("cargo", () => cleanCargoTargets(apply, cargoKeepDays));
 		}
 		if (wants("mbx")) {
-			freed += await cleanMbx(apply);
+			await runCategory("mbx", () => cleanMbx(apply));
 		}
 		if (wants("projects")) {
-			const roots = await existingProjectRoots();
-			const displayRoots = (roots.length > 0 ? roots : projectRoots())
-				.map((root) => displayPath(root))
-				.join(", ");
-			printInfo(
-				`Project build artifacts in ${displayRoots} (keeping projects touched in the last ${projectsKeepDays} days):`,
-			);
-			freed += await cleanProjects(apply, projectsKeepDays);
+			await runCategory("projects", async () => {
+				const roots = await existingProjectRoots();
+				const displayRoots = (roots.length > 0 ? roots : projectRoots())
+					.map((root) => displayPath(root))
+					.join(", ");
+				printInfo(
+					`Project build artifacts in ${displayRoots} (keeping projects touched in the last ${projectsKeepDays} days):`,
+				);
+				return await cleanProjects(apply, projectsKeepDays);
+			});
 		}
 		if (wants("nix")) {
-			freed += await cleanNix(apply);
+			await runCategory("nix", () => cleanNix(apply));
 		}
 		if (wants("rustup")) {
 			printInfo("Rust toolchains (keeping stable + newest nightly):");
-			freed += await cleanRustup(apply);
+			await runCategory("rustup", () => cleanRustup(apply));
 		}
 		if (wants("trash")) {
-			freed += await cleanTrash(apply);
+			await runCategory("trash", () => cleanTrash(apply));
 		}
 
 		if (!apply) await printManualReviewTargets();
@@ -1282,5 +1417,10 @@ export const cleanCommand = new Command()
 					`Free space: ${fmtBytes(free)} → ${fmtBytes(after)}`,
 				);
 			}
+		}
+
+		if (failed) {
+			printError("One or more cleanup categories failed");
+			process.exitCode = 1;
 		}
 	});
