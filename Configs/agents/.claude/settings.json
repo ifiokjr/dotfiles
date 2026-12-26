@@ -1,24 +1,37 @@
 {
-  "$schema": "https://json.schemastore.org/claude-code-settings.json",
-  "cleanupPeriodDays": 365,
-  "env": {
-    "DISABLE_ERROR_REPORTING": "1"
-  },
-  "attribution": {
-    "commit": ""
-  },
-  "permissions": {
-    "defaultMode": "acceptEdits"
-  },
-  "enabledPlugins": {
-    "stripe@claude-plugins-official": true
-  },
-  "skipWorkflowUsageWarning": true,
-  "theme": "dark",
-  "agentPushNotifEnabled": true,
-  "modelSettings": {
-    "claude-opus-5-5": {
-      "autoCompactWindow": 400000
-    }
-  }
+	"$schema": "https://json.schemastore.org/claude-code-settings.json",
+	"cleanupPeriodDays": 365,
+	"env": {
+		"DISABLE_ERROR_REPORTING": "1"
+	},
+	"attribution": {
+		"commit": ""
+	},
+	"permissions": {
+		"defaultMode": "acceptEdits"
+	},
+	"enabledPlugins": {
+		"stripe@claude-plugins-official": true
+	},
+	"skipWorkflowUsageWarning": true,
+	"theme": "dark",
+	"agentPushNotifEnabled": true,
+	"modelSettings": {
+		"claude-opus-5-5": {
+			"autoCompactWindow": 400000
+		}
+	},
+	"hooks": {
+		"PreToolUse": [
+			{
+				"matcher": "Bash",
+				"hooks": [
+					{
+						"type": "command",
+						"command": "\"$HOME/.claude/hooks/check-slow-shell.sh\""
+					}
+				]
+			}
+		]
+	}
 }
