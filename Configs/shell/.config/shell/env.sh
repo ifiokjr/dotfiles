@@ -119,6 +119,42 @@ for _p in "$HOME/.pub-cache/bin" \
 done
 unset _p
 
+# mr boxington (mbx): every Rust build goes through the shared build cache.
+# Put the shim ahead of ~/.cargo/bin and the nix profile's cargo, removing an
+# inherited copy first so a shadowed shim is promoted and nested shells do not
+# accumulate duplicate entries. The shim lives under Application Support on
+# macOS and XDG data on Linux; a missing shim leaves PATH untouched.
+_mbx_shim=""
+for _mbx_candidate in \
+	"$HOME/Library/Application Support/mbx/bin" \
+	"${XDG_DATA_HOME:-$HOME/.local/share}/mbx/bin" \
+	"$HOME/.local/share/mbx/bin"; do
+	if [ -x "$_mbx_candidate/cargo" ]; then
+		_mbx_shim="$_mbx_candidate"
+		break
+	fi
+done
+if [ -n "$_mbx_shim" ]; then
+	if [ -n "${ZSH_VERSION:-}" ]; then
+		# shellcheck disable=SC2206 # zsh array expansion, not word splitting.
+		_mbx_zsh_path=("$_mbx_shim" ${path:#"$_mbx_shim"})
+		path=("${_mbx_zsh_path[@]}")
+		unset _mbx_zsh_path
+	else
+		_mbx_path=""
+		_mbx_ifs="$IFS"
+		IFS=":"
+		for _mbx_entry in $PATH; do
+			[ "$_mbx_entry" = "$_mbx_shim" ] || _mbx_path="${_mbx_path:+$_mbx_path:}$_mbx_entry"
+		done
+		IFS="$_mbx_ifs"
+		PATH="$_mbx_shim${_mbx_path:+:$_mbx_path}"
+		export PATH
+		unset _mbx_path _mbx_ifs _mbx_entry
+	fi
+fi
+unset _mbx_candidate _mbx_shim
+
 # LeptosKit's shim must sit ahead of ~/.cargo/bin so a stale cargo-installed
 # `lk` cannot shadow the Nix package; see home.nix. Remove any inherited copy
 # first, otherwise a shim that already appears later on PATH would be skipped
