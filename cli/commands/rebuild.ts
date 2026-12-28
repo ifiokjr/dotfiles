@@ -42,6 +42,9 @@ import {
 import { exists } from "../lib/fs.ts";
 import {
 	findManagedSkillConflicts,
+	type ManagedSkillSource,
+	type ManagedSkillSyncResult,
+	manifestSkillNames,
 	repairAgentSkillDeployment,
 } from "../lib/managed_skills.ts";
 import {
@@ -262,13 +265,22 @@ export const rebuildCommand = new Command()
 		await ensureNixAvailable();
 
 		const keepalive = await ensureSudoSession();
+		let updateOutcome: RebuildUpdateOutcome | null = null;
 
 		try {
 			await syncDeterminateNixVersion(context, opts);
 			await maybeInstallOsUpdates(opts);
-			await maybeUpdateFlake(context, opts);
-			await maybeCheckFlake(context, opts);
-			await runRebuild(context, config);
+			updateOutcome = await maybeUpdateFlake(context, config, opts);
+			await maybeCheckFlake(
+				context,
+				opts,
+				updateOutcome?.flake.checked === true,
+			);
+			await runRebuild(
+				context,
+				config,
+				updateOutcome?.flake.disabledChecks,
+			);
 			// `--update` settles pnpm permissions right after the global
 			// update; every other rebuild only reaches this check after the
 			// home-manager activation synced the managed pnpm project.
@@ -288,6 +300,18 @@ export const rebuildCommand = new Command()
 		if (opts.groups) {
 			printWarning(
 				"Native --groups deployment is not implemented yet; rebuild completed without group redeploy filtering.",
+			);
+		}
+		if (updateOutcome?.flake.status === "ROLLED_BACK") {
+			printWarning(
+				`Flake update rolled back: ${updateOutcome.flake.detail}. Re-run dot rebuild --update after fixing the error above.`,
+			);
+		}
+		if (updateOutcome && updateOutcome.failedSkillSources.length > 0) {
+			printWarning(
+				`Managed agent skill sync failed for: ${
+					updateOutcome.failedSkillSources.join(", ")
+				}; kept their previously committed files. Re-run dot rebuild --update after fixing the error above.`,
 			);
 		}
 	});
@@ -1232,7 +1256,10 @@ async function queryDeterminateInstallation(): Promise<
  * instead of drifting to whatever Determinate advertises. `dot rebuild
  * --update` first advances the pin to the newest advertised release, then
  * installs it. Plain Nix installs and offline version checks are skipped with
- * a warning instead of blocking the rebuild.
+ * a warning instead of blocking the rebuild. A failed `determinate-nixd
+ * upgrade` command (for example a transient download error) also warns,
+ * keeps the installed version, leaves the pin unchanged, and continues; a
+ * version mismatch after a successful install command remains fatal.
  */
 async function syncDeterminateNixVersion(
 	context: RebuildContext,
@@ -1326,10 +1353,10 @@ async function syncDeterminateNixVersion(
 		{ env: privilegedPathEnv() },
 	);
 	if (!upgrade.success) {
-		printError(
-			`Failed to install Determinate Nix ${target} (exit code ${upgrade.code})`,
+		printWarning(
+			`Failed to install Determinate Nix ${target} (exit code ${upgrade.code}); keeping ${installation.current} and the existing pin`,
 		);
-		process.exit(upgrade.code || 1);
+		return;
 	}
 
 	const installed = await queryDeterminateInstallation();
@@ -1349,12 +1376,126 @@ async function syncDeterminateNixVersion(
 	printSuccess(`Determinate Nix ${target} is installed`);
 }
 
-async function maybeUpdateFlake(context: RebuildContext, opts: RebuildOptions) {
-	if (!opts.update) return;
+/** Result of one `nix flake update` validation attempt. */
+export interface FlakeUpdateResult {
+	/** True when the lock changed and passed `nix flake check` and the build. */
+	checked: boolean;
+	/** Packages whose check phases the validation build had to disable. */
+	disabledChecks: ReadonlySet<string>;
+	detail: string;
+	status: "OK" | "ROLLED_BACK" | "SKIPPED";
+}
+
+/** Optional hooks for deterministic command testing in `updateFlakeInputs`. */
+export interface FlakeUpdateHooks {
+	nixBin?: string;
+	/** Run `nix flake check` as part of validation (default true). */
+	validateCheck?: boolean;
+}
+
+/**
+ * Flake attribute path for the target system closure, without `.drvPath`.
+ *
+ * `nix flake check` alone does not force these derivations: it reports
+ * `homeConfigurations` and `darwinConfigurations` as evaluated while a
+ * removed package attribute (e.g. a `throw` in nixpkgs' aliases) or a broken
+ * upstream build stays unevaluated until `nh switch` builds the toplevel.
+ * Building this attribute here catches those failures before keeping or
+ * committing the lock.
+ */
+export function systemDerivationAttr(
+	config: Pick<MachineConfig, "system" | "username">,
+): string {
+	if (config.system.endsWith("-darwin")) {
+		return "darwinConfigurations.default.config.system.build.toplevel";
+	}
+	return `homeConfigurations."${config.username}@${config.system}".activationPackage`;
+}
+
+async function runFlakeCheck(
+	context: RebuildContext,
+	nix = "nix",
+): Promise<{ code: number; ok: boolean }> {
+	const args = withSudoIfNeeded(context, [
+		nix,
+		"flake",
+		"check",
+		context.flakeDir,
+		"--impure",
+	]).args;
+	const result = await runCommand(args, {
+		cwd: context.dotfilesDir,
+		env: nixEnv(context),
+	});
+	return { code: result.code, ok: result.success };
+}
+
+async function restoreFlakeLock(
+	lockPath: string,
+	previousLock: string | null,
+): Promise<void> {
+	if (previousLock === null) return;
+	const current = await readFile(lockPath, "utf8").catch(() => null);
+	if (current === previousLock) return;
+	await writeFile(lockPath, previousLock, "utf8");
+}
+
+/** Restore the pre-update lock and report why the update was discarded. */
+async function rollbackFlakeUpdate(
+	lockPath: string,
+	previousLock: string | null,
+	reason: string,
+): Promise<FlakeUpdateResult> {
+	if (previousLock === null) {
+		printWarning(
+			`Updated flake inputs ${reason}; no previous flake.lock is available to restore`,
+		);
+		return {
+			checked: false,
+			detail: `updated flake inputs ${reason}`,
+			disabledChecks: new Set(),
+			status: "SKIPPED",
+		};
+	}
+
+	await restoreFlakeLock(lockPath, previousLock);
+	printWarning(
+		`Updated flake inputs ${reason}; restored the previous flake.lock and continuing with the existing inputs. Fix the error above, then re-run dot rebuild --update.`,
+	);
+	return {
+		checked: false,
+		detail: `updated flake inputs ${reason}; restored previous flake.lock`,
+		disabledChecks: new Set(),
+		status: "ROLLED_BACK",
+	};
+}
+
+/**
+ * Refresh flake.lock and verify the updated inputs still build the target
+ * system closure.
+ *
+ * Upstream nixpkgs removes and renames packages every week, and upstream
+ * builds can break or a fixed-output hash can go stale, so an unguarded
+ * `nix flake update` regularly leaves a lock that fails at `nh switch`. When
+ * the updated lock fails `nix flake check` or the target-closure build,
+ * restore the previous flake.lock and let the rebuild continue on the last
+ * known-good inputs instead of failing the whole run; the error above tells
+ * the user what to fix before updating again. The validation build shares the
+ * check-phase retry handling with the rebuild so one flaky upstream test does
+ * not discard the whole update.
+ */
+export async function updateFlakeInputs(
+	context: RebuildContext,
+	config: Pick<MachineConfig, "system" | "username">,
+	hooks: FlakeUpdateHooks = {},
+): Promise<FlakeUpdateResult> {
+	const nix = hooks.nixBin ?? "nix";
+	const lockPath = join(context.flakeDir, "flake.lock");
+	const previousLock = await readFile(lockPath, "utf8").catch(() => null);
 
 	printInfo("Updating flake inputs");
 	const updateCommand = withSudoIfNeeded(context, [
-		"nix",
+		nix,
 		"flake",
 		"update",
 		"--flake",
@@ -1365,32 +1506,233 @@ async function maybeUpdateFlake(context: RebuildContext, opts: RebuildOptions) {
 		env: nixEnv(context),
 	});
 
-	if (update.success) {
-		printSuccess("Flake lock updated");
-	} else {
-		printWarning("Flake update failed (continuing)");
+	if (!update.success) {
+		await restoreFlakeLock(lockPath, previousLock);
+		printWarning(
+			`Flake update failed (exit ${update.code}); keeping the previous flake.lock`,
+		);
+		return {
+			checked: false,
+			detail: `nix flake update failed (exit ${update.code})`,
+			disabledChecks: new Set(),
+			status: "SKIPPED",
+		};
 	}
+
+	const currentLock = await readFile(lockPath, "utf8").catch(() => null);
+	if (currentLock === previousLock) {
+		printSuccess("Flake lock is already up to date");
+		return {
+			checked: false,
+			detail: "flake lock unchanged",
+			disabledChecks: new Set(),
+			status: "OK",
+		};
+	}
+
+	printSuccess("Flake lock updated");
+	if (hooks.validateCheck !== false) {
+		const check = await runFlakeCheck(context, nix);
+		if (!check.ok) {
+			return await rollbackFlakeUpdate(
+				lockPath,
+				previousLock,
+				`failed flake check (exit ${check.code})`,
+			);
+		}
+	}
+
+	printInfo("Building the updated target configuration");
+	const build = await runWithCheckRetry({
+		args: withSudoIfNeeded(context, [
+			nix,
+			"build",
+			"--no-link",
+			"--impure",
+			"--no-write-lock-file",
+			`${context.flakeDir}#${systemDerivationAttr(config)}`,
+		]).args,
+		context,
+		extraEnv: nixEnv(context),
+		ulimit: process.platform === "darwin",
+	});
+	if (!build.ok) {
+		return await rollbackFlakeUpdate(
+			lockPath,
+			previousLock,
+			`failed to build (exit ${build.code}); build log: ${build.logPath}`,
+		);
+	}
+
+	return {
+		checked: hooks.validateCheck !== false,
+		detail: hooks.validateCheck !== false
+			? "flake lock updated and validated"
+			: "flake lock updated and built",
+		disabledChecks: build.disabled,
+		status: "OK",
+	};
+}
+
+interface RebuildUpdateOutcome {
+	failedSkillSources: string[];
+	flake: FlakeUpdateResult;
+}
+
+async function maybeUpdateFlake(
+	context: RebuildContext,
+	config: MachineConfig,
+	opts: RebuildOptions,
+): Promise<RebuildUpdateOutcome | null> {
+	if (!opts.update) return null;
+
+	const flake = await updateFlakeInputs(context, config, {
+		validateCheck: !opts.skipCheck,
+	});
 
 	await maybeUpdatePnpmGlobals();
 	// pnpm 12 records pending build-script and skill permissions during the
 	// install above. Settle them before the activation sync so a rebuild does
 	// not end with packages still awaiting approval.
 	await settlePendingPnpmPermissions(opts);
-	await updateManagedAgentSkills(context);
+	const failedSkillSources = await updateManagedAgentSkills(context);
 	await maybeUpdateBrew(opts);
+	return { failedSkillSources, flake };
 }
 
-async function updateManagedAgentSkills(context: RebuildContext) {
-	const sources = [
-		PSTACK_SOURCE,
-		MDT_SOURCE,
-		MATT_POCOCK_SOURCE,
-		MONOCHANGE_SOURCE,
-		PATROL_SOURCE,
-		SECURITY_AUDIT_SOURCE,
-		PINA_SOURCE,
-		SLOPPER_SOURCE,
+export interface ManagedSkillSyncStep {
+	/** Human-readable message printed after this source syncs successfully. */
+	successMessage: (result: ManagedSkillSyncResult) => string;
+	source: ManagedSkillSource;
+	sync: (dotfilesDir: string) => Promise<ManagedSkillSyncResult>;
+}
+
+/** Every externally managed skill source and its sync operation. */
+export function managedSkillSyncSteps(): ManagedSkillSyncStep[] {
+	return [
+		{
+			source: PSTACK_SOURCE,
+			sync: syncPstackSkills,
+			successMessage: (result) =>
+				`Updated ${result.skillCount} P-Stack skills at ${
+					result.resolvedSha.slice(0, 12)
+				}`,
+		},
+		{
+			source: MATT_POCOCK_SOURCE,
+			sync: syncMattPocockSkills,
+			successMessage: (result) =>
+				`Updated ${result.skillCount} Matt Pocock skills at ${
+					result.resolvedSha.slice(0, 12)
+				}`,
+		},
+		{
+			source: PATROL_SOURCE,
+			sync: syncPatrolSkills,
+			successMessage: (result) =>
+				`Updated ${result.skillCount} Patrol skills at ${
+					result.resolvedSha.slice(0, 12)
+				}`,
+		},
+		{
+			source: SECURITY_AUDIT_SOURCE,
+			sync: syncSecurityAuditSkills,
+			successMessage: (result) =>
+				`Updated ${result.skillCount} Cloudflare security-audit skill at ${
+					result.resolvedSha.slice(0, 12)
+				}`,
+		},
+		{
+			source: MDT_SOURCE,
+			sync: syncMdtSkills,
+			successMessage: (result) =>
+				`Updated ${result.skillCount} mdt skill at ${result.resolvedRef} (${
+					result.resolvedSha.slice(0, 12)
+				})`,
+		},
+		{
+			source: MONOCHANGE_SOURCE,
+			sync: syncMonochangeSkills,
+			successMessage: (result) =>
+				`Updated ${result.skillCount} monochange skill at ${result.resolvedRef} (${
+					result.resolvedSha.slice(0, 12)
+				})`,
+		},
+		{
+			source: PINA_SOURCE,
+			sync: syncPinaSkills,
+			successMessage: (result) =>
+				`Updated ${result.skillCount} pina skill at ${result.resolvedRef} (${
+					result.resolvedSha.slice(0, 12)
+				})`,
+		},
+		{
+			source: SLOPPER_SOURCE,
+			sync: syncSlopperSkills,
+			successMessage: (result) =>
+				`Updated ${result.skillCount} Slopper skill at ${result.resolvedRef} (${
+					result.resolvedSha.slice(0, 12)
+				})`,
+		},
 	];
+}
+
+/**
+ * Sync every managed skill source independently.
+ *
+ * A failed fetch or install warns with the source name and error, keeps that
+ * source's previously committed files (syncManagedSkills installs atomically
+ * and rolls back on failure), and lets the remaining sources continue. Name
+ * conflicts are checked before this runs and stay fatal.
+ */
+export async function syncManagedSkillSources(
+	dotfilesDir: string,
+	steps: readonly ManagedSkillSyncStep[] = managedSkillSyncSteps(),
+): Promise<string[]> {
+	const failed: string[] = [];
+
+	for (const step of steps) {
+		try {
+			const result = await step.sync(dotfilesDir);
+			printSuccess(step.successMessage(result));
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			printWarning(
+				`Managed agent skill update failed for ${step.source.displayName}: ${message}; keeping its previously committed files and continuing`,
+			);
+			failed.push(step.source.displayName);
+			await refreshDiscoverySourceFromManifest(step.source, dotfilesDir);
+		}
+	}
+
+	return failed;
+}
+
+/**
+ * A discovery source only refreshes its in-memory `skills` list after a
+ * successful sync. When its sync fails, reload the list from the committed
+ * manifest so deployment verification covers the files actually on disk
+ * instead of a stale static seed (which can name retired skills whose
+ * directories no longer exist).
+ */
+async function refreshDiscoverySourceFromManifest(
+	source: ManagedSkillSource,
+	dotfilesDir: string,
+): Promise<void> {
+	if (!source.skillsDirectory) return;
+
+	const names = await manifestSkillNames(source, dotfilesDir);
+	source.skills = names.map((name) => ({
+		name,
+		sourcePath: `${source.skillsDirectory}/${name}`,
+	}));
+}
+
+async function updateManagedAgentSkills(
+	context: RebuildContext,
+): Promise<string[]> {
+	const steps = managedSkillSyncSteps();
+	const sources = steps.map((step) => step.source);
 	const conflicts = findManagedSkillConflicts(sources);
 
 	if (conflicts.length > 0) {
@@ -1413,68 +1755,10 @@ async function updateManagedAgentSkills(context: RebuildContext) {
 	}
 
 	printInfo("Updating managed external agent skills");
-
-	try {
-		const pstack = await syncPstackSkills(context.dotfilesDir);
-		printSuccess(
-			`Updated ${pstack.skillCount} P-Stack skills at ${
-				pstack.resolvedSha.slice(0, 12)
-			}`,
-		);
-
-		const mattPocock = await syncMattPocockSkills(context.dotfilesDir);
-		printSuccess(
-			`Updated ${mattPocock.skillCount} Matt Pocock skills at ${
-				mattPocock.resolvedSha.slice(0, 12)
-			}`,
-		);
-
-		const patrol = await syncPatrolSkills(context.dotfilesDir);
-		printSuccess(
-			`Updated ${patrol.skillCount} Patrol skills at ${
-				patrol.resolvedSha.slice(0, 12)
-			}`,
-		);
-
-		const securityAudit = await syncSecurityAuditSkills(context.dotfilesDir);
-		printSuccess(
-			`Updated ${securityAudit.skillCount} Cloudflare security-audit skill at ${
-				securityAudit.resolvedSha.slice(0, 12)
-			}`,
-		);
-
-		const mdt = await syncMdtSkills(context.dotfilesDir);
-		printSuccess(
-			`Updated ${mdt.skillCount} mdt skill at ${mdt.resolvedRef} (${
-				mdt.resolvedSha.slice(0, 12)
-			})`,
-		);
-
-		const monochange = await syncMonochangeSkills(context.dotfilesDir);
-		printSuccess(
-			`Updated ${monochange.skillCount} monochange skill at ${monochange.resolvedRef} (${
-				monochange.resolvedSha.slice(0, 12)
-			})`,
-		);
-
-		const pina = await syncPinaSkills(context.dotfilesDir);
-		printSuccess(
-			`Updated ${pina.skillCount} pina skill at ${pina.resolvedRef} (${
-				pina.resolvedSha.slice(0, 12)
-			})`,
-		);
-
-		const slopper = await syncSlopperSkills(context.dotfilesDir);
-		printSuccess(
-			`Updated ${slopper.skillCount} Slopper skill at ${slopper.resolvedRef} (${
-				slopper.resolvedSha.slice(0, 12)
-			})`,
-		);
-	} catch (error) {
-		const message = error instanceof Error ? error.message : String(error);
-		printError(`Managed agent skill update failed: ${message}`);
-		process.exit(1);
-	}
+	const failedSources = await syncManagedSkillSources(
+		context.dotfilesDir,
+		steps,
+	);
 
 	// Regenerate the derived hook list after the syncs so it records what
 	// upstream ships now: when a collection gains or loses a skill, the deploy
@@ -1562,6 +1846,7 @@ async function updateManagedAgentSkills(context: RebuildContext) {
 		);
 	}
 	printSuccess("Updated agent skill symlinks deployed");
+	return failedSources;
 }
 
 async function maybeUpdatePnpmGlobals() {
@@ -1824,8 +2109,12 @@ export async function cleanupRemovedScripts(home?: string): Promise<number> {
 	return count;
 }
 
-async function maybeCheckFlake(context: RebuildContext, opts: RebuildOptions) {
-	if (opts.skipCheck) return;
+async function maybeCheckFlake(
+	context: RebuildContext,
+	opts: RebuildOptions,
+	alreadyValidated = false,
+) {
+	if (opts.skipCheck || alreadyValidated) return;
 
 	printInfo("Checking flake configuration");
 	const checkCommand = withSudoIfNeeded(context, [
@@ -1842,7 +2131,18 @@ async function maybeCheckFlake(context: RebuildContext, opts: RebuildOptions) {
 	});
 }
 
-async function runRebuild(context: RebuildContext, config: MachineConfig) {
+function exitFailedBuild(result: CheckRetryResult): never {
+	printError(
+		`Rebuild failed (exit code ${result.code}). Build log: ${result.logPath}`,
+	);
+	process.exit(result.code || 1);
+}
+
+async function runRebuild(
+	context: RebuildContext,
+	config: MachineConfig,
+	disabledChecks: ReadonlySet<string> = new Set(),
+) {
 	if (process.platform === "darwin") {
 		printInfo("Rebuilding nix-darwin configuration with nh");
 		const nhArgs = await nhCommand([
@@ -1854,12 +2154,13 @@ async function runRebuild(context: RebuildContext, config: MachineConfig) {
 			"--impure",
 		]);
 
-		await runRebuildWithRetry({
+		const result = await runWithCheckRetry({
 			context,
 			args: nhArgs,
 			ulimit: true,
 			extraEnv: nixEnv(context),
-		});
+		}, disabledChecks);
+		if (!result.ok) exitFailedBuild(result);
 		printSuccess("Configuration rebuilt successfully");
 		printInfo(
 			"Both system (darwin) and user (home-manager) configurations have been updated.",
@@ -1879,7 +2180,7 @@ async function runRebuild(context: RebuildContext, config: MachineConfig) {
 	]);
 	const rebuildArgs = withSudoIfNeeded(context, nhArgs).args;
 
-	await runRebuildWithRetry({
+	const result = await runWithCheckRetry({
 		context,
 		args: rebuildArgs,
 		ulimit: false,
@@ -1888,7 +2189,8 @@ async function runRebuild(context: RebuildContext, config: MachineConfig) {
 			HOME: process.env.HOME ?? "",
 			USER: config.username,
 		},
-	});
+	}, disabledChecks);
+	if (!result.ok) exitFailedBuild(result);
 	printSuccess("Configuration rebuilt successfully");
 	printInfo("Home-manager configuration has been updated.");
 }
@@ -1898,6 +2200,13 @@ interface RebuildAttemptSpec {
 	context: RebuildContext;
 	extraEnv: Record<string, string>;
 	ulimit: boolean;
+}
+
+export interface CheckRetryResult {
+	code: number;
+	disabled: Set<string>;
+	logPath: string;
+	ok: boolean;
 }
 
 // Upper bound on how many times we re-try the rebuild while progressively
@@ -1929,24 +2238,35 @@ const NON_PACKAGE_HINTS = [
 ];
 
 /**
- * Runs the rebuild command, streaming output live to the terminal while also
- * capturing it to a temp log. If it fails in a check phase, re-runs with
+ * Runs a build or rebuild command, streaming output live to the terminal while
+ * also capturing it to a temp log. If it fails in a check phase, re-runs with
  * `DOT_DISABLE_CHECKS_PKGS` set so the `disableChecksOverlay` in flake.nix
  * skips the test suite for the offending package(s). This stops a single
- * flaky upstream test from blocking the entire upgrade.
+ * flaky upstream test from blocking the entire upgrade or discarding a valid
+ * lock update.
+ *
+ * The outcome is returned instead of exiting so callers can decide: the
+ * update validation build rolls the lock back, while activation exits.
+ * `initialDisabled` preserves packages disabled by an earlier validation
+ * build so activation reuses the built closure.
  */
-async function runRebuildWithRetry(spec: RebuildAttemptSpec): Promise<void> {
-	const disabled = new Set<string>();
+async function runWithCheckRetry(
+	spec: RebuildAttemptSpec,
+	initialDisabled: Iterable<string> = [],
+): Promise<CheckRetryResult> {
+	const disabled = new Set(initialDisabled);
 	let lastLogPath = "";
+	let lastCode = 1;
 
 	for (let attempt = 1; attempt <= MAX_REBUILD_ATTEMPTS; attempt++) {
 		const { success, code, logPath } = await runRebuildAttempt(spec, disabled);
 		lastLogPath = logPath;
+		lastCode = code;
 
 		if (success) {
 			if (disabled.size > 0) {
 				printWarning(
-					`Rebuild succeeded after disabling the check phase for: ${
+					`Build succeeded after disabling the check phase for: ${
 						[...disabled].join(", ")
 					}`,
 				);
@@ -1957,7 +2277,7 @@ async function runRebuildWithRetry(spec: RebuildAttemptSpec): Promise<void> {
 			} else {
 				await unlink(logPath).catch(() => {});
 			}
-			return;
+			return { ok: true, code, logPath, disabled };
 		}
 
 		const log = await readFile(logPath, "utf8").catch(() => "");
@@ -1967,22 +2287,14 @@ async function runRebuildWithRetry(spec: RebuildAttemptSpec): Promise<void> {
 		);
 
 		if (!isCheckFailure || failedPackages.length === 0) {
-			printError(
-				`Rebuild failed (not a recoverable check-phase failure). Build log: ${logPath}`,
-			);
-			process.exit(code);
+			return { ok: false, code, logPath, disabled };
 		}
 
 		const newlyDiscovered = failedPackages.filter((name) =>
 			!disabled.has(name)
 		);
 		if (newlyDiscovered.length === 0) {
-			printError(
-				`Rebuild still failing after disabling checks for ${
-					[...disabled].join(", ")
-				}. Build log: ${logPath}`,
-			);
-			process.exit(code);
+			return { ok: false, code, logPath, disabled };
 		}
 
 		for (const name of newlyDiscovered) disabled.add(name);
@@ -1993,10 +2305,7 @@ async function runRebuildWithRetry(spec: RebuildAttemptSpec): Promise<void> {
 		);
 	}
 
-	printError(
-		`Rebuild failed after ${MAX_REBUILD_ATTEMPTS} attempts. Build log: ${lastLogPath}`,
-	);
-	process.exit(1);
+	return { ok: false, code: lastCode, logPath: lastLogPath, disabled };
 }
 
 async function createTempLogFile(): Promise<string> {
@@ -2108,6 +2417,19 @@ function printPlan(
 		);
 	}
 
+	if (opts.update) {
+		commands.push(
+			withSudoIfNeeded(context, [
+				"nix",
+				"build",
+				"--no-link",
+				"--impure",
+				"--no-write-lock-file",
+				`${context.flakeDir}#${systemDerivationAttr(config)}`,
+			]),
+		);
+	}
+
 	if (process.platform === "darwin") {
 		commands.push({
 			args: [
@@ -2152,6 +2474,9 @@ function printPlan(
 		);
 	}
 	if (opts.update) {
+		console.log(
+			"restore the previous flake.lock if updated inputs fail flake check or build",
+		);
 		console.log(
 			"sync managed external agent skills, then redeploy agents",
 		);

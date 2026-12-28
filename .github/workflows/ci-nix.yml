@@ -144,6 +144,20 @@ jobs:
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: ✅ validate flake evaluation
+        # `nix flake check` does not force the target system closure, so a
+        # lock update that removes a package used by home.nix can still pass.
+        # Seed the example machine.nix outside the checkout and evaluate the
+        # Darwin toplevel derivation path, which forces every package.
+        run: |
+          mkdir -p "$RUNNER_TEMP/nix-config"
+          cp Configs/nix/.config/nix/machine.nix.example "$RUNNER_TEMP/nix-config/machine.nix"
+          NIX_USER_CONFIG_DIR="$RUNNER_TEMP/nix-config" nix flake check ./Configs/nix/.config/nix --impure --no-build
+          NIX_USER_CONFIG_DIR="$RUNNER_TEMP/nix-config" nix eval --raw --impure --no-write-lock-file \
+            ./Configs/nix/.config/nix#darwinConfigurations.default.config.system.build.toplevel.drvPath >/dev/null
+        env:
+          NIX_CONFIG: access-tokens = github.com=${{ secrets.GITHUB_TOKEN }}
+
       - name: 🧪 run setup script
         # The Docker integration test runs the full Linux setup (including the
         # nix group's home-manager rebuild). This job validates the setup script

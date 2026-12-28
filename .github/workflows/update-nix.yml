@@ -49,6 +49,12 @@ jobs:
           mkdir -p "$RUNNER_TEMP/nix-config"
           cp Configs/nix/.config/nix/machine.nix.example "$RUNNER_TEMP/nix-config/machine.nix"
           NIX_USER_CONFIG_DIR="$RUNNER_TEMP/nix-config" nix flake check ./Configs/nix/.config/nix --impure --no-build
+          # `nix flake check` evaluates the flake outputs without forcing the
+          # target system's package graph, so a nixpkgs update that removes a
+          # package referenced by home.nix still passes. Evaluate the toplevel
+          # derivation path to force every package and module assertion.
+          NIX_USER_CONFIG_DIR="$RUNNER_TEMP/nix-config" nix eval --raw --impure --no-write-lock-file \
+            ./Configs/nix/.config/nix#darwinConfigurations.default.config.system.build.toplevel.drvPath >/dev/null
         env:
           NIX_CONFIG: access-tokens = github.com=${{ secrets.GITHUB_TOKEN }}
 

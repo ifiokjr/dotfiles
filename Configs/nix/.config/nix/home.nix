@@ -127,7 +127,6 @@ in
       biome
       bun
       cargo-clean-recursive
-      cargo-sweep
       cargo-update
       # devenv from its own flake: the nixpkgs build currently links an
       # outdated libghostty-vt, which breaks `devenv shell`'s terminal UI

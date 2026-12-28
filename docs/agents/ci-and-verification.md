@@ -4,7 +4,7 @@
 
 - `.github/workflows/ci.yml`: fast checks, plus the `security-audit` job.
 - `.github/workflows/ci-nix.yml`: Nix setup/build validation for Nix-related changes.
-- `.github/workflows/update-nix.yml`: daily flake lock updates via PR.
+- `.github/workflows/update-nix.yml`: daily flake lock updates via PR, validated by evaluating the target Darwin system closure in addition to `nix flake check` (which alone does not force `home.packages`). `dot rebuild --update` validates the same way at runtime by building the target closure and restores the previous `flake.lock` if it fails to build.
 - `.github/dependabot.yml`: weekly bumps for the SHA-pinned actions.
 
 ## Security Regression Suite
@@ -42,6 +42,10 @@ tests/security-audit.sh
 
 # If nix files changed
 nix flake check ./Configs/nix/.config/nix --impure --no-build
+# Builds the target closure; catches packages removed from nixpkgs and
+# build failures (requires machine.nix via NIX_USER_CONFIG_DIR or ~/.config/nix).
+NIX_USER_CONFIG_DIR="$HOME/.config/nix" nix build --no-link --impure --no-write-lock-file \
+  ./Configs/nix/.config/nix#darwinConfigurations.default.config.system.build.toplevel
 
 # If nix packages/config changed
 dot rebuild
