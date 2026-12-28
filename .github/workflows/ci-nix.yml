@@ -83,6 +83,7 @@ jobs:
             macos:
               - "Configs/nix/.config/nix/darwin.nix"
               - "Configs/nix/.config/nix/flake.nix"
+              - "Configs/nix/.config/nix/flake.lock"
               - "Configs/nix/.config/nix/home.nix"
               - "Configs/pnpm/**"
               - "Configs/scripts/.local/bin/pnpm:global:sync"
@@ -185,6 +186,21 @@ jobs:
         uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: ✅ validate flake evaluation
+        # `nix flake check` does not force the target system closure, so a
+        # lock update that removes a package used by home.nix can still pass.
+        # Seed the example machine.nix outside the checkout and evaluate the
+        # Darwin toplevel derivation path, which forces every package. This
+        # needs a Darwin runner: evaluation builds devenv's patched nixpkgs.
+        run: |
+          mkdir -p "$RUNNER_TEMP/nix-config"
+          cp Configs/nix/.config/nix/machine.nix.example "$RUNNER_TEMP/nix-config/machine.nix"
+          NIX_USER_CONFIG_DIR="$RUNNER_TEMP/nix-config" nix flake check ./Configs/nix/.config/nix --impure --no-build
+          NIX_USER_CONFIG_DIR="$RUNNER_TEMP/nix-config" nix eval --raw --impure --no-write-lock-file \
+            ./Configs/nix/.config/nix#darwinConfigurations.default.config.system.build.toplevel.drvPath >/dev/null
+        env:
+          NIX_CONFIG: access-tokens = github.com=${{ secrets.GITHUB_TOKEN }}
 
       - name: 🧪 run setup script (minimal, no nix rebuild)
         run: ./setup --skip-nix --no-confirm --lite --groups scripts,bash,direnv,dprint,shell,zellij,zsh,nushell,helix
