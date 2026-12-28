@@ -664,7 +664,6 @@
           locked-down-nodejs = pkgs.nodejs;
           locked-down-pnpm = inputs.ifiokjr-nixpkgs.packages.${system}.pnpm;
           ci-nushell = pkgs.nushell;
-          ci-openssl = pkgs.openssl;
           # CI lint tools as one env so ci.yml installs them from this flake's
           # locked nixpkgs instead of fetching a github:NixOS/nixpkgs/<rev>
           # tarball, which GitHub's API serves unreliably for lock revisions.

@@ -14,6 +14,7 @@ import argparse
 import base64
 import binascii
 import contextlib
+import copy
 import dataclasses
 import datetime
 import errno
@@ -96,6 +97,7 @@ class OpConfig:
 @dataclasses.dataclass(frozen=True)
 class MonosecretConfig:
   file: str
+  provider: str
   reason: str
   secrets: typing.Dict[str, str]
 
@@ -269,21 +271,25 @@ def load_config(config_path: str) -> Config:
   monosecret_obj = _expect_object(
     root.get("monosecret"),
     "config.monosecret",
-    ("file", "reason", "secrets"),
+    ("file", "provider", "reason", "secrets"),
   )
   secrets_obj = _expect_object(
     monosecret_obj.get("secrets"),
     "config.monosecret.secrets",
     SECRET_KEYS,
   )
+  monosecret_secrets = {
+    key: _expect_string(secrets_obj, key, "config.monosecret.secrets") for key in SECRET_KEYS
+  }
+  if len(set(monosecret_secrets.values())) != len(SECRET_KEYS):
+    raise ConfigError("config.monosecret.secrets values must be distinct secret names")
   monosecret = MonosecretConfig(
     file=_expect_string(
       monosecret_obj, "file", "config.monosecret", absolute=True, existing_file=True
     ),
+    provider=_expect_string(monosecret_obj, "provider", "config.monosecret"),
     reason=_expect_string(monosecret_obj, "reason", "config.monosecret"),
-    secrets={
-      key: _expect_string(secrets_obj, key, "config.monosecret.secrets") for key in SECRET_KEYS
-    },
+    secrets=monosecret_secrets,
   )
 
   source_obj = _expect_object(root.get("source"), "config.source", ("vault", "item_id"))
@@ -433,7 +439,7 @@ def load_state(config: Config) -> typing.Optional[dict]:
     raise RotationError("state_corrupt", "checkpoint state is unreadable") from exc
   if not isinstance(state, dict) or state.get("schema_version") != 1:
     raise RotationError("state_corrupt", "checkpoint state has an unsupported shape")
-  if state.get("status") not in ("partial", "complete"):
+  if state.get("status") not in ("in_progress", "partial", "complete"):
     raise RotationError("state_corrupt", "checkpoint state has an invalid status")
   source = state.get("source")
   if (
@@ -445,6 +451,15 @@ def load_state(config: Config) -> typing.Optional[dict]:
     or not isinstance(state.get("run_id"), str)
   ):
     raise RotationError("state_corrupt", "checkpoint state is incomplete")
+  pre_write_versions = state.get("pre_write_versions", {})
+  if not isinstance(pre_write_versions, dict) or any(
+    not isinstance(key, str)
+    or not isinstance(value, int)
+    or isinstance(value, bool)
+    or value < 0
+    for key, value in pre_write_versions.items()
+  ):
+    raise RotationError("state_corrupt", "checkpoint pre-write versions are invalid")
   return state
 
 
@@ -612,6 +627,23 @@ def _parse_rfc2253_dn(value: str) -> typing.Dict[str, str]:
   return attributes
 
 
+def _extension_tokens(output: bytes) -> typing.List[str]:
+  lines = [
+    line.strip()
+    for line in output.decode("utf-8", "replace").splitlines()
+    if line.strip()
+  ]
+  if len(lines) < 2:
+    raise RotationError(
+      "certificate_not_distribution",
+      "required certificate extension is missing or empty",
+    )
+  tokens: typing.List[str] = []
+  for line in lines[1:]:
+    tokens.extend(part.strip() for part in line.split(",") if part.strip())
+  return tokens
+
+
 def validate_distribution_identity(
   config: Config,
   team_id: str,
@@ -699,11 +731,21 @@ def validate_distribution_identity(
   dates_result = _run_openssl(
     config, ["x509", "-noout", "-startdate", "-enddate"], input_bytes=leaf_pem
   )
-  text_result = _run_openssl(config, ["x509", "-noout", "-text"], input_bytes=leaf_pem)
+  basic_constraints_result = _run_openssl(
+    config, ["x509", "-noout", "-ext", "basicConstraints"], input_bytes=leaf_pem
+  )
+  key_usage_result = _run_openssl(
+    config, ["x509", "-noout", "-ext", "keyUsage"], input_bytes=leaf_pem
+  )
+  eku_result = _run_openssl(
+    config, ["x509", "-noout", "-ext", "extendedKeyUsage"], input_bytes=leaf_pem
+  )
   if (
     subject_result.returncode != 0
     or dates_result.returncode != 0
-    or text_result.returncode != 0
+    or basic_constraints_result.returncode != 0
+    or key_usage_result.returncode != 0
+    or eku_result.returncode != 0
   ):
     raise RotationError("certificate_parse_failed", "distribution certificate could not be parsed")
 
@@ -732,11 +774,23 @@ def validate_distribution_identity(
   if current >= not_after:
     raise RotationError("certificate_expired", "distribution certificate has expired")
 
-  certificate_text = text_result.stdout.decode("utf-8", "replace")
-  if "CA:FALSE" not in certificate_text or "Code Signing" not in certificate_text:
+  basic_constraints = _extension_tokens(basic_constraints_result.stdout)
+  key_usage = _extension_tokens(key_usage_result.stdout)
+  extended_key_usage = _extension_tokens(eku_result.stdout)
+  if "CA:FALSE" not in basic_constraints or "CA:TRUE" in basic_constraints:
     raise RotationError(
       "certificate_not_distribution",
-      "certificate is not a non-CA code-signing distribution certificate",
+      "certificate basicConstraints extension is not CA:FALSE",
+    )
+  if "Digital Signature" not in key_usage:
+    raise RotationError(
+      "certificate_not_distribution",
+      "certificate keyUsage extension does not allow digital signatures",
+    )
+  if "Code Signing" not in extended_key_usage:
+    raise RotationError(
+      "certificate_not_distribution",
+      "certificate extendedKeyUsage extension does not allow code signing",
     )
 
   return DistributionIdentity(
@@ -752,39 +806,9 @@ def validate_distribution_identity(
 # ---------------------------------------------------------------------------
 
 
-def _read_monosecret_value(config: Config, key: str) -> bytes:
-  secret_name = config.monosecret.secrets[key]
-  result = _run_process(
-    [
-      config.binaries.monosecret,
-      "-f",
-      config.monosecret.file,
-      "--reason",
-      config.monosecret.reason,
-      "get",
-      secret_name,
-    ],
-    timeout=120,
-  )
-  if result.returncode != 0:
-    raise RotationError(
-      "monosecret_read_failed", f"Monosecret could not resolve the {key} secret"
-    )
-  value = result.stdout
-  if value.endswith(b"\r\n"):
-    value = value[:-2]
-  elif value.endswith(b"\n"):
-    value = value[:-1]
-  if not value:
-    raise RotationError("monosecret_empty_value", f"Monosecret resolved an empty {key} secret")
-  return value
-
-
-def _decode_secret_text(raw: bytes, key: str, *, strip: bool) -> str:
-  try:
-    value = raw.decode("utf-8")
-  except UnicodeDecodeError as exc:
-    raise RotationError("monosecret_value_invalid", f"Monosecret returned invalid UTF-8 for {key}") from exc
+def _decode_secret_text(value: typing.Any, key: str, *, strip: bool) -> str:
+  if not isinstance(value, str):
+    raise RotationError("monosecret_value_invalid", f"Monosecret returned a non-string {key} secret")
   if strip:
     value = value.strip()
   if not value:
@@ -793,21 +817,80 @@ def _decode_secret_text(raw: bytes, key: str, *, strip: bool) -> str:
 
 
 def read_secrets(config: Config) -> SecretValues:
-  raw = {key: _read_monosecret_value(config, key) for key in SECRET_KEYS}
+  """Resolve the complete secret batch with one scoped Monosecret export."""
+
+  secret_names = [config.monosecret.secrets[key] for key in SECRET_KEYS]
+  result = _run_process(
+    [
+      config.binaries.monosecret,
+      "-f",
+      config.monosecret.file,
+      "--reason",
+      config.monosecret.reason,
+      "export",
+      "--provider",
+      config.monosecret.provider,
+      "--format",
+      "json",
+      "--include",
+      ",".join(secret_names),
+    ],
+    env=_desktop_only_environment(),
+    timeout=120,
+  )
+  if result.returncode != 0:
+    raise RotationError(
+      "monosecret_export_failed", "Monosecret could not export the scoped rotation secret batch"
+    )
+  try:
+    exported = json.loads(result.stdout.decode("utf-8"))
+  except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    raise RotationError(
+      "monosecret_export_invalid", "Monosecret export did not return valid JSON"
+    ) from exc
+  if not isinstance(exported, dict):
+    raise RotationError(
+      "monosecret_export_invalid", "Monosecret export did not return a JSON object"
+    )
+  values = {}
+  for key in SECRET_KEYS:
+    secret_name = config.monosecret.secrets[key]
+    if secret_name not in exported:
+      raise RotationError(
+        "monosecret_export_incomplete",
+        f"Monosecret export omitted the {key} secret from the scoped batch",
+      )
+    values[key] = exported[secret_name]
   return SecretValues(
-    team_id=_decode_secret_text(raw["team_id"], "team_id", strip=True),
-    certificate_p12=_decode_secret_text(raw["certificate_p12"], "certificate_p12", strip=False),
-    certificate_password=_decode_secret_text(
-      raw["certificate_password"], "certificate_password", strip=False
+    team_id=_decode_secret_text(values["team_id"], "team_id", strip=True),
+    certificate_p12=_decode_secret_text(
+      values["certificate_p12"], "certificate_p12", strip=False
     ),
-    asc_issuer_id=_decode_secret_text(raw["asc_issuer_id"], "asc_issuer_id", strip=True),
-    asc_key_id=_decode_secret_text(raw["asc_key_id"], "asc_key_id", strip=True),
-    asc_private_key=_decode_secret_text(raw["asc_private_key"], "asc_private_key", strip=False),
+    certificate_password=_decode_secret_text(
+      values["certificate_password"], "certificate_password", strip=False
+    ),
+    asc_issuer_id=_decode_secret_text(values["asc_issuer_id"], "asc_issuer_id", strip=True),
+    asc_key_id=_decode_secret_text(values["asc_key_id"], "asc_key_id", strip=True),
+    asc_private_key=_decode_secret_text(
+      values["asc_private_key"], "asc_private_key", strip=False
+    ),
   )
 
 
-def _op_environment() -> dict:
-  """Force the configured local desktop op account instead of service-account env."""
+SUPPORTED_FIELD_TYPES = {
+  "STRING",
+  "CONCEALED",
+  "EMAIL",
+  "URL",
+  "OTP",
+  "DATE",
+  "MONTH_YEAR",
+  "MENU",
+}
+
+
+def _desktop_only_environment() -> dict:
+  """Strip ambient service-account, Connect, session, and selection overrides."""
 
   env = os.environ.copy()
   for key in (
@@ -815,16 +898,24 @@ def _op_environment() -> dict:
     "OP_CONNECT_HOST",
     "OP_CONNECT_TOKEN",
     "OP_ACCOUNT",
+    "OP_CACHE",
+    "OP_FORMAT",
+    "OP_DEBUG",
+    "MONOSECRET_FILE",
+    "MONOSECRET_PROVIDER",
+    "MONOSECRET_PROFILE",
+    "MONOSECRET_SCOPE",
+    "MONOSECRET_REASON",
   ):
     env.pop(key, None)
   for key in list(env):
-    if key.startswith("OP_SESSION_"):
+    if key.startswith("OP_SESSION_") or key.startswith("SECRETSPEC_"):
       env.pop(key, None)
   return env
 
 
 def _op_base_args(config: Config) -> typing.List[str]:
-  args = [config.binaries.op]
+  args = [config.binaries.op, "--cache=false"]
   if config.op.account:
     args.extend(["--account", config.op.account])
   if config.op.config_dir:
@@ -832,24 +923,17 @@ def _op_base_args(config: Config) -> typing.List[str]:
   return args
 
 
-def observe_source_version(config: Config) -> int:
-  """Read only Secure Note metadata through op item list; never reads fields."""
-
-  result = _run_process(
-    [
-      *_op_base_args(config),
-      "item",
-      "list",
-      "--vault",
-      config.source.vault,
-      "--categories",
-      "Secure Note",
-      "--format",
-      "json",
-    ],
-    env=_op_environment(),
-    timeout=60,
-  )
+def _list_vault_items_metadata(
+  config: Config,
+  vault: str,
+  *,
+  categories: typing.Optional[str] = None,
+) -> typing.List[dict]:
+  args = [*_op_base_args(config), "item", "list", "--vault", vault]
+  if categories is not None:
+    args.extend(["--categories", categories])
+  args.extend(["--format", "json"])
+  result = _run_process(args, env=_desktop_only_environment(), timeout=60)
   if result.returncode != 0:
     raise RotationError("op_metadata_failed", "1Password metadata lookup failed")
   try:
@@ -858,9 +942,33 @@ def observe_source_version(config: Config) -> int:
     raise RotationError("op_metadata_invalid", "1Password metadata response was not JSON") from exc
   if not isinstance(items, list):
     raise RotationError("op_metadata_invalid", "1Password metadata response was not a list")
-  matches = [
-    item for item in items if isinstance(item, dict) and item.get("id") == config.source.item_id
-  ]
+  return [item for item in items if isinstance(item, dict)]
+
+
+def _metadata_version(
+  items: typing.List[dict],
+  item_id: str,
+  *,
+  missing_code: str,
+  ambiguous_code: str,
+  version_code: str,
+) -> int:
+  matches = [item for item in items if item.get("id") == item_id]
+  if not matches:
+    raise RotationError(missing_code, "mapped 1Password item was not found in its vault")
+  if len(matches) != 1:
+    raise RotationError(ambiguous_code, "mapped 1Password item id was not unique")
+  version = matches[0].get("version")
+  if not isinstance(version, int) or isinstance(version, bool) or version < 0:
+    raise RotationError(version_code, "mapped 1Password item metadata has no version")
+  return version
+
+
+def observe_source_version(config: Config) -> int:
+  """Read only Secure Note metadata through op item list; never reads fields."""
+
+  items = _list_vault_items_metadata(config, config.source.vault, categories="Secure Note")
+  matches = [item for item in items if item.get("id") == config.source.item_id]
   if not matches:
     raise RotationError("source_item_not_found", "canonical Secure Note was not found in its vault")
   if len(matches) != 1:
@@ -871,29 +979,67 @@ def observe_source_version(config: Config) -> int:
     normalized = str(category).replace(" ", "_").upper()
     if normalized != "SECURE_NOTE":
       raise RotationError("source_item_not_secure_note", "canonical source item is not a Secure Note")
-  version = item.get("version")
-  if not isinstance(version, int) or isinstance(version, bool) or version < 0:
-    raise RotationError("source_version_missing", "canonical Secure Note metadata has no version")
-  return version
+  return _metadata_version(
+    matches,
+    config.source.item_id,
+    missing_code="source_item_not_found",
+    ambiguous_code="source_item_ambiguous",
+    version_code="source_version_missing",
+  )
 
 
-def write_app_item(
-  config: Config,
-  app: AppConfig,
-  team_id: str,
-  p12_value: str,
-  password: str,
-  profile_base64: str,
-) -> None:
-  template = {
-    "fields": [
-      {"label": app.fields.team_id, "type": "STRING", "value": team_id},
-      {"label": app.fields.certificate_p12, "type": "CONCEALED", "value": p12_value},
-      {"label": app.fields.certificate_password, "type": "CONCEALED", "value": password},
-      {"label": app.fields.profile, "type": "CONCEALED", "value": profile_base64},
-    ]
-  }
-  payload = json.dumps(template, separators=(",", ":")).encode("utf-8")
+def _get_destination_item_version(config: Config, app: AppConfig) -> int:
+  items = _list_vault_items_metadata(config, app.vault)
+  return _metadata_version(
+    items,
+    app.item_id,
+    missing_code="destination_item_missing",
+    ambiguous_code="destination_item_ambiguous",
+    version_code="destination_version_missing",
+  )
+
+
+def _capture_pre_write_versions(config: Config, state: dict, *, resume: bool) -> None:
+  existing = state.get("pre_write_versions") if resume else {}
+  if not isinstance(existing, dict):
+    existing = {}
+  versions: typing.Dict[str, int] = {}
+  missing_apps: typing.List[AppConfig] = []
+  for app in config.apps:
+    value = existing.get(app.name)
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+      versions[app.name] = value
+    else:
+      missing_apps.append(app)
+  if missing_apps:
+    metadata_by_vault: typing.Dict[str, typing.List[dict]] = {}
+    for app in missing_apps:
+      if app.vault not in metadata_by_vault:
+        metadata_by_vault[app.vault] = _list_vault_items_metadata(config, app.vault)
+      versions[app.name] = _metadata_version(
+        metadata_by_vault[app.vault],
+        app.item_id,
+        missing_code="destination_item_missing",
+        ambiguous_code="destination_item_ambiguous",
+        version_code="destination_version_missing",
+      )
+  state["pre_write_versions"] = {app.name: versions[app.name] for app in config.apps}
+  timestamp = _iso_now()
+  for app in config.apps:
+    entry = state["apps"].setdefault(app.name, {"status": "pending", "updated_at": timestamp})
+    if not isinstance(entry, dict):
+      entry = {"status": "pending", "updated_at": timestamp}
+      state["apps"][app.name] = entry
+    if (
+      not isinstance(entry.get("pre_write_version"), int)
+      or isinstance(entry.get("pre_write_version"), bool)
+    ):
+      entry["pre_write_version"] = versions[app.name]
+
+
+def _op_item_snapshot(config: Config, app: AppConfig) -> dict:
+  """Capture the full item through write-scoped edit --dry-run JSON stdin only."""
+
   result = _run_process(
     [
       *_op_base_args(config),
@@ -902,13 +1048,171 @@ def write_app_item(
       app.item_id,
       "--vault",
       app.vault,
+      "--dry-run",
+      "--format",
+      "json",
     ],
-    input_bytes=payload,
-    env=_op_environment(),
-    timeout=120,
+    input_bytes=b"{}",
+    env=_desktop_only_environment(),
+    timeout=60,
   )
   if result.returncode != 0:
-    raise RotationError("op_write_failed", "1Password item write failed")
+    raise RotationError("op_snapshot_failed", "1Password write-scoped item snapshot failed")
+  try:
+    snapshot = json.loads(result.stdout.decode("utf-8"))
+  except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    raise RotationError("op_snapshot_invalid", "1Password snapshot was not valid JSON") from exc
+  _validate_item_snapshot_shape(app, snapshot)
+  return snapshot
+
+
+def _target_labels(app: AppConfig) -> typing.Tuple[str, ...]:
+  return (
+    app.fields.team_id,
+    app.fields.certificate_p12,
+    app.fields.certificate_password,
+    app.fields.profile,
+  )
+
+
+def _validate_item_snapshot_shape(app: AppConfig, snapshot: typing.Any) -> None:
+  if not isinstance(snapshot, dict):
+    raise RotationError("op_item_shape_unsafe", "1Password item snapshot is not an object")
+  item_id = snapshot.get("id")
+  if item_id is not None and item_id != app.item_id:
+    raise RotationError("op_item_shape_unsafe", "1Password item snapshot has an unexpected id")
+  if snapshot.get("files"):
+    raise RotationError("op_item_shape_unsafe", "1Password item contains files or attachments")
+  fields = snapshot.get("fields")
+  if not isinstance(fields, list) or not fields:
+    raise RotationError("op_item_shape_unsafe", "1Password item has no safe fields list")
+  labels = []
+  for field in fields:
+    if not isinstance(field, dict):
+      raise RotationError("op_item_shape_unsafe", "1Password item field is not an object")
+    label = field.get("label")
+    field_type = field.get("type")
+    if not isinstance(label, str) or not label:
+      raise RotationError("op_item_shape_unsafe", "1Password item field has no label")
+    if not isinstance(field_type, str) or field_type not in SUPPORTED_FIELD_TYPES:
+      raise RotationError(
+        "op_item_shape_unsafe", "1Password item contains an unsupported field type"
+      )
+    labels.append(label)
+  if len(labels) != len(set(labels)):
+    raise RotationError("op_item_shape_unsafe", "1Password item has duplicate field labels")
+  for target_label in _target_labels(app):
+    if labels.count(target_label) != 1:
+      raise RotationError(
+        "op_item_shape_unsafe", "1Password item does not have each configured field exactly once"
+      )
+
+
+def _build_replacement_template(
+  config: Config,
+  app: AppConfig,
+  snapshot: dict,
+  secrets_values: SecretValues,
+  profile_base64: str,
+) -> dict:
+  _validate_item_snapshot_shape(app, snapshot)
+  target_values = {
+    app.fields.team_id: secrets_values.team_id,
+    app.fields.certificate_p12: secrets_values.certificate_p12,
+    app.fields.certificate_password: secrets_values.certificate_password,
+    app.fields.profile: profile_base64,
+  }
+  template = copy.deepcopy(snapshot)
+  updated_fields = []
+  for field in template["fields"]:
+    label = field["label"]
+    if label in target_values:
+      updated = dict(field)
+      updated["type"] = "CONCEALED"
+      updated["value"] = target_values[label]
+      updated_fields.append(updated)
+    else:
+      updated_fields.append(field)
+  template["fields"] = updated_fields
+  return template
+
+
+def _field_matches(expected: dict, actual: typing.Any) -> bool:
+  if not isinstance(actual, dict):
+    return False
+  for key in ("label", "type", "value"):
+    if expected.get(key) != actual.get(key):
+      return False
+  for key in ("id", "section", "purpose"):
+    if key in expected and expected.get(key) is not None:
+      if expected.get(key) != actual.get(key):
+        return False
+  return True
+
+
+def _fields_match(expected_fields: typing.List[dict], actual_fields: typing.Any) -> bool:
+  if not isinstance(actual_fields, list) or len(actual_fields) != len(expected_fields):
+    return False
+  actual_by_label = {}
+  for field in actual_fields:
+    if not isinstance(field, dict):
+      return False
+    label = field.get("label")
+    if not isinstance(label, str) or label in actual_by_label:
+      return False
+    actual_by_label[label] = field
+  for expected in expected_fields:
+    actual = actual_by_label.get(expected.get("label"))
+    if actual is None or not _field_matches(expected, actual):
+      return False
+  return True
+
+
+def _run_op_edit_write(config: Config, app: AppConfig, template: dict) -> str:
+  """Send a full JSON replacement template on stdin and report the command outcome."""
+
+  payload = json.dumps(template, separators=(",", ":")).encode("utf-8")
+  try:
+    result = subprocess.run(
+      [
+        *_op_base_args(config),
+        "item",
+        "edit",
+        app.item_id,
+        "--vault",
+        app.vault,
+      ],
+      input=payload,
+      stdout=subprocess.PIPE,
+      stderr=subprocess.PIPE,
+      env=_desktop_only_environment(),
+      timeout=120,
+      check=False,
+    )
+  except subprocess.TimeoutExpired:
+    return "timeout"
+  except (OSError, ValueError) as exc:
+    raise RotationError("op_write_failed", "1Password item write could not be started") from exc
+  return "ok" if result.returncode == 0 else "failed"
+
+
+def _verify_destination_write(
+  config: Config,
+  app: AppConfig,
+  attempt_pre_version: int,
+  template: dict,
+) -> int:
+  post_version = _get_destination_item_version(config, app)
+  if post_version != attempt_pre_version + 1:
+    raise RotationError(
+      "op_write_version_mismatch", "1Password item version did not advance as expected"
+    )
+  post_snapshot = _op_item_snapshot(config, app)
+  if not _fields_match(template.get("fields", []), post_snapshot.get("fields")):
+    raise RotationError(
+      "op_write_fields_mismatch", "1Password item verification did not match the intended template"
+    )
+  return post_version
 
 
 # ---------------------------------------------------------------------------
@@ -998,6 +1302,14 @@ def _decode_base64_loose(value: typing.Any) -> typing.Optional[bytes]:
     return None
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+  def redirect_request(self, req, fp, code, msg, headers, newurl):
+    raise RotationError(
+      "asc_redirect_blocked",
+      "App Store Connect redirect was blocked so Apple credentials are never forwarded",
+    )
+
+
 class AppStoreConnectClient:
   def __init__(self, config: Config, issuer_id: str, key_id: str, private_key_pem: bytes):
     self.config = config
@@ -1006,7 +1318,9 @@ class AppStoreConnectClient:
     self.private_key_pem = private_key_pem
     self.base_url = config.apple.api_base_url
     self.timeout = config.apple.request_timeout_seconds
-    self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    self.opener = urllib.request.build_opener(
+      urllib.request.ProxyHandler({}), _NoRedirectHandler()
+    )
     self._token: typing.Optional[str] = None
 
   def _token_value(self) -> str:
@@ -1401,10 +1715,11 @@ def _new_run_state(config: Config, source_version: int) -> dict:
       "version": source_version,
       "certificate_sha256": None,
     },
-    "status": "partial",
+    "status": "in_progress",
     "started_at": timestamp,
     "updated_at": timestamp,
     "last_error": None,
+    "pre_write_versions": {},
     "apps": {
       app.name: {"status": "pending", "updated_at": timestamp} for app in config.apps
     },
@@ -1417,7 +1732,18 @@ def _preflight(
   *,
   resume: bool,
 ) -> Preflight:
+  before_export = observe_source_version(config)
+  if before_export != state["source"].get("version"):
+    raise RotationError(
+      "source_version_changed", "canonical Secure Note version changed before secret export"
+    )
   secrets_values = read_secrets(config)
+  after_export = observe_source_version(config)
+  if after_export != before_export:
+    raise RotationError(
+      "source_changed_during_export",
+      "canonical Secure Note changed during Monosecret export; refusing stale checkpoint",
+    )
   identity = validate_distribution_identity(
     config,
     secrets_values.team_id,
@@ -1432,6 +1758,7 @@ def _preflight(
     )
   state["source"]["certificate_sha256"] = identity.certificate_sha256
   state["updated_at"] = _iso_now()
+  _capture_pre_write_versions(config, state, resume=resume)
   save_state(config, state)
   client = AppStoreConnectClient(
     config,
@@ -1453,7 +1780,7 @@ def _app_status_label(state: dict, app: AppConfig) -> typing.Tuple[str, typing.O
   if not isinstance(entry, dict):
     return "pending", None
   status = entry.get("status")
-  if status not in ("pending", "complete", "failed"):
+  if status not in ("pending", "writing", "complete", "failed"):
     return "pending", None
   error = entry.get("error")
   return status, error if isinstance(error, str) and error else None
@@ -1468,14 +1795,16 @@ def print_report(config: Config, state: dict) -> None:
       complete += 1
   source_version = state.get("source", {}).get("version")
   run_id = state.get("run_id", "unknown")
-  if state.get("status") == "complete":
+  top_status = state.get("status")
+  if top_status == "complete":
     print(
       f"rotation complete: {complete}/{total} apps updated; "
       f"source_version={source_version}; run={run_id}"
     )
     return
+  label = "in_progress" if top_status == "in_progress" else "partial"
   print(
-    f"partial: {complete}/{total} apps updated; "
+    f"{label}: {complete}/{total} apps updated; "
     f"source_version={source_version}; run={run_id}"
   )
   if state.get("last_error"):
@@ -1490,9 +1819,105 @@ def print_report(config: Config, state: dict) -> None:
     print("recovery: canonical note changed mid-run; run the 'rotate' command again")
   else:
     print(
-      "recovery: completed apps are checkpointed; run the 'recover' command "
+      "recovery: explicit recovery required; run the 'recover' command "
       "with the same config to retry only incomplete apps"
     )
+
+
+def _attempt_app(
+  config: Config,
+  state: dict,
+  app: AppConfig,
+  entry: dict,
+  preflight: Preflight,
+) -> bool:
+  try:
+    attempt_pre_version = _get_destination_item_version(config, app)
+    snapshot = _op_item_snapshot(config, app)
+    bundle_resource_id = preflight.client.find_bundle(app.bundle_id, preflight.secrets.team_id)
+    profile = preflight.client.create_app_store_profile(
+      app.name,
+      preflight.identity.certificate_sha256,
+      preflight.secrets.team_id,
+      bundle_resource_id,
+      preflight.certificate_resource_id,
+    )
+    entry["status"] = "writing"
+    entry["profile_id"] = profile["id"]
+    created_ids = entry.get("created_profile_ids")
+    if not isinstance(created_ids, list):
+      created_ids = []
+    created_ids.append(profile["id"])
+    entry["created_profile_ids"] = created_ids
+    entry["last_attempt_pre_write_version"] = attempt_pre_version
+    entry["certificate_sha256"] = preflight.identity.certificate_sha256
+    entry["updated_at"] = _iso_now()
+    state["updated_at"] = _iso_now()
+    save_state(config, state)
+
+    profile_cms = _decode_base64_loose(profile.get("content"))
+    if profile_cms is None:
+      raise RotationError(
+        "profile_base64_invalid", "provisioning profile content is not valid base64"
+      )
+    verified = verify_provisioning_profile(
+      config,
+      profile_cms,
+      preflight.identity,
+      preflight.secrets.team_id,
+      app.bundle_id,
+      response_attributes=profile,
+    )
+    entry["profile_uuid"] = verified["uuid"]
+    entry["profile_name"] = verified["name"]
+    template = _build_replacement_template(
+      config,
+      app,
+      snapshot,
+      preflight.secrets,
+      base64.b64encode(profile_cms).decode("ascii"),
+    )
+    entry["updated_at"] = _iso_now()
+    state["updated_at"] = _iso_now()
+    save_state(config, state)
+
+    outcome = _run_op_edit_write(config, app, template)
+    try:
+      post_version = _verify_destination_write(
+        config, app, attempt_pre_version, template
+      )
+    except RotationError as verify_exc:
+      if outcome == "ok":
+        raise RotationError(
+          "op_write_verification_failed",
+          "1Password write could not be verified after the command reported success",
+        ) from verify_exc
+      if outcome == "timeout":
+        raise RotationError(
+          "op_write_timeout",
+          "1Password write timed out and could not be verified",
+        ) from verify_exc
+      raise RotationError(
+        "op_write_failed",
+        "1Password write failed and could not be verified",
+      ) from verify_exc
+    entry["status"] = "complete"
+    entry["post_write_version"] = post_version
+    entry.pop("error", None)
+    entry["updated_at"] = _iso_now()
+    state["updated_at"] = _iso_now()
+    save_state(config, state)
+    return True
+  except RotationError as exc:
+    entry["status"] = "failed"
+    entry["error"] = exc.code
+    entry["updated_at"] = _iso_now()
+    return False
+  except Exception:
+    entry["status"] = "failed"
+    entry["error"] = "internal_error"
+    entry["updated_at"] = _iso_now()
+    return False
 
 
 def _execute_state(config: Config, state: dict, *, resume: bool) -> int:
@@ -1506,101 +1931,53 @@ def _execute_state(config: Config, state: dict, *, resume: bool) -> int:
     print_report(config, state)
     return 1
 
+  state["status"] = "in_progress"
   state["last_error"] = None
+  state["updated_at"] = _iso_now()
+  save_state(config, state)
   apps_state = state["apps"]
   for app in config.apps:
     entry = apps_state.get(app.name)
-    if resume and isinstance(entry, dict) and entry.get("status") == "complete":
+    if not isinstance(entry, dict):
+      entry = {"status": "pending", "updated_at": _iso_now()}
+      apps_state[app.name] = entry
+    if resume and entry.get("status") == "complete":
       continue
-    apps_state[app.name] = {"status": "pending", "updated_at": _iso_now()}
+    entry["status"] = "pending"
+    entry.pop("error", None)
+    entry["updated_at"] = _iso_now()
     state["updated_at"] = _iso_now()
     save_state(config, state)
-    try:
-      bundle_resource_id = preflight.client.find_bundle(app.bundle_id, preflight.secrets.team_id)
-      profile = preflight.client.create_app_store_profile(
-        app.name,
-        preflight.identity.certificate_sha256,
-        preflight.secrets.team_id,
-        bundle_resource_id,
-        preflight.certificate_resource_id,
-      )
-      profile_cms = _decode_base64_loose(profile.get("content"))
-      if profile_cms is None:
-        raise RotationError(
-          "profile_base64_invalid", "provisioning profile content is not valid base64"
-        )
-      verified = verify_provisioning_profile(
-        config,
-        profile_cms,
-        preflight.identity,
-        preflight.secrets.team_id,
-        app.bundle_id,
-        response_attributes=profile,
-      )
-      profile_base64 = base64.b64encode(profile_cms).decode("ascii")
-      write_app_item(
-        config,
-        app,
-        preflight.secrets.team_id,
-        preflight.secrets.certificate_p12,
-        preflight.secrets.certificate_password,
-        profile_base64,
-      )
-      apps_state[app.name] = {
-        "status": "complete",
-        "profile_uuid": verified["uuid"],
-        "profile_name": verified["name"],
-        "certificate_sha256": preflight.identity.certificate_sha256,
-        "updated_at": _iso_now(),
-      }
-    except RotationError as exc:
-      apps_state[app.name] = {
-        "status": "failed",
-        "error": exc.code,
-        "updated_at": _iso_now(),
-      }
-    except Exception:
-      apps_state[app.name] = {
-        "status": "failed",
-        "error": "internal_error",
-        "updated_at": _iso_now(),
-      }
-    state["updated_at"] = _iso_now()
-    save_state(config, state)
+    if not _attempt_app(config, state, app, entry, preflight):
+      state["status"] = "partial"
+      state["last_error"] = entry.get("error") or "partial_failure"
+      state["updated_at"] = _iso_now()
+      save_state(config, state)
+      print_report(config, state)
+      return 1
 
-  all_complete = all(
-    _app_status_label(state, app)[0] == "complete" for app in config.apps
-  )
-  if all_complete:
-    try:
-      current_version = observe_source_version(config)
-    except RotationError as exc:
-      state["status"] = "partial"
-      state["last_error"] = exc.code
-      state["updated_at"] = _iso_now()
-      save_state(config, state)
-      print_report(config, state)
-      return 1
-    if current_version != state["source"].get("version"):
-      state["status"] = "partial"
-      state["last_error"] = "source_changed_during_rotation"
-      state["updated_at"] = _iso_now()
-      save_state(config, state)
-      print_report(config, state)
-      return 1
-    state["status"] = "complete"
-    state["last_error"] = None
+  try:
+    current_version = observe_source_version(config)
+  except RotationError as exc:
+    state["status"] = "partial"
+    state["last_error"] = exc.code
     state["updated_at"] = _iso_now()
     save_state(config, state)
     print_report(config, state)
-    return 0
-
-  state["status"] = "partial"
-  state["last_error"] = "partial_failure"
+    return 1
+  if current_version != state["source"].get("version"):
+    state["status"] = "partial"
+    state["last_error"] = "source_changed_during_rotation"
+    state["updated_at"] = _iso_now()
+    save_state(config, state)
+    print_report(config, state)
+    return 1
+  state["status"] = "complete"
+  state["last_error"] = None
   state["updated_at"] = _iso_now()
   save_state(config, state)
   print_report(config, state)
-  return 1
+  return 0
 
 
 def run_full_rotation(config: Config, source_version: int) -> int:
@@ -1632,7 +2009,7 @@ def command_tick(config: Config) -> int:
   try:
     with rotation_lock(config.state_dir):
       state = load_state(config)
-      if state is not None and state.get("status") == "partial":
+      if state is not None and state.get("status") in ("in_progress", "partial"):
         print_report(config, state)
         return 1
       version = observe_source_version(config)
@@ -1669,7 +2046,7 @@ def command_recover(config: Config) -> int:
       version = observe_source_version(config)
       if version != state["source"].get("version"):
         print(
-          "error: source_version_changed: canonical note changed since the partial run; run rotate",
+          "error: source_version_changed: canonical note changed since the incomplete run; run rotate",
           file=sys.stderr,
         )
         return 1
@@ -1720,7 +2097,7 @@ def build_parser() -> argparse.ArgumentParser:
   )
   subparsers.add_parser(
     "recover",
-    help="Resume a partial checkpoint without repeating completed apps",
+    help="Explicitly recover an in-progress or partial checkpoint without repeating completed apps",
   )
   subparsers.add_parser(
     "status",

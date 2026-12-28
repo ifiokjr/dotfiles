@@ -204,7 +204,6 @@ The setup flow layers metadata on top of Tuckr conventions:
 - `pnpm:global:add/remove/update/list` - Manage packages in the pnpm global project
 - `install:helix:custom` - Build Helix with Steel plugin support
 - `setup:env` - Manage the optional `.env.dotfiles` fallback for `OP_SERVICE_ACCOUNT_TOKEN`
-- `apple-distribution-rotate` - Propagate a canonical certificate-only 1Password Secure Note and fresh App Store provisioning profiles to mapped `ios-store` items using an operator-local JSON config, Monosecret reads, desktop `op` JSON-stdin writes, and metadata-only launchd ticks; see [docs/apple-distribution-rotation.md](docs/apple-distribution-rotation.md)
 - `ci_check` - Run local CI checks before pushing (formatting, shellcheck, nushell, nix)
 - `tuckr:redeploy` - Full forced redeploy of all tuckr groups in consistent order (nix first, then alphabetical, then late groups)
 - `commands` - List all custom scripts with descriptions
