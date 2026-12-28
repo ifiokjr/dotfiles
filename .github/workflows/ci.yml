@@ -138,9 +138,19 @@ jobs:
           # as local setup/bootstrap.
           nix profile add ./Configs/nix/.config/nix#ci-nushell
 
+      - name: 🔐 install openssl for Apple rotation tests
+        run: |
+          # The Apple rotation test suite needs OpenSSL 3 `cms`; macOS's
+          # system LibreSSL and Linux runners may not provide it.
+          nix profile add ./Configs/nix/.config/nix#ci-openssl
+          echo "$HOME/.nix-profile/bin" >> "$GITHUB_PATH"
+
       - name: 🧪 run test suite
         run: |
           nu Configs/scripts/.local/bin/test_scripts
+
+      - name: 🍎 apple distribution rotation tests
+        run: python3 -m unittest discover -s tests -p test_apple_distribution_rotation.py -v
 
       - name: verify active Rust targets survive cache pruning
         if: runner.os == 'macOS'

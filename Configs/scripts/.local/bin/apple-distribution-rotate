@@ -1,0 +1,1758 @@
+#!/usr/bin/env python3
+"""Rotate local Apple distribution assets into mapped 1Password app items.
+
+The operator-local JSON config lives outside this repository. Secret values are
+read through Monosecret, deliberate writes go through the configured desktop
+1Password CLI as JSON on stdin, and nothing secret is passed in argv, logged, or
+written to disk. App Store Connect provisioning profiles are issued for the
+exact distribution certificate and bundle, then verified before propagation.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import binascii
+import contextlib
+import dataclasses
+import datetime
+import errno
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import plistlib
+import re
+import secrets
+import subprocess
+import sys
+import time
+import typing
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+
+
+TOOL_VERSION = "1"
+STATE_FILENAME = "state.json"
+LOCK_FILENAME = "lock"
+SECRET_KEYS = (
+  "team_id",
+  "certificate_p12",
+  "certificate_password",
+  "asc_issuer_id",
+  "asc_key_id",
+  "asc_private_key",
+)
+APP_FIELD_KEYS = (
+  "team_id",
+  "certificate_p12",
+  "certificate_password",
+  "profile",
+)
+CANONICAL_SOURCE_FIELDS = (
+  "IOS_TEAM_ID",
+  "IOS_DISTRIBUTION_CERTIFICATE_P12",
+  "IOS_DISTRIBUTION_CERTIFICATE_PASSWORD",
+)
+DEFAULT_API_BASE = "https://api.appstoreconnect.apple.com"
+DEFAULT_CERTIFICATE_TYPES = ("IOS_DISTRIBUTION", "DISTRIBUTION")
+DEFAULT_PROFILE_PREFIX = "ios-store"
+MAX_PROFILE_NAME_LENGTH = 100
+
+
+class RotationError(Exception):
+  def __init__(self, code: str, detail: typing.Optional[str] = None):
+    self.code = code
+    self.detail = detail or code
+    super().__init__(self.detail)
+
+
+class ConfigError(RotationError):
+  def __init__(self, detail: str):
+    super().__init__("config_invalid", detail)
+
+
+class LockBusy(RotationError):
+  def __init__(self):
+    super().__init__("rotation_locked", "another rotation is already active")
+
+
+@dataclasses.dataclass(frozen=True)
+class BinaryConfig:
+  op: str
+  monosecret: str
+  openssl: str
+
+
+@dataclasses.dataclass(frozen=True)
+class OpConfig:
+  account: typing.Optional[str]
+  config_dir: typing.Optional[str]
+
+
+@dataclasses.dataclass(frozen=True)
+class MonosecretConfig:
+  file: str
+  reason: str
+  secrets: typing.Dict[str, str]
+
+
+@dataclasses.dataclass(frozen=True)
+class SourceConfig:
+  vault: str
+  item_id: str
+
+
+@dataclasses.dataclass(frozen=True)
+class AppleConfig:
+  api_base_url: str
+  cms_ca_file: str
+  profile_name_prefix: str
+  certificate_types: typing.Tuple[str, ...]
+  request_timeout_seconds: float
+
+
+@dataclasses.dataclass(frozen=True)
+class AppFields:
+  team_id: str
+  certificate_p12: str
+  certificate_password: str
+  profile: str
+
+
+@dataclasses.dataclass(frozen=True)
+class AppConfig:
+  name: str
+  bundle_id: str
+  vault: str
+  item_id: str
+  fields: AppFields
+
+
+@dataclasses.dataclass(frozen=True)
+class Config:
+  config_version: int
+  state_dir: str
+  binaries: BinaryConfig
+  op: OpConfig
+  monosecret: MonosecretConfig
+  source: SourceConfig
+  apple: AppleConfig
+  apps: typing.Tuple[AppConfig, ...]
+
+
+@dataclasses.dataclass(frozen=True)
+class SecretValues:
+  team_id: str
+  certificate_p12: str
+  certificate_password: str
+  asc_issuer_id: str
+  asc_key_id: str
+  asc_private_key: str
+
+
+@dataclasses.dataclass(frozen=True)
+class DistributionIdentity:
+  certificate_der: bytes
+  certificate_sha256: str
+  not_before: datetime.datetime
+  not_after: datetime.datetime
+
+
+@dataclasses.dataclass(frozen=True)
+class Preflight:
+  secrets: SecretValues
+  identity: DistributionIdentity
+  client: "AppStoreConnectClient"
+  certificate_resource_id: str
+
+
+# ---------------------------------------------------------------------------
+# Config contract
+# ---------------------------------------------------------------------------
+
+
+def _expect_object(value: typing.Any, path: str, allowed: typing.Iterable[str]) -> dict:
+  if not isinstance(value, dict):
+    raise ConfigError(f"{path} must be an object")
+  unknown = sorted(set(value) - set(allowed))
+  if unknown:
+    raise ConfigError(f"{path} has unknown key(s): {', '.join(unknown)}")
+  return value
+
+
+def _expect_string(
+  obj: dict,
+  key: str,
+  path: str,
+  *,
+  absolute: bool = False,
+  executable: bool = False,
+  existing_file: bool = False,
+) -> str:
+  value = obj.get(key)
+  if not isinstance(value, str) or not value.strip():
+    raise ConfigError(f"{path}.{key} must be a non-empty string")
+  if value != value.strip():
+    raise ConfigError(f"{path}.{key} must not have leading or trailing whitespace")
+  if "\x00" in value or "\n" in value or "\r" in value:
+    raise ConfigError(f"{path}.{key} must not contain control characters")
+  if absolute and not os.path.isabs(value):
+    raise ConfigError(f"{path}.{key} must be an absolute path")
+  if executable and not (os.path.isfile(value) and os.access(value, os.X_OK)):
+    raise ConfigError(f"{path}.{key} must point to an executable file")
+  if existing_file and not os.path.isfile(value):
+    raise ConfigError(f"{path}.{key} must point to an existing file")
+  return value
+
+
+def _optional_string(obj: dict, key: str, path: str, *, absolute: bool = False) -> typing.Optional[str]:
+  if key not in obj or obj[key] is None:
+    return None
+  return _expect_string(obj, key, path, absolute=absolute)
+
+
+def _expect_bool_or_number(value: typing.Any) -> bool:
+  return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def load_config(config_path: str) -> Config:
+  try:
+    raw = Path(config_path).read_text(encoding="utf-8")
+  except OSError as exc:
+    raise ConfigError("config file could not be read") from exc
+  try:
+    data = json.loads(raw)
+  except json.JSONDecodeError as exc:
+    raise ConfigError("config file is not valid JSON") from exc
+  root = _expect_object(
+    data,
+    "config",
+    (
+      "config_version",
+      "state_dir",
+      "binaries",
+      "op",
+      "monosecret",
+      "source",
+      "apple",
+      "apps",
+    ),
+  )
+  if root.get("config_version") != 1 or isinstance(root.get("config_version"), bool):
+    raise ConfigError("config.config_version must be 1")
+
+  state_dir = _expect_string(root, "state_dir", "config", absolute=True)
+
+  binaries_obj = _expect_object(root.get("binaries"), "config.binaries", ("op", "monosecret", "openssl"))
+  binaries = BinaryConfig(
+    op=_expect_string(binaries_obj, "op", "config.binaries", absolute=True, executable=True),
+    monosecret=_expect_string(
+      binaries_obj, "monosecret", "config.binaries", absolute=True, executable=True
+    ),
+    openssl=_expect_string(
+      binaries_obj, "openssl", "config.binaries", absolute=True, executable=True
+    ),
+  )
+
+  op_obj = _expect_object(root.get("op", {}), "config.op", ("account", "config_dir"))
+  op_config = OpConfig(
+    account=_optional_string(op_obj, "account", "config.op"),
+    config_dir=_optional_string(op_obj, "config_dir", "config.op", absolute=True),
+  )
+  if op_config.config_dir is not None and not os.path.isdir(op_config.config_dir):
+    raise ConfigError("config.op.config_dir must point to an existing directory")
+
+  monosecret_obj = _expect_object(
+    root.get("monosecret"),
+    "config.monosecret",
+    ("file", "reason", "secrets"),
+  )
+  secrets_obj = _expect_object(
+    monosecret_obj.get("secrets"),
+    "config.monosecret.secrets",
+    SECRET_KEYS,
+  )
+  monosecret = MonosecretConfig(
+    file=_expect_string(
+      monosecret_obj, "file", "config.monosecret", absolute=True, existing_file=True
+    ),
+    reason=_expect_string(monosecret_obj, "reason", "config.monosecret"),
+    secrets={
+      key: _expect_string(secrets_obj, key, "config.monosecret.secrets") for key in SECRET_KEYS
+    },
+  )
+
+  source_obj = _expect_object(root.get("source"), "config.source", ("vault", "item_id"))
+  source = SourceConfig(
+    vault=_expect_string(source_obj, "vault", "config.source"),
+    item_id=_expect_string(source_obj, "item_id", "config.source"),
+  )
+
+  apple_obj = _expect_object(
+    root.get("apple"),
+    "config.apple",
+    (
+      "api_base_url",
+      "cms_ca_file",
+      "profile_name_prefix",
+      "certificate_types",
+      "request_timeout_seconds",
+    ),
+  )
+  api_base_url = apple_obj.get("api_base_url", DEFAULT_API_BASE)
+  if not isinstance(api_base_url, str) or not api_base_url.strip():
+    raise ConfigError("config.apple.api_base_url must be a non-empty string")
+  api_base_url = api_base_url.rstrip("/")
+  parsed = urllib.parse.urlparse(api_base_url)
+  if parsed.username is not None or parsed.password is not None:
+    raise ConfigError("config.apple.api_base_url must not include credentials")
+  if parsed.query or parsed.fragment:
+    raise ConfigError("config.apple.api_base_url must not include query or fragment")
+  loopback = parsed.hostname in ("127.0.0.1", "localhost", "::1")
+  if parsed.scheme != "https" and not (parsed.scheme == "http" and loopback):
+    raise ConfigError("config.apple.api_base_url must use https (or http on loopback)")
+  if not parsed.netloc:
+    raise ConfigError("config.apple.api_base_url must include a host")
+
+  cms_ca_file = _expect_string(
+    apple_obj, "cms_ca_file", "config.apple", absolute=True, existing_file=True
+  )
+  profile_name_prefix = apple_obj.get("profile_name_prefix", DEFAULT_PROFILE_PREFIX)
+  if not isinstance(profile_name_prefix, str) or not profile_name_prefix.strip():
+    raise ConfigError("config.apple.profile_name_prefix must be a non-empty string")
+  profile_name_prefix = profile_name_prefix.strip()
+  if any(ord(ch) < 32 for ch in profile_name_prefix):
+    raise ConfigError("config.apple.profile_name_prefix must not contain control characters")
+
+  certificate_types_raw = apple_obj.get("certificate_types", list(DEFAULT_CERTIFICATE_TYPES))
+  if (
+    not isinstance(certificate_types_raw, list)
+    or not certificate_types_raw
+    or any(not isinstance(item, str) or not item.strip() for item in certificate_types_raw)
+  ):
+    raise ConfigError("config.apple.certificate_types must be a non-empty array of strings")
+  certificate_types = tuple(item.strip() for item in certificate_types_raw)
+
+  timeout_raw = apple_obj.get("request_timeout_seconds", 30)
+  if not _expect_bool_or_number(timeout_raw) or timeout_raw <= 0 or timeout_raw > 300:
+    raise ConfigError("config.apple.request_timeout_seconds must be between 0 and 300")
+  apple = AppleConfig(
+    api_base_url=api_base_url,
+    cms_ca_file=cms_ca_file,
+    profile_name_prefix=profile_name_prefix,
+    certificate_types=certificate_types,
+    request_timeout_seconds=float(timeout_raw),
+  )
+
+  apps_raw = root.get("apps")
+  if not isinstance(apps_raw, list) or not apps_raw:
+    raise ConfigError("config.apps must be a non-empty array")
+  apps = []
+  seen_names = set()
+  seen_destinations = set()
+  for index, app_raw in enumerate(apps_raw):
+    app_path = f"config.apps[{index}]"
+    app_obj = _expect_object(
+      app_raw, app_path, ("name", "bundle_id", "vault", "item_id", "fields")
+    )
+    name = _expect_string(app_obj, "name", app_path)
+    bundle_id = _expect_string(app_obj, "bundle_id", app_path)
+    vault = _expect_string(app_obj, "vault", app_path)
+    item_id = _expect_string(app_obj, "item_id", app_path)
+    fields_obj = _expect_object(
+      app_obj.get("fields"), f"{app_path}.fields", APP_FIELD_KEYS
+    )
+    field_values = {
+      key: _expect_string(fields_obj, key, f"{app_path}.fields") for key in APP_FIELD_KEYS
+    }
+    if len(set(field_values.values())) != len(set(APP_FIELD_KEYS)):
+      raise ConfigError(f"{app_path}.fields labels must be distinct")
+    if name in seen_names:
+      raise ConfigError(f"{app_path}.name must be unique")
+    destination = (vault, item_id)
+    if destination in seen_destinations:
+      raise ConfigError(f"{app_path} must not map two apps to the same destination item")
+    seen_names.add(name)
+    seen_destinations.add(destination)
+    apps.append(
+      AppConfig(
+        name=name,
+        bundle_id=bundle_id,
+        vault=vault,
+        item_id=item_id,
+        fields=AppFields(**field_values),
+      )
+    )
+
+  return Config(
+    config_version=1,
+    state_dir=state_dir,
+    binaries=binaries,
+    op=op_config,
+    monosecret=monosecret,
+    source=source,
+    apple=apple,
+    apps=tuple(apps),
+  )
+
+
+# ---------------------------------------------------------------------------
+# State, checkpoint, and locking
+# ---------------------------------------------------------------------------
+
+
+def _iso_now(now: typing.Optional[datetime.datetime] = None) -> str:
+  value = now or datetime.datetime.now(datetime.timezone.utc)
+  return value.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _state_path(config: Config) -> str:
+  return os.path.join(config.state_dir, STATE_FILENAME)
+
+
+def _ensure_state_dir(config: Config) -> None:
+  try:
+    os.makedirs(config.state_dir, mode=0o700, exist_ok=True)
+  except OSError as exc:
+    raise RotationError("state_dir_unavailable", "state directory could not be created") from exc
+  if not os.path.isdir(config.state_dir):
+    raise RotationError("state_dir_unavailable", "state directory is not a directory")
+
+
+def load_state(config: Config) -> typing.Optional[dict]:
+  path = _state_path(config)
+  if not os.path.exists(path):
+    return None
+  try:
+    state = json.loads(Path(path).read_text(encoding="utf-8"))
+  except (OSError, json.JSONDecodeError) as exc:
+    raise RotationError("state_corrupt", "checkpoint state is unreadable") from exc
+  if not isinstance(state, dict) or state.get("schema_version") != 1:
+    raise RotationError("state_corrupt", "checkpoint state has an unsupported shape")
+  if state.get("status") not in ("partial", "complete"):
+    raise RotationError("state_corrupt", "checkpoint state has an invalid status")
+  source = state.get("source")
+  if (
+    not isinstance(source, dict)
+    or not isinstance(source.get("item_id"), str)
+    or not isinstance(source.get("version"), int)
+    or isinstance(source.get("version"), bool)
+    or not isinstance(state.get("apps"), dict)
+    or not isinstance(state.get("run_id"), str)
+  ):
+    raise RotationError("state_corrupt", "checkpoint state is incomplete")
+  return state
+
+
+def save_state(config: Config, state: dict) -> None:
+  _ensure_state_dir(config)
+  path = _state_path(config)
+  temporary = f"{path}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
+  try:
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+      json.dump(state, handle, indent=2, sort_keys=True)
+      handle.write("\n")
+      handle.flush()
+      os.fsync(handle.fileno())
+    os.replace(temporary, path)
+  except OSError as exc:
+    try:
+      os.unlink(temporary)
+    except OSError:
+      pass
+    raise RotationError("state_write_failed", "checkpoint state could not be written") from exc
+
+
+@contextlib.contextmanager
+def rotation_lock(state_dir: str) -> typing.Iterator[None]:
+  try:
+    os.makedirs(state_dir, mode=0o700, exist_ok=True)
+    descriptor = os.open(os.path.join(state_dir, LOCK_FILENAME), os.O_CREAT | os.O_RDWR, 0o600)
+  except OSError as exc:
+    raise RotationError("state_dir_unavailable", "lock file could not be opened") from exc
+  locked = False
+  try:
+    try:
+      fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+      locked = True
+    except OSError as exc:
+      if exc.errno in (errno.EACCES, errno.EAGAIN):
+        raise LockBusy() from None
+      raise RotationError("state_lock_failed", "lock could not be acquired") from exc
+    yield
+  finally:
+    if locked:
+      try:
+        fcntl.flock(descriptor, fcntl.LOCK_UN)
+      except OSError:
+        pass
+    os.close(descriptor)
+
+
+# ---------------------------------------------------------------------------
+# Subprocess plumbing without secrets in argv, logs, or files
+# ---------------------------------------------------------------------------
+
+
+def _run_process(
+  args: typing.List[str],
+  *,
+  input_bytes: typing.Optional[bytes] = None,
+  pass_fds: typing.Tuple[int, ...] = (),
+  env: typing.Optional[dict] = None,
+  timeout: float = 60,
+) -> subprocess.CompletedProcess:
+  kwargs: typing.Dict[str, typing.Any] = {
+    "stdout": subprocess.PIPE,
+    "stderr": subprocess.PIPE,
+    "pass_fds": pass_fds,
+    "env": env,
+    "timeout": timeout,
+    "check": False,
+  }
+  if input_bytes is not None:
+    kwargs["input"] = input_bytes
+  else:
+    kwargs["stdin"] = subprocess.DEVNULL
+  try:
+    return subprocess.run(args, **kwargs)
+  except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
+    raise RotationError("subprocess_failed", "an external command could not be run") from exc
+
+
+@contextlib.contextmanager
+def _data_fd(data: bytes) -> typing.Iterator[int]:
+  read_fd, write_fd = os.pipe()
+  try:
+    os.write(write_fd, data)
+    os.close(write_fd)
+    write_fd = -1
+    yield read_fd
+  finally:
+    if write_fd >= 0:
+      os.close(write_fd)
+    os.close(read_fd)
+
+
+def _openssl_env() -> dict:
+  env = os.environ.copy()
+  env["LC_ALL"] = "C"
+  env["LANG"] = "C"
+  return env
+
+
+def _run_openssl(
+  config: Config,
+  args: typing.List[str],
+  *,
+  input_bytes: typing.Optional[bytes] = None,
+  pass_fds: typing.Tuple[int, ...] = (),
+  timeout: float = 60,
+) -> subprocess.CompletedProcess:
+  return _run_process(
+    [config.binaries.openssl, *args],
+    input_bytes=input_bytes,
+    pass_fds=pass_fds,
+    env=_openssl_env(),
+    timeout=timeout,
+  )
+
+
+def _pem_blocks(data: bytes, kind: bytes) -> typing.List[bytes]:
+  pattern = re.compile(
+    rb"-----BEGIN ([A-Z0-9 ]*" + kind + rb")-----\r?\n.*?-----END \1-----",
+    re.S,
+  )
+  return [match.group(0) for match in pattern.finditer(data)]
+
+
+def _certificate_der(config: Config, certificate_pem: bytes) -> bytes:
+  result = _run_openssl(config, ["x509", "-outform", "DER"], input_bytes=certificate_pem)
+  if result.returncode != 0 or not result.stdout:
+    raise RotationError("certificate_parse_failed", "distribution certificate could not be parsed")
+  return result.stdout
+
+
+def _key_public_der(config: Config, private_key_pem: bytes) -> bytes:
+  result = _run_openssl(
+    config, ["pkey", "-pubout", "-outform", "DER"], input_bytes=private_key_pem
+  )
+  if result.returncode != 0 or not result.stdout:
+    raise RotationError("p12_private_key_invalid", "P12 private key could not be parsed")
+  return result.stdout
+
+
+def _cert_public_der(config: Config, certificate_pem: bytes) -> bytes:
+  public_pem = _run_openssl(config, ["x509", "-pubkey", "-noout"], input_bytes=certificate_pem)
+  if public_pem.returncode != 0 or not public_pem.stdout:
+    raise RotationError("certificate_parse_failed", "distribution certificate could not be parsed")
+  result = _run_openssl(config, ["pkey", "-pubin", "-outform", "DER"], input_bytes=public_pem.stdout)
+  if result.returncode != 0 or not result.stdout:
+    raise RotationError("certificate_parse_failed", "distribution certificate key could not be parsed")
+  return result.stdout
+
+
+def _parse_certificate_date(value: str) -> datetime.datetime:
+  try:
+    parsed = datetime.datetime.strptime(value.strip(), "%b %d %H:%M:%S %Y %Z")
+  except ValueError as exc:
+    raise RotationError("certificate_parse_failed", "certificate date could not be parsed") from exc
+  return parsed.replace(tzinfo=datetime.timezone.utc)
+
+
+def _parse_rfc2253_dn(value: str) -> typing.Dict[str, str]:
+  attributes: typing.Dict[str, str] = {}
+  for key, raw in re.findall(r"(?:^|,)([A-Za-z0-9]+)=((?:\\.|[^,])*)", value):
+    attributes[key] = re.sub(r"\\(.)", r"\1", raw)
+  return attributes
+
+
+def validate_distribution_identity(
+  config: Config,
+  team_id: str,
+  p12_value: str,
+  password: str,
+  *,
+  now: typing.Optional[datetime.datetime] = None,
+) -> DistributionIdentity:
+  if not team_id:
+    raise RotationError("team_id_missing", "IOS_TEAM_ID is empty")
+  if not p12_value:
+    raise RotationError("p12_missing", "IOS_DISTRIBUTION_CERTIFICATE_P12 is empty")
+  if not password:
+    raise RotationError("p12_password_missing", "IOS_DISTRIBUTION_CERTIFICATE_PASSWORD is empty")
+  try:
+    p12_bytes = base64.b64decode(re.sub(r"\s+", "", p12_value), validate=True)
+  except (binascii.Error, ValueError) as exc:
+    raise RotationError("p12_base64_invalid", "P12 field is not valid base64") from exc
+  if not p12_bytes:
+    raise RotationError("p12_empty", "P12 value is empty")
+
+  password_bytes = password.encode("utf-8")
+  with _data_fd(password_bytes) as password_fd:
+    certs = _run_openssl(
+      config,
+      [
+        "pkcs12",
+        "-in",
+        "/dev/stdin",
+        "-passin",
+        f"fd:{password_fd}",
+        "-clcerts",
+        "-nokeys",
+      ],
+      input_bytes=p12_bytes,
+      pass_fds=(password_fd,),
+    )
+  if certs.returncode != 0:
+    raise RotationError("p12_unlock_failed", "P12 could not be unlocked with the configured password")
+  certificates = _pem_blocks(certs.stdout, b"CERTIFICATE")
+  if not certificates:
+    raise RotationError("p12_certificate_missing", "P12 does not contain a client certificate")
+
+  with _data_fd(password_bytes) as password_fd:
+    keys = _run_openssl(
+      config,
+      [
+        "pkcs12",
+        "-in",
+        "/dev/stdin",
+        "-passin",
+        f"fd:{password_fd}",
+        "-nocerts",
+        "-nodes",
+      ],
+      input_bytes=p12_bytes,
+      pass_fds=(password_fd,),
+    )
+  if keys.returncode != 0:
+    raise RotationError("p12_unlock_failed", "P12 could not be unlocked with the configured password")
+  private_keys = _pem_blocks(keys.stdout, b"PRIVATE KEY")
+  if not private_keys:
+    raise RotationError("p12_private_key_missing", "P12 does not contain a private key")
+  if len(private_keys) != 1:
+    raise RotationError("p12_private_key_ambiguous", "P12 must contain exactly one private key")
+  key_public = _key_public_der(config, private_keys[0])
+
+  matching = []
+  for certificate in certificates:
+    if _cert_public_der(config, certificate) == key_public:
+      matching.append(certificate)
+  if not matching:
+    raise RotationError(
+      "p12_private_key_mismatch",
+      "P12 private key does not match any certificate in the P12",
+    )
+  if len(matching) != 1:
+    raise RotationError("p12_certificate_ambiguous", "P12 certificate match is ambiguous")
+  leaf_pem = matching[0]
+  leaf_der = _certificate_der(config, leaf_pem)
+
+  subject_result = _run_openssl(
+    config, ["x509", "-noout", "-subject", "-nameopt", "RFC2253"], input_bytes=leaf_pem
+  )
+  dates_result = _run_openssl(
+    config, ["x509", "-noout", "-startdate", "-enddate"], input_bytes=leaf_pem
+  )
+  text_result = _run_openssl(config, ["x509", "-noout", "-text"], input_bytes=leaf_pem)
+  if (
+    subject_result.returncode != 0
+    or dates_result.returncode != 0
+    or text_result.returncode != 0
+  ):
+    raise RotationError("certificate_parse_failed", "distribution certificate could not be parsed")
+
+  subject_line = subject_result.stdout.decode("utf-8", "replace").strip()
+  if not subject_line.startswith("subject="):
+    raise RotationError("certificate_parse_failed", "certificate subject could not be parsed")
+  subject = _parse_rfc2253_dn(subject_line[len("subject=") :])
+  if subject.get("OU") != team_id or subject.get("UID") != team_id:
+    raise RotationError(
+      "certificate_team_mismatch",
+      "distribution certificate subject does not match IOS_TEAM_ID",
+    )
+
+  dates: typing.Dict[str, str] = {}
+  for line in dates_result.stdout.decode("utf-8", "replace").splitlines():
+    if "=" in line:
+      key, value = line.split("=", 1)
+      dates[key.strip()] = value.strip()
+  if "notBefore" not in dates or "notAfter" not in dates:
+    raise RotationError("certificate_parse_failed", "certificate dates could not be parsed")
+  not_before = _parse_certificate_date(dates["notBefore"])
+  not_after = _parse_certificate_date(dates["notAfter"])
+  current = now or datetime.datetime.now(datetime.timezone.utc)
+  if current < not_before:
+    raise RotationError("certificate_not_yet_valid", "distribution certificate is not yet valid")
+  if current >= not_after:
+    raise RotationError("certificate_expired", "distribution certificate has expired")
+
+  certificate_text = text_result.stdout.decode("utf-8", "replace")
+  if "CA:FALSE" not in certificate_text or "Code Signing" not in certificate_text:
+    raise RotationError(
+      "certificate_not_distribution",
+      "certificate is not a non-CA code-signing distribution certificate",
+    )
+
+  return DistributionIdentity(
+    certificate_der=leaf_der,
+    certificate_sha256=hashlib.sha256(leaf_der).hexdigest(),
+    not_before=not_before,
+    not_after=not_after,
+  )
+
+
+# ---------------------------------------------------------------------------
+# Monosecret and desktop 1Password CLI boundaries
+# ---------------------------------------------------------------------------
+
+
+def _read_monosecret_value(config: Config, key: str) -> bytes:
+  secret_name = config.monosecret.secrets[key]
+  result = _run_process(
+    [
+      config.binaries.monosecret,
+      "-f",
+      config.monosecret.file,
+      "--reason",
+      config.monosecret.reason,
+      "get",
+      secret_name,
+    ],
+    timeout=120,
+  )
+  if result.returncode != 0:
+    raise RotationError(
+      "monosecret_read_failed", f"Monosecret could not resolve the {key} secret"
+    )
+  value = result.stdout
+  if value.endswith(b"\r\n"):
+    value = value[:-2]
+  elif value.endswith(b"\n"):
+    value = value[:-1]
+  if not value:
+    raise RotationError("monosecret_empty_value", f"Monosecret resolved an empty {key} secret")
+  return value
+
+
+def _decode_secret_text(raw: bytes, key: str, *, strip: bool) -> str:
+  try:
+    value = raw.decode("utf-8")
+  except UnicodeDecodeError as exc:
+    raise RotationError("monosecret_value_invalid", f"Monosecret returned invalid UTF-8 for {key}") from exc
+  if strip:
+    value = value.strip()
+  if not value:
+    raise RotationError("monosecret_empty_value", f"Monosecret resolved an empty {key} secret")
+  return value
+
+
+def read_secrets(config: Config) -> SecretValues:
+  raw = {key: _read_monosecret_value(config, key) for key in SECRET_KEYS}
+  return SecretValues(
+    team_id=_decode_secret_text(raw["team_id"], "team_id", strip=True),
+    certificate_p12=_decode_secret_text(raw["certificate_p12"], "certificate_p12", strip=False),
+    certificate_password=_decode_secret_text(
+      raw["certificate_password"], "certificate_password", strip=False
+    ),
+    asc_issuer_id=_decode_secret_text(raw["asc_issuer_id"], "asc_issuer_id", strip=True),
+    asc_key_id=_decode_secret_text(raw["asc_key_id"], "asc_key_id", strip=True),
+    asc_private_key=_decode_secret_text(raw["asc_private_key"], "asc_private_key", strip=False),
+  )
+
+
+def _op_environment() -> dict:
+  """Force the configured local desktop op account instead of service-account env."""
+
+  env = os.environ.copy()
+  for key in (
+    "OP_SERVICE_ACCOUNT_TOKEN",
+    "OP_CONNECT_HOST",
+    "OP_CONNECT_TOKEN",
+    "OP_ACCOUNT",
+  ):
+    env.pop(key, None)
+  for key in list(env):
+    if key.startswith("OP_SESSION_"):
+      env.pop(key, None)
+  return env
+
+
+def _op_base_args(config: Config) -> typing.List[str]:
+  args = [config.binaries.op]
+  if config.op.account:
+    args.extend(["--account", config.op.account])
+  if config.op.config_dir:
+    args.extend(["--config", config.op.config_dir])
+  return args
+
+
+def observe_source_version(config: Config) -> int:
+  """Read only Secure Note metadata through op item list; never reads fields."""
+
+  result = _run_process(
+    [
+      *_op_base_args(config),
+      "item",
+      "list",
+      "--vault",
+      config.source.vault,
+      "--categories",
+      "Secure Note",
+      "--format",
+      "json",
+    ],
+    env=_op_environment(),
+    timeout=60,
+  )
+  if result.returncode != 0:
+    raise RotationError("op_metadata_failed", "1Password metadata lookup failed")
+  try:
+    items = json.loads(result.stdout.decode("utf-8"))
+  except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    raise RotationError("op_metadata_invalid", "1Password metadata response was not JSON") from exc
+  if not isinstance(items, list):
+    raise RotationError("op_metadata_invalid", "1Password metadata response was not a list")
+  matches = [
+    item for item in items if isinstance(item, dict) and item.get("id") == config.source.item_id
+  ]
+  if not matches:
+    raise RotationError("source_item_not_found", "canonical Secure Note was not found in its vault")
+  if len(matches) != 1:
+    raise RotationError("source_item_ambiguous", "canonical Secure Note id was not unique")
+  item = matches[0]
+  category = item.get("category")
+  if category is not None:
+    normalized = str(category).replace(" ", "_").upper()
+    if normalized != "SECURE_NOTE":
+      raise RotationError("source_item_not_secure_note", "canonical source item is not a Secure Note")
+  version = item.get("version")
+  if not isinstance(version, int) or isinstance(version, bool) or version < 0:
+    raise RotationError("source_version_missing", "canonical Secure Note metadata has no version")
+  return version
+
+
+def write_app_item(
+  config: Config,
+  app: AppConfig,
+  team_id: str,
+  p12_value: str,
+  password: str,
+  profile_base64: str,
+) -> None:
+  template = {
+    "fields": [
+      {"label": app.fields.team_id, "type": "STRING", "value": team_id},
+      {"label": app.fields.certificate_p12, "type": "CONCEALED", "value": p12_value},
+      {"label": app.fields.certificate_password, "type": "CONCEALED", "value": password},
+      {"label": app.fields.profile, "type": "CONCEALED", "value": profile_base64},
+    ]
+  }
+  payload = json.dumps(template, separators=(",", ":")).encode("utf-8")
+  result = _run_process(
+    [
+      *_op_base_args(config),
+      "item",
+      "edit",
+      app.item_id,
+      "--vault",
+      app.vault,
+    ],
+    input_bytes=payload,
+    env=_op_environment(),
+    timeout=120,
+  )
+  if result.returncode != 0:
+    raise RotationError("op_write_failed", "1Password item write failed")
+
+
+# ---------------------------------------------------------------------------
+# Apple App Store Connect API
+# ---------------------------------------------------------------------------
+
+
+def _b64url_encode(data: bytes) -> str:
+  return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _read_der_length(data: bytes, offset: int) -> typing.Tuple[int, int]:
+  if offset >= len(data):
+    raise RotationError("asc_jwt_sign_failed", "invalid ECDSA signature")
+  first = data[offset]
+  offset += 1
+  if first < 0x80:
+    return first, offset
+  count = first & 0x7F
+  if count == 0 or count > 4 or offset + count > len(data):
+    raise RotationError("asc_jwt_sign_failed", "invalid ECDSA signature")
+  length = int.from_bytes(data[offset : offset + count], "big")
+  return length, offset + count
+
+
+def _der_ecdsa_to_raw(der: bytes) -> bytes:
+  if not der or der[0] != 0x30:
+    raise RotationError("asc_jwt_sign_failed", "invalid ECDSA signature")
+  sequence_length, offset = _read_der_length(der, 1)
+  end = offset + sequence_length
+  if end != len(der):
+    raise RotationError("asc_jwt_sign_failed", "invalid ECDSA signature")
+  integers = []
+  for _ in range(2):
+    if offset >= end or der[offset] != 0x02:
+      raise RotationError("asc_jwt_sign_failed", "invalid ECDSA signature")
+    length, offset = _read_der_length(der, offset + 1)
+    if offset + length > end:
+      raise RotationError("asc_jwt_sign_failed", "invalid ECDSA signature")
+    value = der[offset : offset + length]
+    offset += length
+    if not value or value[0] & 0x80:
+      raise RotationError("asc_jwt_sign_failed", "invalid ECDSA signature")
+    value = value.lstrip(b"\x00")
+    if not value or len(value) > 32:
+      raise RotationError("asc_jwt_sign_failed", "invalid ECDSA signature")
+    integers.append(value.rjust(32, b"\x00"))
+  if offset != end:
+    raise RotationError("asc_jwt_sign_failed", "invalid ECDSA signature")
+  return integers[0] + integers[1]
+
+
+def _es256_sign(config: Config, private_key_pem: bytes, signing_input: bytes) -> bytes:
+  with _data_fd(private_key_pem) as key_fd:
+    result = _run_openssl(
+      config,
+      ["dgst", "-sha256", "-sign", f"/dev/fd/{key_fd}"],
+      input_bytes=signing_input,
+      pass_fds=(key_fd,),
+    )
+  if result.returncode != 0:
+    raise RotationError("asc_jwt_sign_failed", "App Store Connect API key could not sign JWT")
+  return _der_ecdsa_to_raw(result.stdout)
+
+
+def _parse_iso_datetime(value: typing.Any) -> typing.Optional[datetime.datetime]:
+  if not isinstance(value, str) or not value.strip():
+    return None
+  text = value.strip()
+  if text.endswith("Z"):
+    text = text[:-1] + "+00:00"
+  try:
+    parsed = datetime.datetime.fromisoformat(text)
+  except ValueError:
+    return None
+  if parsed.tzinfo is None:
+    parsed = parsed.replace(tzinfo=datetime.timezone.utc)
+  return parsed.astimezone(datetime.timezone.utc)
+
+
+def _decode_base64_loose(value: typing.Any) -> typing.Optional[bytes]:
+  if not isinstance(value, str):
+    return None
+  try:
+    return base64.b64decode(re.sub(r"\s+", "", value), validate=True)
+  except (binascii.Error, ValueError):
+    return None
+
+
+class AppStoreConnectClient:
+  def __init__(self, config: Config, issuer_id: str, key_id: str, private_key_pem: bytes):
+    self.config = config
+    self.issuer_id = issuer_id
+    self.key_id = key_id
+    self.private_key_pem = private_key_pem
+    self.base_url = config.apple.api_base_url
+    self.timeout = config.apple.request_timeout_seconds
+    self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    self._token: typing.Optional[str] = None
+
+  def _token_value(self) -> str:
+    if self._token is None:
+      issued_at = int(time.time())
+      header = {"alg": "ES256", "kid": self.key_id, "typ": "JWT"}
+      payload = {
+        "iss": self.issuer_id,
+        "iat": issued_at,
+        "exp": issued_at + 900,
+        "aud": "appstoreconnect-v1",
+      }
+      header_segment = _b64url_encode(
+        json.dumps(header, separators=(",", ":")).encode("utf-8")
+      )
+      payload_segment = _b64url_encode(
+        json.dumps(payload, separators=(",", ":")).encode("utf-8")
+      )
+      signing_input = f"{header_segment}.{payload_segment}".encode("ascii")
+      signature = _es256_sign(self.config, self.private_key_pem, signing_input)
+      self._token = f"{header_segment}.{payload_segment}.{_b64url_encode(signature)}"
+    return self._token
+
+  def _validate_url(self, url: str) -> None:
+    base = urllib.parse.urlparse(self.base_url)
+    candidate = urllib.parse.urlparse(url)
+    if (
+      candidate.scheme != base.scheme
+      or candidate.netloc != base.netloc
+      or not candidate.path.startswith(base.path.rstrip("/") + "/")
+    ):
+      raise RotationError("asc_unexpected_url", "App Store Connect pagination left the API origin")
+
+  def _resolve_url(self, path_or_url: str) -> str:
+    if path_or_url.startswith("http://") or path_or_url.startswith("https://"):
+      self._validate_url(path_or_url)
+      return path_or_url
+    if not path_or_url.startswith("/"):
+      raise RotationError("asc_unexpected_url", "invalid App Store Connect path")
+    url = self.base_url + path_or_url
+    self._validate_url(url)
+    return url
+
+  def _request(
+    self,
+    method: str,
+    path_or_url: str,
+    *,
+    body: typing.Optional[dict] = None,
+    expected_statuses: typing.Tuple[int, ...] = (200,),
+  ) -> dict:
+    url = self._resolve_url(path_or_url)
+    headers = {
+      "Authorization": f"Bearer {self._token_value()}",
+      "Accept": "application/json",
+      "User-Agent": f"apple-distribution-rotate/{TOOL_VERSION}",
+    }
+    data = None
+    if body is not None:
+      data = json.dumps(body, separators=(",", ":")).encode("utf-8")
+      headers["Content-Type"] = "application/json"
+    request = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+      with self.opener.open(request, timeout=self.timeout) as response:
+        status = getattr(response, "status", response.getcode())
+        raw = response.read()
+    except urllib.error.HTTPError as exc:
+      status = exc.code
+      try:
+        exc.close()
+      except Exception:
+        pass
+      raise RotationError(
+        f"asc_http_{status}", "App Store Connect rejected the request"
+      ) from None
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+      raise RotationError("asc_network_error", "App Store Connect request failed") from exc
+    if status not in expected_statuses:
+      raise RotationError(
+        f"asc_http_{status}", "App Store Connect returned an unexpected status"
+      )
+    if not raw:
+      return {}
+    try:
+      payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+      raise RotationError("asc_response_invalid", "App Store Connect returned invalid JSON") from exc
+    if not isinstance(payload, dict):
+      raise RotationError("asc_response_invalid", "App Store Connect returned an invalid payload")
+    return payload
+
+  def _next_page(self, payload: dict, seen: typing.Set[str]) -> typing.Optional[str]:
+    links = payload.get("links")
+    if not isinstance(links, dict):
+      return None
+    next_link = links.get("next")
+    if next_link is None:
+      return None
+    if not isinstance(next_link, str) or not next_link:
+      raise RotationError("asc_response_invalid", "App Store Connect pagination link is invalid")
+    if next_link in seen:
+      raise RotationError("asc_response_invalid", "App Store Connect pagination looped")
+    seen.add(next_link)
+    return next_link
+
+  def find_exact_certificate(self, identity: DistributionIdentity) -> str:
+    path: typing.Optional[str] = "/v1/certificates?limit=200"
+    seen: typing.Set[str] = set()
+    found_id: typing.Optional[str] = None
+    current = datetime.datetime.now(datetime.timezone.utc)
+    while path is not None:
+      payload = self._request("GET", path)
+      data = payload.get("data")
+      if not isinstance(data, list):
+        raise RotationError("asc_response_invalid", "certificate list is missing data")
+      for resource in data:
+        if not isinstance(resource, dict) or resource.get("type") != "certificates":
+          continue
+        attributes = resource.get("attributes")
+        if not isinstance(attributes, dict):
+          continue
+        content = _decode_base64_loose(attributes.get("certificateContent"))
+        if content != identity.certificate_der:
+          continue
+        certificate_type = attributes.get("certificateType")
+        if certificate_type not in self.config.apple.certificate_types:
+          raise RotationError(
+            "asc_certificate_type_invalid",
+            "App Store Connect certificate matching the P12 has an unexpected type",
+          )
+        expiration = _parse_iso_datetime(attributes.get("expirationDate"))
+        if expiration is not None and expiration <= current:
+          raise RotationError(
+            "asc_certificate_expired", "App Store Connect certificate matching the P12 has expired"
+          )
+        resource_id = resource.get("id")
+        if not isinstance(resource_id, str) or not resource_id:
+          raise RotationError("asc_response_invalid", "certificate resource has no id")
+        if found_id is not None and found_id != resource_id:
+          raise RotationError(
+            "asc_certificate_ambiguous",
+            "multiple App Store Connect certificates match the P12 exactly",
+          )
+        found_id = resource_id
+      page = self._next_page(payload, seen)
+      path = self._resolve_url(page) if page is not None else None
+    if found_id is None:
+      raise RotationError(
+        "asc_certificate_not_found",
+        "no App Store Connect certificate matches the P12 exactly; certificates are never issued automatically",
+      )
+    return found_id
+
+  def find_bundle(self, bundle_id: str, team_id: str) -> str:
+    query = urllib.parse.urlencode({"filter[identifier]": bundle_id, "limit": "200"})
+    path: typing.Optional[str] = f"/v1/bundleIds?{query}"
+    seen: typing.Set[str] = set()
+    matches = []
+    while path is not None:
+      payload = self._request("GET", path)
+      data = payload.get("data")
+      if not isinstance(data, list):
+        raise RotationError("asc_response_invalid", "bundle id list is missing data")
+      for resource in data:
+        if not isinstance(resource, dict) or resource.get("type") != "bundleIds":
+          continue
+        attributes = resource.get("attributes")
+        if not isinstance(attributes, dict):
+          continue
+        if attributes.get("identifier") == bundle_id:
+          matches.append(resource)
+      page = self._next_page(payload, seen)
+      path = self._resolve_url(page) if page is not None else None
+    if not matches:
+      raise RotationError(
+        "asc_bundle_not_found", "bundle id was not found in App Store Connect"
+      )
+    if len(matches) != 1:
+      raise RotationError("asc_bundle_ambiguous", "bundle id matched multiple App Store Connect resources")
+    resource = matches[0]
+    attributes = resource.get("attributes")
+    if not isinstance(attributes, dict) or attributes.get("seedId") != team_id:
+      raise RotationError(
+        "asc_bundle_team_mismatch", "bundle id does not belong to the configured team"
+      )
+    resource_id = resource.get("id")
+    if not isinstance(resource_id, str) or not resource_id:
+      raise RotationError("asc_response_invalid", "bundle id resource has no id")
+    return resource_id
+
+  def create_app_store_profile(
+    self,
+    app_name: str,
+    certificate_sha256: str,
+    team_id: str,
+    bundle_resource_id: str,
+    certificate_resource_id: str,
+  ) -> dict:
+    now = datetime.datetime.now(datetime.timezone.utc)
+    stamp = now.strftime("%Y%m%dT%H%M%S%fZ")
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", app_name).strip("-") or "app"
+    suffix = f"-{slug[:24]}-{certificate_sha256[:8]}-{stamp}"
+    prefix = self.config.apple.profile_name_prefix[: max(1, MAX_PROFILE_NAME_LENGTH - len(suffix))]
+    profile_name = f"{prefix}{suffix}"[:MAX_PROFILE_NAME_LENGTH]
+    body = {
+      "data": {
+        "type": "profiles",
+        "attributes": {"name": profile_name, "profileType": "IOS_APP_STORE"},
+        "relationships": {
+          "bundleId": {"data": {"type": "bundleIds", "id": bundle_resource_id}},
+          "certificates": {
+            "data": [{"type": "certificates", "id": certificate_resource_id}]
+          },
+        },
+      }
+    }
+    payload = self._request(
+      "POST", "/v1/profiles", body=body, expected_statuses=(200, 201)
+    )
+    data = payload.get("data")
+    if not isinstance(data, dict) or data.get("type") != "profiles":
+      raise RotationError("asc_response_invalid", "profile creation response is invalid")
+    resource_id = data.get("id")
+    if not isinstance(resource_id, str) or not resource_id:
+      raise RotationError("asc_response_invalid", "created profile has no id")
+    attributes = data.get("attributes")
+    if not isinstance(attributes, dict):
+      raise RotationError("asc_response_invalid", "created profile has no attributes")
+    content = attributes.get("profileContent")
+    if not content:
+      fetched = self._request(
+        "GET", f"/v1/profiles/{urllib.parse.quote(resource_id, safe='')}"
+      )
+      fetched_data = fetched.get("data")
+      if not isinstance(fetched_data, dict) or fetched_data.get("type") != "profiles":
+        raise RotationError("asc_response_invalid", "fetched profile response is invalid")
+      fetched_attributes = fetched_data.get("attributes")
+      if not isinstance(fetched_attributes, dict):
+        raise RotationError("asc_response_invalid", "fetched profile has no attributes")
+      attributes = fetched_attributes
+      content = attributes.get("profileContent")
+    if not isinstance(content, str) or not content:
+      raise RotationError("asc_profile_content_missing", "created profile has no profileContent")
+    profile_type = attributes.get("profileType")
+    if profile_type is not None and profile_type != "IOS_APP_STORE":
+      raise RotationError("asc_profile_type_invalid", "created profile is not an App Store profile")
+    profile_state = attributes.get("profileState")
+    if profile_state is not None and profile_state != "ACTIVE":
+      raise RotationError("asc_profile_not_active", "created profile is not active")
+    return {
+      "id": resource_id,
+      "name": profile_name,
+      "content": content,
+      "uuid": attributes.get("uuid"),
+      "profileType": profile_type,
+      "profileState": profile_state,
+    }
+
+
+def verify_provisioning_profile(
+  config: Config,
+  profile_cms: bytes,
+  identity: DistributionIdentity,
+  team_id: str,
+  bundle_id: str,
+  *,
+  response_attributes: typing.Optional[dict] = None,
+  now: typing.Optional[datetime.datetime] = None,
+) -> typing.Dict[str, str]:
+  if not profile_cms:
+    raise RotationError("profile_empty", "provisioning profile content is empty")
+  result = _run_openssl(
+    config,
+    [
+      "cms",
+      "-verify",
+      "-inform",
+      "DER",
+      "-in",
+      "/dev/stdin",
+      "-CAfile",
+      config.apple.cms_ca_file,
+      "-purpose",
+      "any",
+      "-out",
+      "/dev/stdout",
+    ],
+    input_bytes=profile_cms,
+  )
+  if result.returncode != 0 or not result.stdout:
+    raise RotationError(
+      "profile_cms_invalid", "provisioning profile CMS signature or trust chain is invalid"
+    )
+  try:
+    profile = plistlib.loads(result.stdout)
+  except Exception as exc:
+    raise RotationError("profile_plist_invalid", "provisioning profile plist could not be decoded") from exc
+  if not isinstance(profile, dict):
+    raise RotationError("profile_plist_invalid", "provisioning profile plist is not a dictionary")
+
+  team_identifiers = profile.get("TeamIdentifier")
+  if not isinstance(team_identifiers, list) or team_id not in team_identifiers:
+    raise RotationError("profile_team_mismatch", "provisioning profile team does not match IOS_TEAM_ID")
+
+  expiration = profile.get("ExpirationDate")
+  if not isinstance(expiration, datetime.datetime):
+    raise RotationError("profile_expiry_missing", "provisioning profile has no expiry date")
+  if expiration.tzinfo is None:
+    expiration = expiration.replace(tzinfo=datetime.timezone.utc)
+  else:
+    expiration = expiration.astimezone(datetime.timezone.utc)
+  current = now or datetime.datetime.now(datetime.timezone.utc)
+  if expiration <= current:
+    raise RotationError("profile_expired", "provisioning profile has expired")
+
+  profile_uuid = profile.get("UUID")
+  profile_name = profile.get("Name")
+  if not isinstance(profile_uuid, str) or not profile_uuid.strip():
+    raise RotationError("profile_uuid_missing", "provisioning profile has no UUID")
+  if not isinstance(profile_name, str) or not profile_name.strip():
+    raise RotationError("profile_name_missing", "provisioning profile has no name")
+
+  entitlements = profile.get("Entitlements")
+  if not isinstance(entitlements, dict):
+    raise RotationError("profile_entitlements_missing", "provisioning profile has no entitlements")
+  if entitlements.get("application-identifier") != f"{team_id}.{bundle_id}":
+    raise RotationError(
+      "profile_bundle_mismatch",
+      "provisioning profile application-identifier does not match team and bundle",
+    )
+  if entitlements.get("com.apple.developer.team-identifier") != team_id:
+    raise RotationError(
+      "profile_team_entitlement_mismatch",
+      "provisioning profile team entitlement does not match IOS_TEAM_ID",
+    )
+  if entitlements.get("get-task-allow") is not False:
+    raise RotationError(
+      "profile_not_distribution", "provisioning profile allows development/debugging"
+    )
+  if profile.get("ProvisionedDevices"):
+    raise RotationError(
+      "profile_not_app_store_distribution",
+      "provisioning profile includes devices and is not an App Store profile",
+    )
+  if profile.get("ProvisionsAllDevices") is True:
+    raise RotationError(
+      "profile_not_app_store_distribution",
+      "provisioning profile provisions all devices and is not an App Store profile",
+    )
+
+  embedded_certificates = profile.get("DeveloperCertificates")
+  if (
+    not isinstance(embedded_certificates, list)
+    or not embedded_certificates
+    or any(not isinstance(item, (bytes, bytearray)) for item in embedded_certificates)
+  ):
+    raise RotationError(
+      "profile_certificate_missing", "provisioning profile has no embedded certificates"
+    )
+  if len(embedded_certificates) != 1 or bytes(embedded_certificates[0]) != identity.certificate_der:
+    raise RotationError(
+      "profile_certificate_mismatch",
+      "provisioning profile is not bound to the exact P12 certificate",
+    )
+
+  if response_attributes is not None:
+    response_uuid = response_attributes.get("uuid")
+    if response_uuid is not None and response_uuid != profile_uuid:
+      raise RotationError("profile_uuid_mismatch", "profile UUID does not match API response")
+    response_type = response_attributes.get("profileType")
+    if response_type is not None and response_type != "IOS_APP_STORE":
+      raise RotationError("profile_type_mismatch", "profile type is not IOS_APP_STORE")
+    response_state = response_attributes.get("profileState")
+    if response_state is not None and response_state != "ACTIVE":
+      raise RotationError("profile_state_mismatch", "profile state is not ACTIVE")
+
+  return {"uuid": profile_uuid, "name": profile_name}
+
+
+# ---------------------------------------------------------------------------
+# Rotation orchestration and reporting
+# ---------------------------------------------------------------------------
+
+
+def _new_run_state(config: Config, source_version: int) -> dict:
+  timestamp = _iso_now()
+  return {
+    "schema_version": 1,
+    "run_id": uuid.uuid4().hex,
+    "source": {
+      "item_id": config.source.item_id,
+      "version": source_version,
+      "certificate_sha256": None,
+    },
+    "status": "partial",
+    "started_at": timestamp,
+    "updated_at": timestamp,
+    "last_error": None,
+    "apps": {
+      app.name: {"status": "pending", "updated_at": timestamp} for app in config.apps
+    },
+  }
+
+
+def _preflight(
+  config: Config,
+  state: dict,
+  *,
+  resume: bool,
+) -> Preflight:
+  secrets_values = read_secrets(config)
+  identity = validate_distribution_identity(
+    config,
+    secrets_values.team_id,
+    secrets_values.certificate_p12,
+    secrets_values.certificate_password,
+  )
+  expected_sha = state["source"].get("certificate_sha256") if resume else None
+  if expected_sha is not None and expected_sha != identity.certificate_sha256:
+    raise RotationError(
+      "checkpoint_certificate_mismatch",
+      "Monosecret certificate changed while resuming a checkpoint; run rotate explicitly",
+    )
+  state["source"]["certificate_sha256"] = identity.certificate_sha256
+  state["updated_at"] = _iso_now()
+  save_state(config, state)
+  client = AppStoreConnectClient(
+    config,
+    secrets_values.asc_issuer_id,
+    secrets_values.asc_key_id,
+    secrets_values.asc_private_key.encode("utf-8"),
+  )
+  certificate_resource_id = client.find_exact_certificate(identity)
+  return Preflight(
+    secrets=secrets_values,
+    identity=identity,
+    client=client,
+    certificate_resource_id=certificate_resource_id,
+  )
+
+
+def _app_status_label(state: dict, app: AppConfig) -> typing.Tuple[str, typing.Optional[str]]:
+  entry = state.get("apps", {}).get(app.name)
+  if not isinstance(entry, dict):
+    return "pending", None
+  status = entry.get("status")
+  if status not in ("pending", "complete", "failed"):
+    return "pending", None
+  error = entry.get("error")
+  return status, error if isinstance(error, str) and error else None
+
+
+def print_report(config: Config, state: dict) -> None:
+  total = len(config.apps)
+  complete = 0
+  for app in config.apps:
+    status, _error = _app_status_label(state, app)
+    if status == "complete":
+      complete += 1
+  source_version = state.get("source", {}).get("version")
+  run_id = state.get("run_id", "unknown")
+  if state.get("status") == "complete":
+    print(
+      f"rotation complete: {complete}/{total} apps updated; "
+      f"source_version={source_version}; run={run_id}"
+    )
+    return
+  print(
+    f"partial: {complete}/{total} apps updated; "
+    f"source_version={source_version}; run={run_id}"
+  )
+  if state.get("last_error"):
+    print(f"  reason: {state['last_error']}")
+  for app in config.apps:
+    status, error = _app_status_label(state, app)
+    if status == "failed":
+      print(f"  - {app.name}: failed ({error or 'unknown_error'})")
+    else:
+      print(f"  - {app.name}: {status}")
+  if state.get("last_error") == "source_changed_during_rotation":
+    print("recovery: canonical note changed mid-run; run the 'rotate' command again")
+  else:
+    print(
+      "recovery: completed apps are checkpointed; run the 'recover' command "
+      "with the same config to retry only incomplete apps"
+    )
+
+
+def _execute_state(config: Config, state: dict, *, resume: bool) -> int:
+  try:
+    preflight = _preflight(config, state, resume=resume)
+  except RotationError as exc:
+    state["status"] = "partial"
+    state["last_error"] = exc.code
+    state["updated_at"] = _iso_now()
+    save_state(config, state)
+    print_report(config, state)
+    return 1
+
+  state["last_error"] = None
+  apps_state = state["apps"]
+  for app in config.apps:
+    entry = apps_state.get(app.name)
+    if resume and isinstance(entry, dict) and entry.get("status") == "complete":
+      continue
+    apps_state[app.name] = {"status": "pending", "updated_at": _iso_now()}
+    state["updated_at"] = _iso_now()
+    save_state(config, state)
+    try:
+      bundle_resource_id = preflight.client.find_bundle(app.bundle_id, preflight.secrets.team_id)
+      profile = preflight.client.create_app_store_profile(
+        app.name,
+        preflight.identity.certificate_sha256,
+        preflight.secrets.team_id,
+        bundle_resource_id,
+        preflight.certificate_resource_id,
+      )
+      profile_cms = _decode_base64_loose(profile.get("content"))
+      if profile_cms is None:
+        raise RotationError(
+          "profile_base64_invalid", "provisioning profile content is not valid base64"
+        )
+      verified = verify_provisioning_profile(
+        config,
+        profile_cms,
+        preflight.identity,
+        preflight.secrets.team_id,
+        app.bundle_id,
+        response_attributes=profile,
+      )
+      profile_base64 = base64.b64encode(profile_cms).decode("ascii")
+      write_app_item(
+        config,
+        app,
+        preflight.secrets.team_id,
+        preflight.secrets.certificate_p12,
+        preflight.secrets.certificate_password,
+        profile_base64,
+      )
+      apps_state[app.name] = {
+        "status": "complete",
+        "profile_uuid": verified["uuid"],
+        "profile_name": verified["name"],
+        "certificate_sha256": preflight.identity.certificate_sha256,
+        "updated_at": _iso_now(),
+      }
+    except RotationError as exc:
+      apps_state[app.name] = {
+        "status": "failed",
+        "error": exc.code,
+        "updated_at": _iso_now(),
+      }
+    except Exception:
+      apps_state[app.name] = {
+        "status": "failed",
+        "error": "internal_error",
+        "updated_at": _iso_now(),
+      }
+    state["updated_at"] = _iso_now()
+    save_state(config, state)
+
+  all_complete = all(
+    _app_status_label(state, app)[0] == "complete" for app in config.apps
+  )
+  if all_complete:
+    try:
+      current_version = observe_source_version(config)
+    except RotationError as exc:
+      state["status"] = "partial"
+      state["last_error"] = exc.code
+      state["updated_at"] = _iso_now()
+      save_state(config, state)
+      print_report(config, state)
+      return 1
+    if current_version != state["source"].get("version"):
+      state["status"] = "partial"
+      state["last_error"] = "source_changed_during_rotation"
+      state["updated_at"] = _iso_now()
+      save_state(config, state)
+      print_report(config, state)
+      return 1
+    state["status"] = "complete"
+    state["last_error"] = None
+    state["updated_at"] = _iso_now()
+    save_state(config, state)
+    print_report(config, state)
+    return 0
+
+  state["status"] = "partial"
+  state["last_error"] = "partial_failure"
+  state["updated_at"] = _iso_now()
+  save_state(config, state)
+  print_report(config, state)
+  return 1
+
+
+def run_full_rotation(config: Config, source_version: int) -> int:
+  state = _new_run_state(config, source_version)
+  save_state(config, state)
+  return _execute_state(config, state, resume=False)
+
+
+def recover_partial_rotation(config: Config, state: dict) -> int:
+  return _execute_state(config, state, resume=True)
+
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+
+
+def command_rotate(config: Config) -> int:
+  try:
+    with rotation_lock(config.state_dir):
+      version = observe_source_version(config)
+      return run_full_rotation(config, version)
+  except LockBusy:
+    print("error: rotation_locked: another rotation is already active", file=sys.stderr)
+    return 1
+
+
+def command_tick(config: Config) -> int:
+  try:
+    with rotation_lock(config.state_dir):
+      state = load_state(config)
+      if state is not None and state.get("status") == "partial":
+        print_report(config, state)
+        return 1
+      version = observe_source_version(config)
+      if (
+        state is not None
+        and state.get("status") == "complete"
+        and state["source"].get("item_id") == config.source.item_id
+        and state["source"].get("version") == version
+      ):
+        print(f"noop: source_version={version} already applied")
+        return 0
+      return run_full_rotation(config, version)
+  except LockBusy:
+    print("tick: locked; another rotation is active")
+    return 0
+
+
+def command_recover(config: Config) -> int:
+  try:
+    with rotation_lock(config.state_dir):
+      state = load_state(config)
+      if state is None:
+        print("error: no_checkpoint: no rotation checkpoint exists", file=sys.stderr)
+        return 1
+      if state.get("status") == "complete":
+        print("noop: checkpoint is already complete")
+        return 0
+      if state["source"].get("item_id") != config.source.item_id:
+        print(
+          "error: source_item_changed: checkpoint belongs to a different source item; run rotate",
+          file=sys.stderr,
+        )
+        return 1
+      version = observe_source_version(config)
+      if version != state["source"].get("version"):
+        print(
+          "error: source_version_changed: canonical note changed since the partial run; run rotate",
+          file=sys.stderr,
+        )
+        return 1
+      return recover_partial_rotation(config, state)
+  except LockBusy:
+    print("error: rotation_locked: another rotation is already active", file=sys.stderr)
+    return 1
+
+
+def command_status(config: Config) -> int:
+  state = load_state(config)
+  if state is None:
+    print(json.dumps({"status": "uninitialized"}, sort_keys=True))
+    return 0
+  print(json.dumps(state, indent=2, sort_keys=True))
+  return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+  parser = argparse.ArgumentParser(
+    prog="apple-distribution-rotate",
+    description=(
+      "Propagate canonical iOS distribution certificate fields from an "
+      "operator-local config into mapped ios-store items and issue verified "
+      "per-app App Store provisioning profiles."
+    ),
+    epilog=(
+      "The JSON config must live outside the repository. Canonical Secure Note "
+      "fields are IOS_TEAM_ID, IOS_DISTRIBUTION_CERTIFICATE_P12, and "
+      "IOS_DISTRIBUTION_CERTIFICATE_PASSWORD; Monosecret resolves those and the "
+      "App Store Connect API key."
+    ),
+  )
+  parser.add_argument(
+    "--config",
+    required=True,
+    help="Path to the operator-local JSON config outside the repository",
+  )
+  parser.add_argument("--version", action="version", version=f"%(prog)s {TOOL_VERSION}")
+  subparsers = parser.add_subparsers(dest="command", required=True)
+  subparsers.add_parser(
+    "rotate",
+    help="Run a deliberate full rotation for the current canonical note version",
+  )
+  subparsers.add_parser(
+    "tick",
+    help="Launchd entry: check only Secure Note metadata version, rotate on change",
+  )
+  subparsers.add_parser(
+    "recover",
+    help="Resume a partial checkpoint without repeating completed apps",
+  )
+  subparsers.add_parser(
+    "status",
+    help="Print the non-secret checkpoint summary without reading secrets",
+  )
+  return parser
+
+
+def main(argv: typing.Optional[typing.List[str]] = None) -> int:
+  parser = build_parser()
+  args = parser.parse_args(argv)
+  try:
+    config = load_config(args.config)
+    if args.command == "rotate":
+      return command_rotate(config)
+    if args.command == "tick":
+      return command_tick(config)
+    if args.command == "recover":
+      return command_recover(config)
+    if args.command == "status":
+      return command_status(config)
+    raise RotationError("unknown_command", "unknown command")
+  except ConfigError as exc:
+    print(f"error: {exc.code}: {exc.detail}", file=sys.stderr)
+    return 2
+  except RotationError as exc:
+    print(f"error: {exc.code}: {exc.detail}", file=sys.stderr)
+    return 1
+  except Exception as exc:
+    print(f"error: internal_error: {type(exc).__name__}", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+  sys.exit(main())
