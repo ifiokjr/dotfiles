@@ -81,6 +81,18 @@ class LockBusy(RotationError):
     super().__init__("rotation_locked", "another rotation is already active")
 
 
+class WriteVerificationError(RotationError):
+  def __init__(
+    self,
+    code: str,
+    detail: str,
+    *,
+    observed_version: typing.Optional[int] = None,
+  ):
+    super().__init__(code, detail)
+    self.observed_version = observed_version
+
+
 @dataclasses.dataclass(frozen=True)
 class BinaryConfig:
   op: str
@@ -896,11 +908,20 @@ def verify_monosecret_provider(config: Config) -> None:
       "monosecret_provider_unverified",
       "monosecret.provider must name a defined provider alias in the configured file",
     )
-  descriptor = alias["value"].strip().lower()
+  descriptor_raw = alias["value"].strip()
+  descriptor = descriptor_raw.lower()
   if "cache" in descriptor or "fallback" in descriptor:
     raise RotationError(
       "monosecret_provider_cached",
       "monosecret.provider must be a non-cached desktop provider alias",
+    )
+  if (
+    not descriptor_raw.startswith("onepassword://")
+    or len(descriptor_raw) <= len("onepassword://")
+  ):
+    raise RotationError(
+      "monosecret_provider_not_desktop",
+      "monosecret.provider must be a direct onepassword:// desktop provider alias",
     )
 
 
@@ -1281,15 +1302,32 @@ def _verify_destination_write(
   attempt_pre_version: int,
   template: dict,
 ) -> int:
-  post_version = _get_destination_item_version(config, app)
+  try:
+    post_version = _get_destination_item_version(config, app)
+  except RotationError as exc:
+    raise WriteVerificationError(
+      "op_write_verification_unavailable",
+      "1Password item version could not be read for post-write verification",
+    ) from exc
   if post_version != attempt_pre_version + 1:
-    raise RotationError(
-      "op_write_version_mismatch", "1Password item version did not advance as expected"
+    raise WriteVerificationError(
+      "op_write_version_mismatch",
+      "1Password item version did not advance as expected",
+      observed_version=post_version,
     )
-  post_snapshot = _op_item_snapshot(config, app)
+  try:
+    post_snapshot = _op_item_snapshot(config, app)
+  except RotationError as exc:
+    raise WriteVerificationError(
+      "op_write_verification_snapshot_failed",
+      "1Password post-write snapshot could not be verified",
+      observed_version=post_version,
+    ) from exc
   if not _fields_match(template.get("fields", []), post_snapshot.get("fields")):
-    raise RotationError(
-      "op_write_fields_mismatch", "1Password item verification did not match the intended template"
+    raise WriteVerificationError(
+      "op_write_fields_mismatch",
+      "1Password item verification did not match the intended template",
+      observed_version=post_version,
     )
   return post_version
 
@@ -1897,9 +1935,9 @@ def print_report(config: Config, state: dict) -> None:
       print(f"  - {app.name}: {status}")
   if state.get("last_error") == "recovery_reconciliation_required":
     print(
-      "reconciliation required: destination version changed after an interrupted "
-      "write; inspect 1Password item history and created_profile_ids, then run "
-      "the 'rotate' command to archive this checkpoint and restart explicitly"
+      "reconciliation required: destination version changed after an uncertain "
+      "or interrupted write; inspect 1Password item history and created_profile_ids, "
+      "then run the 'rotate' command to archive this checkpoint and restart explicitly"
     )
   elif state.get("last_error") == "source_changed_during_rotation":
     print("recovery: canonical note changed mid-run; run the 'rotate' command again")
@@ -1973,20 +2011,23 @@ def _attempt_app(
         config, app, attempt_pre_version, template
       )
     except RotationError as verify_exc:
+      observed_version = getattr(verify_exc, "observed_version", None)
+      if not isinstance(observed_version, int) or isinstance(observed_version, bool):
+        observed_version = None
       if outcome == "ok":
-        raise RotationError(
-          "op_write_verification_failed",
-          "1Password write could not be verified after the command reported success",
-        ) from verify_exc
-      if outcome == "timeout":
-        raise RotationError(
-          "op_write_timeout",
-          "1Password write timed out and could not be verified",
-        ) from verify_exc
-      raise RotationError(
-        "op_write_failed",
-        "1Password write failed and could not be verified",
-      ) from verify_exc
+        code = "op_write_verification_failed"
+        detail = "1Password write could not be verified after the command reported success"
+      elif outcome == "timeout":
+        code = "op_write_timeout"
+        detail = "1Password write timed out and could not be verified"
+      else:
+        code = "op_write_failed"
+        detail = "1Password write failed and could not be verified"
+      if observed_version != attempt_pre_version:
+        entry["write_uncertain"] = True
+        entry["write_uncertain_reason"] = code
+        entry["write_uncertain_observed_version"] = observed_version
+      raise RotationError(code, detail) from verify_exc
     entry["status"] = "complete"
     entry["post_write_version"] = post_version
     entry.pop("error", None)
@@ -2006,10 +2047,23 @@ def _attempt_app(
     return False
 
 
-def _check_writing_recovery(config: Config, state: dict) -> None:
+def _check_recovery_write_state(config: Config, state: dict) -> None:
   for app in config.apps:
     entry = state.get("apps", {}).get(app.name)
-    if not isinstance(entry, dict) or entry.get("status") != "writing":
+    if not isinstance(entry, dict) or entry.get("status") == "complete":
+      continue
+    status = entry.get("status")
+    has_marker = entry.get("write_uncertain") is True
+    has_attempt_evidence = (
+      isinstance(entry.get("last_attempt_pre_write_version"), int)
+      and not isinstance(entry.get("last_attempt_pre_write_version"), bool)
+      and entry.get("last_attempt_pre_write_version") >= 0
+    )
+    if (
+      status != "writing"
+      and not has_marker
+      and not (status == "failed" and has_attempt_evidence)
+    ):
       continue
     expected = entry.get("last_attempt_pre_write_version")
     if (
@@ -2018,22 +2072,43 @@ def _check_writing_recovery(config: Config, state: dict) -> None:
       or expected < 0
     ):
       raise RotationError(
-        "recovery_state_invalid", "writing checkpoint is missing its pre-write version"
+        "recovery_state_invalid",
+        "uncertain or writing checkpoint is missing its pre-write version",
       )
     observed = _get_destination_item_version(config, app)
     if observed != expected:
+      entry["write_uncertain"] = True
+      if (
+        not isinstance(entry.get("write_uncertain_reason"), str)
+        or not entry["write_uncertain_reason"]
+      ):
+        existing_error = entry.get("error")
+        entry["write_uncertain_reason"] = (
+          existing_error
+          if isinstance(existing_error, str) and existing_error
+          else "recovery_reconciliation_required"
+        )
+      if (
+        not isinstance(entry.get("write_uncertain_observed_version"), int)
+        or isinstance(entry.get("write_uncertain_observed_version"), bool)
+      ):
+        entry["write_uncertain_observed_version"] = observed
       entry["recovery_observed_version"] = observed
       entry["recovery_error"] = "recovery_reconciliation_required"
       raise RotationError(
         "recovery_reconciliation_required",
-        "destination item version changed after an interrupted write; reconcile before reissue",
+        "destination item version changed after an uncertain or interrupted write; reconcile before reissue",
       )
+    entry.pop("write_uncertain", None)
+    entry.pop("write_uncertain_reason", None)
+    entry.pop("write_uncertain_observed_version", None)
+    entry.pop("recovery_error", None)
 
 
 def _execute_state(config: Config, state: dict, *, resume: bool) -> int:
   if resume:
     try:
-      _check_writing_recovery(config, state)
+      _check_recovery_write_state(config, state)
     except RotationError as exc:
       state["status"] = "partial"
       state["last_error"] = exc.code

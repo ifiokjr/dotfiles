@@ -493,6 +493,11 @@ if action == "list":
   entry["categories"] = parsed.get("--categories")
   entry["stdin"] = None
   state.setdefault("calls", []).append(entry)
+  if state.get("fail_list_once_vault") == vault:
+    state["fail_list_once_vault"] = None
+    save(state)
+    sys.stderr.write("synthetic metadata failure\\n")
+    sys.exit(1)
   save(state)
   print(json.dumps(items))
   sys.exit(0)
@@ -550,6 +555,12 @@ if action == "edit":
     sys.exit(3)
   if dry_run:
     if template == {{}}:
+      fail_snapshot = state.setdefault("fail_snapshot_once", [])
+      if item_id in fail_snapshot:
+        fail_snapshot.remove(item_id)
+        save(state)
+        sys.stderr.write("synthetic post-write snapshot failure\\n")
+        sys.exit(1)
       preview = {{
         "id": item_id,
         "title": destination["title"],
@@ -598,7 +609,19 @@ if action == "edit":
   flag_kill_before = item_id in kill_before
   if flag_kill_before:
     kill_before.remove(item_id)
+  arm_snapshot = state.setdefault("arm_post_snapshot_failure_once", [])
+  flag_arm_snapshot = item_id in arm_snapshot
+  if flag_arm_snapshot:
+    arm_snapshot.remove(item_id)
+  arm_list = state.setdefault("arm_post_list_failure_once", [])
+  flag_arm_list = item_id in arm_list
+  if flag_arm_list:
+    arm_list.remove(item_id)
   if flag_silent:
+    if flag_arm_snapshot:
+      state.setdefault("fail_snapshot_once", []).append(item_id)
+    if flag_arm_list:
+      state["fail_list_once_vault"] = vault
     save(state)
     print("{{}}")
     sys.exit(0)
@@ -615,6 +638,10 @@ if action == "edit":
     if key in template:
       destination[key] = template[key]
   destination["version"] = destination.get("version", 1) + 1
+  if flag_arm_snapshot:
+    state.setdefault("fail_snapshot_once", []).append(item_id)
+  if flag_arm_list:
+    state["fail_list_once_vault"] = vault
   save(state)
   if flag_apply_fail:
     sys.stderr.write("synthetic failure after applying write\\n")
@@ -1179,6 +1206,10 @@ class RotationHarness:
       "silent_success_once": [],
       "kill_after_apply_once": [],
       "kill_before_apply_once": [],
+      "arm_post_snapshot_failure_once": [],
+      "fail_snapshot_once": [],
+      "arm_post_list_failure_once": [],
+      "fail_list_once_vault": None,
       "calls": [],
       "forbidden_calls": [],
     }
@@ -1193,11 +1224,12 @@ class RotationHarness:
     self.monosecret_state = {
       "expected_provider": PROVIDER,
       "provider_aliases": {
-        PROVIDER: "onepassword://SyntheticDesktopVault",
+        PROVIDER: "onepassword://Signing",
         "synthetic-cached-provider": (
-          "fallback [onepassword://SyntheticDesktopVault], "
+          "fallback [onepassword://Signing], "
           "cached in synthetic-cache for 24h"
         ),
+        "synthetic-other-provider": "dotenv:.env.synthetic",
       },
       "values": dict(initial_values),
       "stale_values": dict(initial_values),
@@ -2149,6 +2181,205 @@ class AppleDistributionRotationTests(unittest.TestCase):
     self.assertIn("monosecret_provider_cached", tick.stdout)
     self.assertEqual(harness.counts(), counts)
 
+  def test_non_desktop_monosecret_provider_rejected_before_export(self):
+    harness = self.harness
+    config = json.loads(harness.config_path.read_text())
+    config["monosecret"]["provider"] = "synthetic-other-provider"
+    harness.config_path.write_text(json.dumps(config))
+    result = harness.run_tool("rotate")
+    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+    self.assertIn("partial: 0/3 apps updated; source_version=1", result.stdout)
+    self.assertIn("reason: monosecret_provider_not_desktop", result.stdout)
+    state = harness.state()
+    self.assertEqual(state["status"], "partial")
+    self.assertEqual(state["last_error"], "monosecret_provider_not_desktop")
+    self.assertEqual(state["pre_write_versions"], {})
+    self.assertEqual(harness.monosecret_export_calls(), [])
+    config_calls = harness.monosecret_config_calls()
+    self.assertEqual(len(config_calls), 1)
+    self.assertIn("synthetic-other-provider", config_calls[0]["argv"])
+    demo_config = next(call for call in config_calls if "synthetic-other-provider" in call["argv"])
+    harness.assert_monosecret_env(demo_config)
+    self.assertEqual(harness.asc.requests, [])
+    self.assertEqual(len(harness.asc.profiles), 0)
+    self.assertEqual(harness.snapshot_calls(), [])
+    self.assertEqual(harness.actual_edit_calls(), [])
+    harness.assert_no_secret_leaks([result])
+
+  def test_applied_write_failed_verification_requires_reconciliation_for_prior_failed_checkpoint(self):
+    harness = self.harness
+    first = self.fixtures.distributions[0]
+    harness.update_op_state(
+      lambda state: state.update({"arm_post_snapshot_failure_once": [BETA_ITEM_ID]})
+    )
+    result = harness.run_tool("rotate")
+    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+    self.assertIn("partial: 1/3 apps updated; source_version=1", result.stdout)
+    self.assertIn("alpha: complete", result.stdout)
+    self.assertIn("beta: failed (op_write_verification_failed)", result.stdout)
+    self.assertIn("gamma: pending", result.stdout)
+    state = harness.state()
+    self.assertEqual(state["status"], "partial")
+    self.assertEqual(state["last_error"], "op_write_verification_failed")
+    self.assertEqual(state["pre_write_versions"], {"alpha": 1, "beta": 1, "gamma": 1})
+    beta_entry = state["apps"]["beta"]
+    self.assertEqual(beta_entry["status"], "failed")
+    self.assertEqual(beta_entry["error"], "op_write_verification_failed")
+    self.assertTrue(beta_entry["write_uncertain"])
+    self.assertEqual(beta_entry["write_uncertain_reason"], "op_write_verification_failed")
+    self.assertEqual(beta_entry["write_uncertain_observed_version"], 2)
+    self.assertEqual(beta_entry["pre_write_version"], 1)
+    self.assertEqual(beta_entry["last_attempt_pre_write_version"], 1)
+    beta_profile_id = beta_entry["profile_id"]
+    self.assertEqual(beta_entry["created_profile_ids"], [beta_profile_id])
+    self.assertEqual(harness.destination_entry(BETA_ITEM_ID)["version"], 2)
+    harness.assert_target_fields(BETA_ITEM_ID, BETA_LABELS, first, harness.asc.profiles[1]["cms"])
+    self.assertEqual(len(harness.asc.profiles), 2)
+    self.assertEqual(harness.actual_edit_calls()[-1]["item_id"], BETA_ITEM_ID)
+    harness.assert_no_secret_leaks([result])
+
+    # Simulate a prior failed checkpoint without the explicit marker, retaining
+    # only the recorded write evidence that older runs persisted.
+    def strip_marker(state):
+      beta = state["apps"]["beta"]
+      beta.pop("write_uncertain", None)
+      beta.pop("write_uncertain_reason", None)
+      beta.pop("write_uncertain_observed_version", None)
+
+    state_path = harness.state_dir / "state.json"
+    prior_state = harness.state()
+    strip_marker(prior_state)
+    state_path.write_text(json.dumps(prior_state, indent=2, sort_keys=True) + "\n")
+    state_path.chmod(0o600)
+    self.assertNotIn("write_uncertain", harness.state()["apps"]["beta"])
+
+    counts = harness.counts()
+    recover = harness.run_tool("recover")
+    self.assertEqual(recover.returncode, 1, recover.stdout + recover.stderr)
+    self.assertIn("partial: 1/3 apps updated; source_version=1", recover.stdout)
+    self.assertIn("reason: recovery_reconciliation_required", recover.stdout)
+    self.assertIn("beta: failed (op_write_verification_failed)", recover.stdout)
+    self.assertIn("reconciliation required", recover.stdout)
+    after_recover = harness.counts()
+    self.assertEqual(after_recover["list"], counts["list"] + 2)
+    self.assertEqual(after_recover["op_calls"], counts["op_calls"] + 2)
+    for key in ("snapshots", "actual_edits", "monosecret", "asc_requests", "asc_profiles"):
+      self.assertEqual(after_recover[key], counts[key], key)
+    state = harness.state()
+    self.assertEqual(state["status"], "partial")
+    self.assertEqual(state["last_error"], "recovery_reconciliation_required")
+    beta_entry = state["apps"]["beta"]
+    self.assertEqual(beta_entry["status"], "failed")
+    self.assertEqual(beta_entry["error"], "op_write_verification_failed")
+    self.assertTrue(beta_entry["write_uncertain"])
+    self.assertEqual(beta_entry["write_uncertain_reason"], "op_write_verification_failed")
+    self.assertEqual(beta_entry["write_uncertain_observed_version"], 2)
+    self.assertEqual(beta_entry["recovery_observed_version"], 2)
+    self.assertEqual(beta_entry["recovery_error"], "recovery_reconciliation_required")
+    self.assertEqual(beta_entry["profile_id"], beta_profile_id)
+    self.assertEqual(beta_entry["created_profile_ids"], [beta_profile_id])
+    self.assertEqual(beta_entry["pre_write_version"], 1)
+    self.assertEqual(beta_entry["last_attempt_pre_write_version"], 1)
+    self.assertEqual(state["pre_write_versions"], {"alpha": 1, "beta": 1, "gamma": 1})
+    self.assertEqual(harness.destination_entry(BETA_ITEM_ID)["version"], 2)
+    self.assertEqual(len(harness.asc.profiles), 2)
+    self.assertEqual(len(harness.actual_edit_calls()), 2)
+    harness.assert_notes(BETA_ITEM_ID, "preserve-beta-field")
+    harness.assert_no_secret_leaks([result, recover])
+
+    repeated = harness.run_tool("recover")
+    self.assertEqual(repeated.returncode, 1)
+    self.assertIn("reason: recovery_reconciliation_required", repeated.stdout)
+    self.assertTrue(harness.state()["apps"]["beta"]["write_uncertain"])
+    self.assertEqual(harness.state()["apps"]["beta"]["created_profile_ids"], [beta_profile_id])
+    self.assertEqual(len(harness.asc.profiles), 2)
+    self.assertEqual(len(harness.actual_edit_calls()), 2)
+
+    archived_state = harness.state()
+    explicit = harness.run_tool("rotate")
+    self.assertEqual(explicit.returncode, 0, explicit.stdout + explicit.stderr)
+    self.assertIn("rotation complete: 3/3 apps updated; source_version=1", explicit.stdout)
+    archives = harness.incomplete_archives()
+    self.assertEqual(len(archives), 1)
+    self.assertEqual(archives[0].stat().st_mode & 0o777, 0o600)
+    archived = json.loads(archives[0].read_text())
+    self.assertEqual(archived, archived_state)
+    self.assertTrue(archived["apps"]["beta"]["write_uncertain"])
+    self.assertEqual(archived["apps"]["beta"]["recovery_error"], "recovery_reconciliation_required")
+    self.assertEqual(archived["apps"]["beta"]["created_profile_ids"], [beta_profile_id])
+    self.assertEqual(archived["pre_write_versions"], {"alpha": 1, "beta": 1, "gamma": 1})
+    state = harness.state()
+    self.assertEqual(state["status"], "complete")
+    self.assertEqual(len(harness.asc.profiles), 5)
+    self.assert_notes_correctly_preserved(harness)
+    harness.assert_no_secret_leaks_anywhere(
+      [result, recover, repeated, explicit], extra_paths=[archives[0]]
+    )
+
+  def test_uncertain_write_marker_with_unchanged_version_recovers(self):
+    harness = self.harness
+    harness.update_op_state(
+      lambda state: state.update(
+        {
+          "silent_success_once": [BETA_ITEM_ID],
+          "arm_post_list_failure_once": [BETA_ITEM_ID],
+        }
+      )
+    )
+    result = harness.run_tool("rotate")
+    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+    self.assertIn("partial: 1/3 apps updated; source_version=1", result.stdout)
+    self.assertIn("alpha: complete", result.stdout)
+    self.assertIn("beta: failed (op_write_verification_failed)", result.stdout)
+    self.assertIn("gamma: pending", result.stdout)
+    state = harness.state()
+    self.assertEqual(state["status"], "partial")
+    self.assertEqual(state["pre_write_versions"], {"alpha": 1, "beta": 1, "gamma": 1})
+    beta_entry = state["apps"]["beta"]
+    self.assertEqual(beta_entry["status"], "failed")
+    self.assertEqual(beta_entry["error"], "op_write_verification_failed")
+    self.assertTrue(beta_entry["write_uncertain"])
+    self.assertIsNone(beta_entry["write_uncertain_observed_version"])
+    self.assertEqual(beta_entry["pre_write_version"], 1)
+    self.assertEqual(beta_entry["last_attempt_pre_write_version"], 1)
+    old_profile_id = beta_entry["profile_id"]
+    self.assertEqual(beta_entry["created_profile_ids"], [old_profile_id])
+    self.assertEqual(harness.destination_entry(BETA_ITEM_ID)["version"], 1)
+    self.assertEqual(harness.destination_fields(BETA_ITEM_ID)[BETA_LABELS["certificate_p12"]], "old-beta-value")
+    self.assertEqual(harness.destination_entry(GAMMA_ITEM_ID)["version"], 1)
+    self.assertEqual(len(harness.asc.profiles), 2)
+    harness.assert_no_secret_leaks([result])
+
+    counts = harness.counts()
+    recover = harness.run_tool("recover")
+    self.assertEqual(recover.returncode, 0, recover.stdout + recover.stderr)
+    self.assertIn("rotation complete: 3/3 apps updated; source_version=1", recover.stdout)
+    state = harness.state()
+    self.assertEqual(state["status"], "complete")
+    self.assertEqual(state["pre_write_versions"], {"alpha": 1, "beta": 1, "gamma": 1})
+    beta_entry = state["apps"]["beta"]
+    self.assertEqual(beta_entry["status"], "complete")
+    self.assertNotIn("write_uncertain", beta_entry)
+    self.assertNotIn("write_uncertain_reason", beta_entry)
+    self.assertNotIn("write_uncertain_observed_version", beta_entry)
+    self.assertNotIn("error", beta_entry)
+    self.assertEqual(beta_entry["pre_write_version"], 1)
+    self.assertEqual(beta_entry["last_attempt_pre_write_version"], 1)
+    self.assertEqual(beta_entry["post_write_version"], 2)
+    self.assertEqual(len(beta_entry["created_profile_ids"]), 2)
+    self.assertEqual(beta_entry["created_profile_ids"][0], old_profile_id)
+    self.assertEqual(beta_entry["profile_id"], beta_entry["created_profile_ids"][1])
+    self.assertEqual(len(harness.asc.profiles), 4)
+    self.assertEqual(
+      [call["item_id"] for call in harness.actual_edit_calls()[counts["actual_edits"] :]],
+      [BETA_ITEM_ID, GAMMA_ITEM_ID],
+    )
+    self.assertEqual(harness.destination_entry(BETA_ITEM_ID)["version"], 2)
+    self.assertEqual(harness.destination_entry(GAMMA_ITEM_ID)["version"], 2)
+    self.assert_notes_correctly_preserved(harness)
+    self.assertEqual(harness.incomplete_archives(), [])
+    harness.assert_no_secret_leaks([result, recover])
+
   def test_write_uncertainty_verification_before_success(self):
     harness = self.harness
     harness.update_op_state(
@@ -2632,6 +2863,9 @@ class AppleDistributionRotationTests(unittest.TestCase):
       "state.incomplete",
       "recovery_reconciliation_required",
       "RUST_LOG",
+      "onepassword://Signing",
+      "write_uncertain",
+      "monosecret_provider_not_desktop",
     ):
       self.assertIn(token, docs)
     self.assertIn("operator-local", docs)
