@@ -16,7 +16,9 @@ concurrency:
 jobs:
   update:
     name: update flake lock
-    runs-on: ubuntu-latest
+    # Darwin runner: evaluating the Darwin system closure below builds devenv's
+    # patched nixpkgs, which Linux cannot do.
+    runs-on: macos-latest
     permissions:
       contents: write # Required to commit the updated flake.lock.
       pull-requests: write # Required to open the automated pull request.
