@@ -483,6 +483,44 @@ def save_state(config: Config, state: dict) -> None:
     raise RotationError("state_write_failed", "checkpoint state could not be written") from exc
 
 
+def _archive_incomplete_state(config: Config, state: dict) -> str:
+  """Atomically preserve an incomplete checkpoint before explicit replacement."""
+
+  _ensure_state_dir(config)
+  timestamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+  archive_path = os.path.join(
+    config.state_dir, f"state.incomplete.{timestamp}.{secrets.token_hex(8)}.json"
+  )
+  temporary = f"{archive_path}.tmp.{os.getpid()}"
+  payload = json.dumps(state, indent=2, sort_keys=True) + "\n"
+  try:
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+      handle.write(payload)
+      handle.flush()
+      os.fsync(handle.fileno())
+    os.link(temporary, archive_path)
+    os.unlink(temporary)
+    try:
+      directory_fd = os.open(config.state_dir, os.O_RDONLY)
+      try:
+        os.fsync(directory_fd)
+      finally:
+        os.close(directory_fd)
+    except OSError:
+      pass
+  except OSError as exc:
+    try:
+      os.unlink(temporary)
+    except OSError:
+      pass
+    raise RotationError(
+      "state_archive_failed",
+      "incomplete checkpoint could not be archived; refusing to replace it",
+    ) from exc
+  return archive_path
+
+
 @contextlib.contextmanager
 def rotation_lock(state_dir: str) -> typing.Iterator[None]:
   try:
@@ -816,6 +854,56 @@ def _decode_secret_text(value: typing.Any, key: str, *, strip: bool) -> str:
   return value
 
 
+def verify_monosecret_provider(config: Config) -> None:
+  """Require the configured provider alias to be a live non-cached route."""
+
+  result = _run_process(
+    [
+      config.binaries.monosecret,
+      "-f",
+      config.monosecret.file,
+      "config",
+      "show",
+      "--provider",
+      config.monosecret.provider,
+      "--json",
+    ],
+    env=_desktop_only_environment(),
+    timeout=60,
+  )
+  if result.returncode != 0:
+    raise RotationError(
+      "monosecret_provider_unverified", "Monosecret could not describe the configured provider"
+    )
+  try:
+    payload = json.loads(result.stdout.decode("utf-8"))
+  except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    raise RotationError(
+      "monosecret_provider_unverified", "Monosecret provider metadata was not valid JSON"
+    ) from exc
+  if not isinstance(payload, dict) or payload.get("errors") not in (None, []):
+    raise RotationError(
+      "monosecret_provider_unverified", "Monosecret provider configuration reported errors"
+    )
+  aliases = payload.get("provider_aliases")
+  if not isinstance(aliases, dict):
+    raise RotationError(
+      "monosecret_provider_unverified", "Monosecret provider metadata is missing provider_aliases"
+    )
+  alias = aliases.get(config.monosecret.provider)
+  if not isinstance(alias, dict) or not isinstance(alias.get("value"), str) or not alias["value"].strip():
+    raise RotationError(
+      "monosecret_provider_unverified",
+      "monosecret.provider must name a defined provider alias in the configured file",
+    )
+  descriptor = alias["value"].strip().lower()
+  if "cache" in descriptor or "fallback" in descriptor:
+    raise RotationError(
+      "monosecret_provider_cached",
+      "monosecret.provider must be a non-cached desktop provider alias",
+    )
+
+
 def read_secrets(config: Config) -> SecretValues:
   """Resolve the complete secret batch with one scoped Monosecret export."""
 
@@ -890,26 +978,17 @@ SUPPORTED_FIELD_TYPES = {
 
 
 def _desktop_only_environment() -> dict:
-  """Strip ambient service-account, Connect, session, and selection overrides."""
+  """Strip ambient provider/auth/debug overrides while keeping HOME/PATH/XDG."""
 
   env = os.environ.copy()
-  for key in (
-    "OP_SERVICE_ACCOUNT_TOKEN",
-    "OP_CONNECT_HOST",
-    "OP_CONNECT_TOKEN",
-    "OP_ACCOUNT",
-    "OP_CACHE",
-    "OP_FORMAT",
-    "OP_DEBUG",
-    "MONOSECRET_FILE",
-    "MONOSECRET_PROVIDER",
-    "MONOSECRET_PROFILE",
-    "MONOSECRET_SCOPE",
-    "MONOSECRET_REASON",
-  ):
-    env.pop(key, None)
   for key in list(env):
-    if key.startswith("OP_SESSION_") or key.startswith("SECRETSPEC_"):
+    if (
+      key.startswith("OP_")
+      or key.startswith("MONOSECRET_")
+      or key.startswith("SECRETSPEC_")
+      or key == "RUST_LOG"
+      or key.startswith("RUST_LOG_")
+    ):
       env.pop(key, None)
   return env
 
@@ -1737,6 +1816,7 @@ def _preflight(
     raise RotationError(
       "source_version_changed", "canonical Secure Note version changed before secret export"
     )
+  verify_monosecret_provider(config)
   secrets_values = read_secrets(config)
   after_export = observe_source_version(config)
   if after_export != before_export:
@@ -1815,7 +1895,13 @@ def print_report(config: Config, state: dict) -> None:
       print(f"  - {app.name}: failed ({error or 'unknown_error'})")
     else:
       print(f"  - {app.name}: {status}")
-  if state.get("last_error") == "source_changed_during_rotation":
+  if state.get("last_error") == "recovery_reconciliation_required":
+    print(
+      "reconciliation required: destination version changed after an interrupted "
+      "write; inspect 1Password item history and created_profile_ids, then run "
+      "the 'rotate' command to archive this checkpoint and restart explicitly"
+    )
+  elif state.get("last_error") == "source_changed_during_rotation":
     print("recovery: canonical note changed mid-run; run the 'rotate' command again")
   else:
     print(
@@ -1920,7 +2006,41 @@ def _attempt_app(
     return False
 
 
+def _check_writing_recovery(config: Config, state: dict) -> None:
+  for app in config.apps:
+    entry = state.get("apps", {}).get(app.name)
+    if not isinstance(entry, dict) or entry.get("status") != "writing":
+      continue
+    expected = entry.get("last_attempt_pre_write_version")
+    if (
+      not isinstance(expected, int)
+      or isinstance(expected, bool)
+      or expected < 0
+    ):
+      raise RotationError(
+        "recovery_state_invalid", "writing checkpoint is missing its pre-write version"
+      )
+    observed = _get_destination_item_version(config, app)
+    if observed != expected:
+      entry["recovery_observed_version"] = observed
+      entry["recovery_error"] = "recovery_reconciliation_required"
+      raise RotationError(
+        "recovery_reconciliation_required",
+        "destination item version changed after an interrupted write; reconcile before reissue",
+      )
+
+
 def _execute_state(config: Config, state: dict, *, resume: bool) -> int:
+  if resume:
+    try:
+      _check_writing_recovery(config, state)
+    except RotationError as exc:
+      state["status"] = "partial"
+      state["last_error"] = exc.code
+      state["updated_at"] = _iso_now()
+      save_state(config, state)
+      print_report(config, state)
+      return 1
   try:
     preflight = _preflight(config, state, resume=resume)
   except RotationError as exc:
@@ -1981,6 +2101,9 @@ def _execute_state(config: Config, state: dict, *, resume: bool) -> int:
 
 
 def run_full_rotation(config: Config, source_version: int) -> int:
+  existing = load_state(config)
+  if existing is not None and existing.get("status") in ("in_progress", "partial"):
+    _archive_incomplete_state(config, existing)
   state = _new_run_state(config, source_version)
   save_state(config, state)
   return _execute_state(config, state, resume=False)
