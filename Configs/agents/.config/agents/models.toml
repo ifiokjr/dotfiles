@@ -56,7 +56,7 @@ thought_level = "medium"
 
 [[council.members]]
 provider = "claudeAgent"
-model = "claude-opus-5-5"
+model = "claude-opus-5-6"
 usage_windows = ["seven_day"]
 note = "Anthropic frontier reviewer"
 
@@ -215,7 +215,7 @@ reasoningEffort = "high"
 
 [[tiers.performance.candidates]]
 provider = "claudeAgent"
-model = "claude-opus-5-5"
+model = "claude-opus-5-6"
 usage_windows = ["seven_day"]
 note = "Frontier tie-breaker fallback"
 
@@ -245,7 +245,7 @@ thought_level = "xhigh"
 
 [[tiers.judgment.candidates]]
 provider = "claudeAgent"
-model = "claude-opus-5-5"
+model = "claude-opus-5-6"
 usage_windows = ["seven_day"]
 note = "Pick for ambiguous scope and implicit intent; frontier tie-breaker for subtle craft"
 
@@ -284,7 +284,7 @@ reasoningEffort = "high"
 
 [[tiers.review.candidates]]
 provider = "claudeAgent"
-model = "claude-opus-5-5"
+model = "claude-opus-5-6"
 usage_windows = ["seven_day"]
 note = "Third-provider review alternative"
 
@@ -296,7 +296,7 @@ description = "Visual, brand and media work: video understanding, logos, video/a
 
 [[tiers.design.candidates]]
 provider = "claudeAgent"
-model = "claude-opus-5-5"
+model = "claude-opus-5-6"
 usage_windows = ["seven_day"]
 note = "Primary for visual direction, art direction, ambiguous visual intent, and final craft QA"
 
@@ -314,7 +314,7 @@ reasoningEffort = "high"
 
 [[tiers.design.candidates]]
 provider = "claudeAgent"
-model = "claude-sonnet-5-5"
+model = "claude-sonnet-5-6"
 usage_windows = ["seven_day"]
 note = "Smaller components, straightforward restyles, quick visual iterations"
 
@@ -344,9 +344,9 @@ thought_level = "medium"
 
 [[tiers.orchestrate.candidates]]
 provider = "claudeAgent"
-model = "claude-opus-5-5"
+model = "claude-opus-5-6"
 usage_windows = ["seven_day"]
-note = "Opus 5.5 orchestrator fallback"
+note = "Opus 5.6 orchestrator fallback"
 
 [tiers.orchestrate.candidates.options]
 effort = "high"
