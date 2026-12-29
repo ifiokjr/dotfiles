@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Rotate local Apple distribution assets into mapped 1Password app items.
 
-The operator-local JSON config lives outside this repository. Secret values are
-read through Monosecret, deliberate writes go through the configured desktop
-1Password CLI as JSON on stdin, and nothing secret is passed in argv, logged, or
-written to disk. App Store Connect provisioning profiles are issued for the
-exact distribution certificate and bundle, then verified before propagation.
+The operator-local JSON config lives outside this repository. Every 1Password
+read and deliberate write goes through Monosecret; nothing secret is passed in
+argv, logged, or written to disk. App Store Connect provisioning profiles are
+issued for the exact distribution certificate and bundle, then verified before
+propagation.
 """
 
 from __future__ import annotations
@@ -14,7 +14,6 @@ import argparse
 import base64
 import binascii
 import contextlib
-import copy
 import dataclasses
 import datetime
 import errno
@@ -81,7 +80,7 @@ class LockBusy(RotationError):
     super().__init__("rotation_locked", "another rotation is already active")
 
 
-class WriteVerificationError(RotationError):
+class UpdateFieldsError(RotationError):
   def __init__(
     self,
     code: str,
@@ -95,20 +94,14 @@ class WriteVerificationError(RotationError):
 
 @dataclasses.dataclass(frozen=True)
 class BinaryConfig:
-  op: str
   monosecret: str
   openssl: str
 
 
 @dataclasses.dataclass(frozen=True)
-class OpConfig:
-  account: typing.Optional[str]
-  config_dir: typing.Optional[str]
-
-
-@dataclasses.dataclass(frozen=True)
 class MonosecretConfig:
   file: str
+  account: str
   provider: str
   reason: str
   secrets: typing.Dict[str, str]
@@ -151,7 +144,6 @@ class Config:
   config_version: int
   state_dir: str
   binaries: BinaryConfig
-  op: OpConfig
   monosecret: MonosecretConfig
   source: SourceConfig
   apple: AppleConfig
@@ -223,12 +215,6 @@ def _expect_string(
   return value
 
 
-def _optional_string(obj: dict, key: str, path: str, *, absolute: bool = False) -> typing.Optional[str]:
-  if key not in obj or obj[key] is None:
-    return None
-  return _expect_string(obj, key, path, absolute=absolute)
-
-
 def _expect_bool_or_number(value: typing.Any) -> bool:
   return isinstance(value, (int, float)) and not isinstance(value, bool)
 
@@ -249,7 +235,6 @@ def load_config(config_path: str) -> Config:
       "config_version",
       "state_dir",
       "binaries",
-      "op",
       "monosecret",
       "source",
       "apple",
@@ -261,9 +246,10 @@ def load_config(config_path: str) -> Config:
 
   state_dir = _expect_string(root, "state_dir", "config", absolute=True)
 
-  binaries_obj = _expect_object(root.get("binaries"), "config.binaries", ("op", "monosecret", "openssl"))
+  binaries_obj = _expect_object(
+    root.get("binaries"), "config.binaries", ("monosecret", "openssl")
+  )
   binaries = BinaryConfig(
-    op=_expect_string(binaries_obj, "op", "config.binaries", absolute=True, executable=True),
     monosecret=_expect_string(
       binaries_obj, "monosecret", "config.binaries", absolute=True, executable=True
     ),
@@ -272,18 +258,10 @@ def load_config(config_path: str) -> Config:
     ),
   )
 
-  op_obj = _expect_object(root.get("op", {}), "config.op", ("account", "config_dir"))
-  op_config = OpConfig(
-    account=_optional_string(op_obj, "account", "config.op"),
-    config_dir=_optional_string(op_obj, "config_dir", "config.op", absolute=True),
-  )
-  if op_config.config_dir is not None and not os.path.isdir(op_config.config_dir):
-    raise ConfigError("config.op.config_dir must point to an existing directory")
-
   monosecret_obj = _expect_object(
     root.get("monosecret"),
     "config.monosecret",
-    ("file", "provider", "reason", "secrets"),
+    ("file", "account", "provider", "reason", "secrets"),
   )
   secrets_obj = _expect_object(
     monosecret_obj.get("secrets"),
@@ -299,6 +277,7 @@ def load_config(config_path: str) -> Config:
     file=_expect_string(
       monosecret_obj, "file", "config.monosecret", absolute=True, existing_file=True
     ),
+    account=_expect_string(monosecret_obj, "account", "config.monosecret"),
     provider=_expect_string(monosecret_obj, "provider", "config.monosecret"),
     reason=_expect_string(monosecret_obj, "reason", "config.monosecret"),
     secrets=monosecret_secrets,
@@ -410,7 +389,6 @@ def load_config(config_path: str) -> Config:
     config_version=1,
     state_dir=state_dir,
     binaries=binaries,
-    op=op_config,
     monosecret=monosecret,
     source=source,
     apple=apple,
@@ -852,7 +830,7 @@ def validate_distribution_identity(
 
 
 # ---------------------------------------------------------------------------
-# Monosecret and desktop 1Password CLI boundaries
+# Monosecret boundaries
 # ---------------------------------------------------------------------------
 
 
@@ -986,18 +964,6 @@ def read_secrets(config: Config) -> SecretValues:
   )
 
 
-SUPPORTED_FIELD_TYPES = {
-  "STRING",
-  "CONCEALED",
-  "EMAIL",
-  "URL",
-  "OTP",
-  "DATE",
-  "MONTH_YEAR",
-  "MENU",
-}
-
-
 def _desktop_only_environment() -> dict:
   """Strip ambient provider/auth/debug overrides while keeping HOME/PATH/XDG."""
 
@@ -1014,89 +980,62 @@ def _desktop_only_environment() -> dict:
   return env
 
 
-def _op_base_args(config: Config) -> typing.List[str]:
-  args = [config.binaries.op, "--cache=false"]
-  if config.op.account:
-    args.extend(["--account", config.op.account])
-  if config.op.config_dir:
-    args.extend(["--config", config.op.config_dir])
-  return args
-
-
-def _list_vault_items_metadata(
-  config: Config,
-  vault: str,
-  *,
-  categories: typing.Optional[str] = None,
-) -> typing.List[dict]:
-  args = [*_op_base_args(config), "item", "list", "--vault", vault]
-  if categories is not None:
-    args.extend(["--categories", categories])
-  args.extend(["--format", "json"])
-  result = _run_process(args, env=_desktop_only_environment(), timeout=60)
-  if result.returncode != 0:
-    raise RotationError("op_metadata_failed", "1Password metadata lookup failed")
+def _parse_decimal_version(stdout: bytes, invalid_code: str) -> int:
   try:
-    items = json.loads(result.stdout.decode("utf-8"))
-  except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-    raise RotationError("op_metadata_invalid", "1Password metadata response was not JSON") from exc
-  if not isinstance(items, list):
-    raise RotationError("op_metadata_invalid", "1Password metadata response was not a list")
-  return [item for item in items if isinstance(item, dict)]
+    raw = stdout.decode("ascii")
+  except UnicodeDecodeError as exc:
+    raise RotationError(invalid_code, "Monosecret version output was not ASCII decimal") from exc
+  if raw.endswith("\r\n"):
+    raw = raw[:-2]
+  elif raw.endswith("\n"):
+    raw = raw[:-1]
+  if not re.fullmatch(r"[0-9]+", raw):
+    raise RotationError(
+      invalid_code, "Monosecret version output was not a single decimal version"
+    )
+  return int(raw)
 
 
-def _metadata_version(
-  items: typing.List[dict],
-  item_id: str,
-  *,
-  missing_code: str,
-  ambiguous_code: str,
-  version_code: str,
-) -> int:
-  matches = [item for item in items if item.get("id") == item_id]
-  if not matches:
-    raise RotationError(missing_code, "mapped 1Password item was not found in its vault")
-  if len(matches) != 1:
-    raise RotationError(ambiguous_code, "mapped 1Password item id was not unique")
-  version = matches[0].get("version")
-  if not isinstance(version, int) or isinstance(version, bool) or version < 0:
-    raise RotationError(version_code, "mapped 1Password item metadata has no version")
-  return version
+def _monosecret_item_version(config: Config, vault: str, item_id: str) -> int:
+  try:
+    result = _run_process(
+      [
+        config.binaries.monosecret,
+        "onepassword",
+        "item-version",
+        "--account",
+        config.monosecret.account,
+        "--vault",
+        vault,
+        "--item-id",
+        item_id,
+        "--reason",
+        config.monosecret.reason,
+      ],
+      env=_desktop_only_environment(),
+      timeout=60,
+    )
+  except RotationError as exc:
+    raise RotationError(
+      "monosecret_item_version_failed",
+      "Monosecret onepassword item-version could not complete or is unsupported",
+    ) from exc
+  if result.returncode != 0:
+    raise RotationError(
+      "monosecret_item_version_failed",
+      "Monosecret onepassword item-version failed or is unsupported",
+    )
+  return _parse_decimal_version(result.stdout, "monosecret_item_version_invalid")
 
 
 def observe_source_version(config: Config) -> int:
-  """Read only Secure Note metadata through op item list; never reads fields."""
+  """Read only canonical Secure Note metadata version through Monosecret."""
 
-  items = _list_vault_items_metadata(config, config.source.vault, categories="Secure Note")
-  matches = [item for item in items if item.get("id") == config.source.item_id]
-  if not matches:
-    raise RotationError("source_item_not_found", "canonical Secure Note was not found in its vault")
-  if len(matches) != 1:
-    raise RotationError("source_item_ambiguous", "canonical Secure Note id was not unique")
-  item = matches[0]
-  category = item.get("category")
-  if category is not None:
-    normalized = str(category).replace(" ", "_").upper()
-    if normalized != "SECURE_NOTE":
-      raise RotationError("source_item_not_secure_note", "canonical source item is not a Secure Note")
-  return _metadata_version(
-    matches,
-    config.source.item_id,
-    missing_code="source_item_not_found",
-    ambiguous_code="source_item_ambiguous",
-    version_code="source_version_missing",
-  )
+  return _monosecret_item_version(config, config.source.vault, config.source.item_id)
 
 
 def _get_destination_item_version(config: Config, app: AppConfig) -> int:
-  items = _list_vault_items_metadata(config, app.vault)
-  return _metadata_version(
-    items,
-    app.item_id,
-    missing_code="destination_item_missing",
-    ambiguous_code="destination_item_ambiguous",
-    version_code="destination_version_missing",
-  )
+  return _monosecret_item_version(config, app.vault, app.item_id)
 
 
 def _capture_pre_write_versions(config: Config, state: dict, *, resume: bool) -> None:
@@ -1111,18 +1050,8 @@ def _capture_pre_write_versions(config: Config, state: dict, *, resume: bool) ->
       versions[app.name] = value
     else:
       missing_apps.append(app)
-  if missing_apps:
-    metadata_by_vault: typing.Dict[str, typing.List[dict]] = {}
-    for app in missing_apps:
-      if app.vault not in metadata_by_vault:
-        metadata_by_vault[app.vault] = _list_vault_items_metadata(config, app.vault)
-      versions[app.name] = _metadata_version(
-        metadata_by_vault[app.vault],
-        app.item_id,
-        missing_code="destination_item_missing",
-        ambiguous_code="destination_item_ambiguous",
-        version_code="destination_version_missing",
-      )
+  for app in missing_apps:
+    versions[app.name] = _get_destination_item_version(config, app)
   state["pre_write_versions"] = {app.name: versions[app.name] for app in config.apps}
   timestamp = _iso_now()
   for app in config.apps:
@@ -1137,199 +1066,62 @@ def _capture_pre_write_versions(config: Config, state: dict, *, resume: bool) ->
       entry["pre_write_version"] = versions[app.name]
 
 
-def _op_item_snapshot(config: Config, app: AppConfig) -> dict:
-  """Capture the full item through write-scoped edit --dry-run JSON stdin only."""
-
-  result = _run_process(
-    [
-      *_op_base_args(config),
-      "item",
-      "edit",
-      app.item_id,
-      "--vault",
-      app.vault,
-      "--dry-run",
-      "--format",
-      "json",
-    ],
-    input_bytes=b"{}",
-    env=_desktop_only_environment(),
-    timeout=60,
-  )
-  if result.returncode != 0:
-    raise RotationError("op_snapshot_failed", "1Password write-scoped item snapshot failed")
-  try:
-    snapshot = json.loads(result.stdout.decode("utf-8"))
-  except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-    raise RotationError("op_snapshot_invalid", "1Password snapshot was not valid JSON") from exc
-  _validate_item_snapshot_shape(app, snapshot)
-  return snapshot
-
-
-def _target_labels(app: AppConfig) -> typing.Tuple[str, ...]:
-  return (
-    app.fields.team_id,
-    app.fields.certificate_p12,
-    app.fields.certificate_password,
-    app.fields.profile,
-  )
-
-
-def _validate_item_snapshot_shape(app: AppConfig, snapshot: typing.Any) -> None:
-  if not isinstance(snapshot, dict):
-    raise RotationError("op_item_shape_unsafe", "1Password item snapshot is not an object")
-  item_id = snapshot.get("id")
-  if item_id is not None and item_id != app.item_id:
-    raise RotationError("op_item_shape_unsafe", "1Password item snapshot has an unexpected id")
-  if snapshot.get("files"):
-    raise RotationError("op_item_shape_unsafe", "1Password item contains files or attachments")
-  fields = snapshot.get("fields")
-  if not isinstance(fields, list) or not fields:
-    raise RotationError("op_item_shape_unsafe", "1Password item has no safe fields list")
-  labels = []
-  for field in fields:
-    if not isinstance(field, dict):
-      raise RotationError("op_item_shape_unsafe", "1Password item field is not an object")
-    label = field.get("label")
-    field_type = field.get("type")
-    if not isinstance(label, str) or not label:
-      raise RotationError("op_item_shape_unsafe", "1Password item field has no label")
-    if not isinstance(field_type, str) or field_type not in SUPPORTED_FIELD_TYPES:
-      raise RotationError(
-        "op_item_shape_unsafe", "1Password item contains an unsupported field type"
-      )
-    labels.append(label)
-  if len(labels) != len(set(labels)):
-    raise RotationError("op_item_shape_unsafe", "1Password item has duplicate field labels")
-  for target_label in _target_labels(app):
-    if labels.count(target_label) != 1:
-      raise RotationError(
-        "op_item_shape_unsafe", "1Password item does not have each configured field exactly once"
-      )
-
-
-def _build_replacement_template(
+def _update_item_fields(
   config: Config,
   app: AppConfig,
-  snapshot: dict,
-  secrets_values: SecretValues,
-  profile_base64: str,
-) -> dict:
-  _validate_item_snapshot_shape(app, snapshot)
-  target_values = {
-    app.fields.team_id: secrets_values.team_id,
-    app.fields.certificate_p12: secrets_values.certificate_p12,
-    app.fields.certificate_password: secrets_values.certificate_password,
-    app.fields.profile: profile_base64,
-  }
-  template = copy.deepcopy(snapshot)
-  updated_fields = []
-  for field in template["fields"]:
-    label = field["label"]
-    if label in target_values:
-      updated = dict(field)
-      updated["type"] = "CONCEALED"
-      updated["value"] = target_values[label]
-      updated_fields.append(updated)
-    else:
-      updated_fields.append(field)
-  template["fields"] = updated_fields
-  return template
+  expected_version: int,
+  field_values: typing.Dict[str, str],
+) -> int:
+  """Send existing field labels and values to Monosecret update-fields via stdin."""
 
-
-def _field_matches(expected: dict, actual: typing.Any) -> bool:
-  if not isinstance(actual, dict):
-    return False
-  for key in ("label", "type", "value"):
-    if expected.get(key) != actual.get(key):
-      return False
-  for key in ("id", "section", "purpose"):
-    if key in expected and expected.get(key) is not None:
-      if expected.get(key) != actual.get(key):
-        return False
-  return True
-
-
-def _fields_match(expected_fields: typing.List[dict], actual_fields: typing.Any) -> bool:
-  if not isinstance(actual_fields, list) or len(actual_fields) != len(expected_fields):
-    return False
-  actual_by_label = {}
-  for field in actual_fields:
-    if not isinstance(field, dict):
-      return False
-    label = field.get("label")
-    if not isinstance(label, str) or label in actual_by_label:
-      return False
-    actual_by_label[label] = field
-  for expected in expected_fields:
-    actual = actual_by_label.get(expected.get("label"))
-    if actual is None or not _field_matches(expected, actual):
-      return False
-  return True
-
-
-def _run_op_edit_write(config: Config, app: AppConfig, template: dict) -> str:
-  """Send a full JSON replacement template on stdin and report the command outcome."""
-
-  payload = json.dumps(template, separators=(",", ":")).encode("utf-8")
+  payload = json.dumps(field_values, separators=(",", ":")).encode("utf-8")
   try:
-    result = subprocess.run(
+    result = _run_process(
       [
-        *_op_base_args(config),
-        "item",
-        "edit",
-        app.item_id,
+        config.binaries.monosecret,
+        "onepassword",
+        "update-fields",
+        "--account",
+        config.monosecret.account,
         "--vault",
         app.vault,
+        "--item-id",
+        app.item_id,
+        "--expected-version",
+        str(expected_version),
+        "--reason",
+        config.monosecret.reason,
       ],
-      input=payload,
-      stdout=subprocess.PIPE,
-      stderr=subprocess.PIPE,
+      input_bytes=payload,
       env=_desktop_only_environment(),
       timeout=120,
-      check=False,
     )
-  except subprocess.TimeoutExpired:
-    return "timeout"
-  except (OSError, ValueError) as exc:
-    raise RotationError("op_write_failed", "1Password item write could not be started") from exc
-  return "ok" if result.returncode == 0 else "failed"
-
-
-def _verify_destination_write(
-  config: Config,
-  app: AppConfig,
-  attempt_pre_version: int,
-  template: dict,
-) -> int:
-  try:
-    post_version = _get_destination_item_version(config, app)
   except RotationError as exc:
-    raise WriteVerificationError(
-      "op_write_verification_unavailable",
-      "1Password item version could not be read for post-write verification",
+    raise UpdateFieldsError(
+      "monosecret_update_failed",
+      "Monosecret onepassword update-fields could not complete",
     ) from exc
-  if post_version != attempt_pre_version + 1:
-    raise WriteVerificationError(
-      "op_write_version_mismatch",
-      "1Password item version did not advance as expected",
-      observed_version=post_version,
+  if result.returncode != 0:
+    raise UpdateFieldsError(
+      "monosecret_update_failed",
+      "Monosecret onepassword update-fields failed",
     )
   try:
-    post_snapshot = _op_item_snapshot(config, app)
-  except RotationError as exc:
-    raise WriteVerificationError(
-      "op_write_verification_snapshot_failed",
-      "1Password post-write snapshot could not be verified",
-      observed_version=post_version,
-    ) from exc
-  if not _fields_match(template.get("fields", []), post_snapshot.get("fields")):
-    raise WriteVerificationError(
-      "op_write_fields_mismatch",
-      "1Password item verification did not match the intended template",
-      observed_version=post_version,
+    new_version = _parse_decimal_version(
+      result.stdout, "monosecret_update_invalid_output"
     )
-  return post_version
+  except RotationError as exc:
+    raise UpdateFieldsError(
+      "monosecret_update_invalid_output",
+      "Monosecret onepassword update-fields did not return a decimal version",
+    ) from exc
+  if new_version != expected_version + 1:
+    raise UpdateFieldsError(
+      "monosecret_update_invalid_output",
+      "Monosecret onepassword update-fields returned an unexpected version",
+      observed_version=new_version,
+    )
+  return new_version
 
 
 # ---------------------------------------------------------------------------
@@ -1957,7 +1749,6 @@ def _attempt_app(
 ) -> bool:
   try:
     attempt_pre_version = _get_destination_item_version(config, app)
-    snapshot = _op_item_snapshot(config, app)
     bundle_resource_id = preflight.client.find_bundle(app.bundle_id, preflight.secrets.team_id)
     profile = preflight.client.create_app_store_profile(
       app.name,
@@ -1994,40 +1785,28 @@ def _attempt_app(
     )
     entry["profile_uuid"] = verified["uuid"]
     entry["profile_name"] = verified["name"]
-    template = _build_replacement_template(
-      config,
-      app,
-      snapshot,
-      preflight.secrets,
-      base64.b64encode(profile_cms).decode("ascii"),
-    )
     entry["updated_at"] = _iso_now()
     state["updated_at"] = _iso_now()
     save_state(config, state)
 
-    outcome = _run_op_edit_write(config, app, template)
+    field_values = {
+      app.fields.team_id: preflight.secrets.team_id,
+      app.fields.certificate_p12: preflight.secrets.certificate_p12,
+      app.fields.certificate_password: preflight.secrets.certificate_password,
+      app.fields.profile: base64.b64encode(profile_cms).decode("ascii"),
+    }
     try:
-      post_version = _verify_destination_write(
-        config, app, attempt_pre_version, template
+      post_version = _update_item_fields(
+        config, app, attempt_pre_version, field_values
       )
-    except RotationError as verify_exc:
-      observed_version = getattr(verify_exc, "observed_version", None)
+    except RotationError as update_exc:
+      observed_version = getattr(update_exc, "observed_version", None)
       if not isinstance(observed_version, int) or isinstance(observed_version, bool):
         observed_version = None
-      if outcome == "ok":
-        code = "op_write_verification_failed"
-        detail = "1Password write could not be verified after the command reported success"
-      elif outcome == "timeout":
-        code = "op_write_timeout"
-        detail = "1Password write timed out and could not be verified"
-      else:
-        code = "op_write_failed"
-        detail = "1Password write failed and could not be verified"
-      if observed_version != attempt_pre_version:
-        entry["write_uncertain"] = True
-        entry["write_uncertain_reason"] = code
-        entry["write_uncertain_observed_version"] = observed_version
-      raise RotationError(code, detail) from verify_exc
+      entry["write_uncertain"] = True
+      entry["write_uncertain_reason"] = update_exc.code
+      entry["write_uncertain_observed_version"] = observed_version
+      raise
     entry["status"] = "complete"
     entry["post_write_version"] = post_version
     entry.pop("error", None)

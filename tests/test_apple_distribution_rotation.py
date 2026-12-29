@@ -399,7 +399,7 @@ def write_executable(path, content):
   path.chmod(0o755)
 
 
-def make_fake_op(path, state_path):
+def make_fake_monosecret(path, state_path):
   script = f"""#!{sys.executable}
 import json
 import os
@@ -408,289 +408,17 @@ import signal
 import sys
 
 STATE = Path({str(state_path)!r})
+args = list(sys.argv[1:])
+state = json.loads(STATE.read_text())
 
 def load():
   return json.loads(STATE.read_text())
 
-def save(state):
-  STATE.write_text(json.dumps(state, sort_keys=True))
-
-raw = list(sys.argv[1:])
-state = load()
-entry = {{
-  "argv": raw,
-  "any_op_env": any(key.startswith("OP_") for key in os.environ),
-  "monosecret_env_override": any(key.startswith("MONOSECRET_") for key in os.environ),
-  "secretspec_env_override": any(key.startswith("SECRETSPEC_") for key in os.environ),
-  "rust_log_env": "RUST_LOG" in os.environ or any(key.startswith("RUST_LOG_") for key in os.environ),
-  "home_present": bool(os.environ.get("HOME")),
-  "path_present": bool(os.environ.get("PATH")),
-}}
-
-def record_and_exit(code=98):
-  state.setdefault("forbidden_calls", []).append(entry)
-  save(state)
-  sys.exit(code)
-
-if "item" not in raw:
-  record_and_exit()
-item_index = raw.index("item")
-prefix = raw[:item_index]
-cache_disabled = False
-index = 0
-while index < len(prefix):
-  token = prefix[index]
-  if token == "--cache=false":
-    cache_disabled = True
-    index += 1
-  elif token in ("--account", "--config") and index + 1 < len(prefix):
-    index += 2
-  else:
-    record_and_exit()
-if not cache_disabled:
-  record_and_exit(94)
-entry["cache_disabled"] = True
-rest = raw[item_index + 1:]
-if not rest:
-  record_and_exit()
-action = rest[0]
-
-def item_metadata(item):
-  return {{
-    "id": item["id"],
-    "title": item["title"],
-    "version": item["version"],
-    "vault": {{"id": "synthetic-vault-id", "name": item["vault"]}},
-    "category": "SECURE_NOTE",
-    "updated_at": "2026-01-01T00:00:00Z",
-  }}
-
-if action == "list":
-  args = rest[1:]
-  parsed = {{}}
-  index = 0
-  allowed = {{"--vault", "--categories", "--format"}}
-  while index < len(args):
-    token = args[index]
-    if token not in allowed or index + 1 >= len(args):
-      record_and_exit(96)
-    parsed[token] = args[index + 1]
-    index += 2
-  vault = parsed.get("--vault")
-  if not vault or parsed.get("--format") != "json":
-    record_and_exit(95)
-  if "--categories" in parsed and parsed["--categories"] != "Secure Note":
-    record_and_exit(95)
-  items = []
-  source = state["source"]
-  if source["vault"] == vault:
-    items.append(item_metadata(source))
-  for destination_id, item in state.get("destinations", {{}}).items():
-    if item.get("vault") == vault:
-      items.append(item_metadata(dict(item, id=destination_id)))
-  entry["action"] = "list"
-  entry["vault"] = vault
-  entry["categories"] = parsed.get("--categories")
-  entry["stdin"] = None
-  state.setdefault("calls", []).append(entry)
-  if state.get("fail_list_once_vault") == vault:
-    state["fail_list_once_vault"] = None
-    save(state)
-    sys.stderr.write("synthetic metadata failure\\n")
-    sys.exit(1)
-  save(state)
-  print(json.dumps(items))
-  sys.exit(0)
-
-if action == "edit":
-  args = rest[1:]
-  item_id = None
-  vault = None
-  dry_run = False
-  output_format = None
-  index = 0
-  while index < len(args):
-    token = args[index]
-    if token == "--vault":
-      if index + 1 >= len(args):
-        record_and_exit(96)
-      vault = args[index + 1]
-      index += 2
-    elif token == "--dry-run":
-      dry_run = True
-      index += 1
-    elif token == "--format":
-      if index + 1 >= len(args):
-        record_and_exit(96)
-      output_format = args[index + 1]
-      index += 2
-    elif token.startswith("--") or "=" in token:
-      record_and_exit(95)
-    elif item_id is None:
-      item_id = token
-      index += 1
-    else:
-      record_and_exit(96)
-  payload = sys.stdin.read()
-  entry["action"] = "edit"
-  entry["dry_run"] = dry_run
-  entry["item_id"] = item_id
-  entry["vault"] = vault
-  entry["stdin"] = payload
-  state.setdefault("calls", []).append(entry)
-  destination = state.get("destinations", {{}}).get(item_id)
-  if dry_run and output_format != "json":
-    save(state)
-    sys.exit(93)
-  if not isinstance(destination, dict) or destination.get("vault") != vault:
-    save(state)
-    sys.exit(2)
-  try:
-    template = json.loads(payload)
-  except Exception:
-    save(state)
-    sys.exit(3)
-  if not isinstance(template, dict):
-    save(state)
-    sys.exit(3)
-  if dry_run:
-    if template == {{}}:
-      fail_snapshot = state.setdefault("fail_snapshot_once", [])
-      if item_id in fail_snapshot:
-        fail_snapshot.remove(item_id)
-        save(state)
-        sys.stderr.write("synthetic post-write snapshot failure\\n")
-        sys.exit(1)
-      preview = {{
-        "id": item_id,
-        "title": destination["title"],
-        "vault": {{"id": "synthetic-vault-id", "name": vault}},
-        "category": destination["category"],
-        "version": destination["version"],
-        "sections": destination.get("sections", []),
-        "fields": destination.get("fields", []),
-      }}
-    elif isinstance(template.get("fields"), list):
-      preview = {{
-        "id": item_id,
-        "title": template.get("title", destination["title"]),
-        "vault": {{"id": "synthetic-vault-id", "name": vault}},
-        "category": template.get("category", destination["category"]),
-        "version": destination["version"],
-        "sections": template.get("sections", destination.get("sections", [])),
-        "fields": template["fields"],
-      }}
-    else:
-      save(state)
-      sys.exit(4)
-    save(state)
-    print(json.dumps(preview))
-    sys.exit(0)
-
-  fail_once = state.setdefault("fail_edits_once", [])
-  if item_id in fail_once:
-    fail_once.remove(item_id)
-    save(state)
-    sys.stderr.write("synthetic write failure\\n")
-    sys.exit(1)
-  apply_then_fail = state.setdefault("apply_then_fail_once", [])
-  flag_apply_fail = item_id in apply_then_fail
-  if flag_apply_fail:
-    apply_then_fail.remove(item_id)
-  silent = state.setdefault("silent_success_once", [])
-  flag_silent = item_id in silent
-  if flag_silent:
-    silent.remove(item_id)
-  kill = state.setdefault("kill_after_apply_once", [])
-  flag_kill = item_id in kill
-  if flag_kill:
-    kill.remove(item_id)
-  kill_before = state.setdefault("kill_before_apply_once", [])
-  flag_kill_before = item_id in kill_before
-  if flag_kill_before:
-    kill_before.remove(item_id)
-  arm_snapshot = state.setdefault("arm_post_snapshot_failure_once", [])
-  flag_arm_snapshot = item_id in arm_snapshot
-  if flag_arm_snapshot:
-    arm_snapshot.remove(item_id)
-  arm_list = state.setdefault("arm_post_list_failure_once", [])
-  flag_arm_list = item_id in arm_list
-  if flag_arm_list:
-    arm_list.remove(item_id)
-  if flag_silent:
-    if flag_arm_snapshot:
-      state.setdefault("fail_snapshot_once", []).append(item_id)
-    if flag_arm_list:
-      state["fail_list_once_vault"] = vault
-    save(state)
-    print("{{}}")
-    sys.exit(0)
-  if flag_kill_before:
-    save(state)
-    os.kill(os.getppid(), signal.SIGKILL)
-    sys.exit(0)
-  if not isinstance(template.get("fields"), list):
-    save(state)
-    sys.exit(3)
-  # Replacement semantics: fields not present in the template are discarded.
-  destination["fields"] = template["fields"]
-  for key in ("title", "category", "sections"):
-    if key in template:
-      destination[key] = template[key]
-  destination["version"] = destination.get("version", 1) + 1
-  if flag_arm_snapshot:
-    state.setdefault("fail_snapshot_once", []).append(item_id)
-  if flag_arm_list:
-    state["fail_list_once_vault"] = vault
-  save(state)
-  if flag_apply_fail:
-    sys.stderr.write("synthetic failure after applying write\\n")
-    sys.exit(1)
-  if flag_kill:
-    os.kill(os.getppid(), signal.SIGKILL)
-    sys.exit(0)
-  print("{{}}")
-  sys.exit(0)
-
-record_and_exit(97)
-"""
-  write_executable(path, script)
-
-
-def make_fake_monosecret(path, state_path, op_state_path):
-  script = f"""#!{sys.executable}
-import json
-from pathlib import Path
-import sys
-
-STATE = Path({str(state_path)!r})
-OP_STATE = Path({str(op_state_path)!r})
-args = list(sys.argv[1:])
-state = json.loads(STATE.read_text())
-entry = {{
-  "argv": args,
-  "kind": (
-    "config_show"
-    if "config" in args and "show" in args
-    else ("export" if "export" in args and "get" not in args else "invalid")
-  ),
-  "op_env_override": any(key.startswith("OP_") for key in __import__("os").environ),
-  "monosecret_env_override": any(
-    key.startswith("MONOSECRET_") for key in __import__("os").environ
-  ),
-  "secretspec_env_override": any(
-    key.startswith("SECRETSPEC_") for key in __import__("os").environ
-  ),
-  "rust_log_env": "RUST_LOG" in __import__("os").environ
-  or any(key.startswith("RUST_LOG_") for key in __import__("os").environ),
-  "home_present": bool(__import__("os").environ.get("HOME")),
-  "path_present": bool(__import__("os").environ.get("PATH")),
-}}
-state.setdefault("calls", []).append(entry)
-STATE.write_text(json.dumps(state, sort_keys=True))
+def save(current):
+  STATE.write_text(json.dumps(current, sort_keys=True))
 
 def finish(code):
-  STATE.write_text(json.dumps(state, sort_keys=True))
+  save(state)
   sys.exit(code)
 
 def flag_value(flag):
@@ -701,9 +429,56 @@ def flag_value(flag):
     return None
   return args[index + 1]
 
-if "config" in args and "show" in args:
-  entry["kind"] = "config_show"
+if "onepassword" in args:
+  sub_index = args.index("onepassword") + 1
+  subcommand = args[sub_index] if sub_index < len(args) else None
+  kind = f"onepassword_{{subcommand}}" if subcommand in ("item-version", "update-fields") else "invalid"
+elif "config" in args and "show" in args:
+  kind = "config_show"
+elif "export" in args and "get" not in args:
+  kind = "export"
+else:
+  kind = "invalid"
+
+entry = {{
+  "argv": args,
+  "kind": kind,
+  "op_env_override": any(key.startswith("OP_") for key in os.environ),
+  "monosecret_env_override": any(key.startswith("MONOSECRET_") for key in os.environ),
+  "secretspec_env_override": any(key.startswith("SECRETSPEC_") for key in os.environ),
+  "rust_log_env": "RUST_LOG" in os.environ or any(key.startswith("RUST_LOG_") for key in os.environ),
+  "home_present": bool(os.environ.get("HOME")),
+  "path_present": bool(os.environ.get("PATH")),
+}}
+state.setdefault("calls", []).append(entry)
+save(state)
+
+def find_item(vault, item_id, destinations_only=False):
+  if not destinations_only:
+    source = state.get("source", {{}})
+    if source.get("id") == item_id and source.get("vault") == vault:
+      return source
+  for destination_id, destination in state.get("destinations", {{}}).items():
+    if destination_id == item_id and destination.get("vault") == vault:
+      return destination
+  return None
+
+def parse_pairs(rest, allowed):
+  parsed = {{}}
+  index = 0
+  while index < len(rest):
+    token = rest[index]
+    if token not in allowed or index + 1 >= len(rest):
+      finish(96)
+    parsed[token] = rest[index + 1]
+    index += 2
+  return parsed
+
+if kind == "config_show":
   provider = flag_value("--provider")
+  if flag_value("-f") is None or provider is None or "--json" not in args:
+    finish(96)
+  entry["provider"] = provider
   aliases = state.get("provider_aliases", {{}})
   payload = {{
     "provider": {{"value": provider, "source": "--provider"}},
@@ -713,50 +488,224 @@ if "config" in args and "show" in args:
     }},
     "errors": [] if provider in aliases else ["provider alias not found"],
   }}
+  save(state)
   print(json.dumps(payload))
-  finish(0)
+  sys.exit(0)
 
-if "export" not in args or "get" in args:
-  entry["kind"] = "invalid"
-  finish(98)
-entry["kind"] = "export"
+if kind == "export":
+  if flag_value("-f") is None or flag_value("--reason") is None:
+    finish(96)
+  if flag_value("--format") != "json":
+    finish(95)
+  provider = flag_value("--provider")
+  entry["provider"] = provider
+  include_values = []
+  index = 0
+  while index < len(args):
+    if args[index] == "--include":
+      if index + 1 >= len(args):
+        finish(94)
+      include_values.extend(
+        item.strip() for item in args[index + 1].split(",") if item.strip()
+      )
+      index += 2
+    else:
+      index += 1
+  if not include_values:
+    finish(93)
+  values = state.get("values", {{}})
+  if provider != state.get("expected_provider"):
+    stale = state.get("stale_values")
+    if stale:
+      output = {{name: stale[name] for name in include_values if name in stale}}
+      save(state)
+      sys.stdout.write(json.dumps(output))
+      sys.exit(0)
+    finish(2)
+  output = {{name: values[name] for name in include_values if name in values}}
+  sys.stdout.write(json.dumps(output))
+  if state.get("bump_source_version_on_export"):
+    state["source"]["version"] = int(state["source"]["version"]) + 1
+    state["bump_source_version_on_export"] = False
+  save(state)
+  sys.exit(0)
 
-if flag_value("-f") is None or flag_value("--reason") is None:
-  finish(96)
-if flag_value("--format") != "json":
-  finish(95)
-provider = flag_value("--provider")
-include_values = []
-index = 0
-while index < len(args):
-  if args[index] == "--include":
-    if index + 1 >= len(args):
-      finish(94)
-    include_values.extend(
-      item.strip() for item in args[index + 1].split(",") if item.strip()
-    )
-    index += 2
-  else:
-    index += 1
-if not include_values:
-  finish(93)
-values = state.get("values", {{}})
-if provider != state.get("expected_provider"):
-  stale = state.get("stale_values")
-  if stale:
-    output = {{name: stale[name] for name in include_values if name in stale}}
-    sys.stdout.write(json.dumps(output))
-    finish(0)
-  finish(2)
-output = {{name: values[name] for name in include_values if name in values}}
-sys.stdout.write(json.dumps(output))
-if state.get("bump_source_version_on_export"):
-  op_state = json.loads(OP_STATE.read_text())
-  op_state["source"]["version"] = int(op_state["source"]["version"]) + 1
-  OP_STATE.write_text(json.dumps(op_state, sort_keys=True))
-  state["bump_source_version_on_export"] = False
-  STATE.write_text(json.dumps(state, sort_keys=True))
-sys.exit(0)
+if kind == "onepassword_item-version":
+  if args[0] != "onepassword" or args[1] != "item-version":
+    finish(96)
+  parsed = parse_pairs(
+    args[2:], {{"--account", "--vault", "--item-id", "--reason"}}
+  )
+  account = parsed.get("--account")
+  vault = parsed.get("--vault")
+  item_id = parsed.get("--item-id")
+  reason = parsed.get("--reason")
+  entry["account"] = account
+  entry["vault"] = vault
+  entry["item_id"] = item_id
+  entry["reason"] = reason
+  save(state)
+  if state.get("unsupported_onepassword"):
+    sys.stderr.write("unknown onepassword command\\n")
+    sys.exit(2)
+  if not account or not vault or not item_id or not reason:
+    finish(96)
+  if account != state.get("expected_account"):
+    finish(3)
+  if reason != state.get("expected_reason"):
+    finish(4)
+  item = find_item(vault, item_id)
+  if item is None:
+    finish(5)
+  version = item.get("version")
+  if not isinstance(version, int) or isinstance(version, bool) or version < 0:
+    finish(6)
+  # Metadata-only read: print only the decimal version.
+  sys.stdout.write(str(version) + "\\n")
+  sys.exit(0)
+
+if kind == "onepassword_update-fields":
+  if args[0] != "onepassword" or args[1] != "update-fields":
+    finish(96)
+  parsed = parse_pairs(
+    args[2:],
+    {{"--account", "--vault", "--item-id", "--expected-version", "--reason"}},
+  )
+  account = parsed.get("--account")
+  vault = parsed.get("--vault")
+  item_id = parsed.get("--item-id")
+  expected_raw = parsed.get("--expected-version")
+  reason = parsed.get("--reason")
+  payload_text = sys.stdin.read()
+  entry["account"] = account
+  entry["vault"] = vault
+  entry["item_id"] = item_id
+  entry["expected_version"] = expected_raw
+  entry["reason"] = reason
+  entry["stdin"] = payload_text
+  save(state)
+  if state.get("unsupported_onepassword"):
+    sys.stderr.write("unknown onepassword command\\n")
+    sys.exit(2)
+  if not account or not vault or not item_id or not reason or expected_raw is None:
+    finish(96)
+  if account != state.get("expected_account"):
+    finish(3)
+  if reason != state.get("expected_reason"):
+    finish(4)
+  try:
+    expected_version = int(expected_raw)
+  except ValueError:
+    finish(96)
+  try:
+    field_values = json.loads(payload_text)
+  except Exception:
+    finish(95)
+  if (
+    not isinstance(field_values, dict)
+    or not field_values
+    or any(not isinstance(key, str) or not isinstance(value, str) for key, value in field_values.items())
+  ):
+    finish(95)
+  destination = find_item(vault, item_id, destinations_only=True)
+  if destination is None:
+    finish(5)
+  if str(destination.get("category", "")).replace(" ", "_").upper() != "SECURE_NOTE":
+    finish(7)
+  if destination.get("version") != expected_version:
+    finish(8)
+  fields = destination.get("fields")
+  if not isinstance(fields, list) or not fields:
+    finish(7)
+  labels = []
+  for field in fields:
+    if (
+      not isinstance(field, dict)
+      or not isinstance(field.get("label"), str)
+      or not isinstance(field.get("type"), str)
+    ):
+      finish(7)
+    labels.append(field["label"])
+  if len(labels) != len(set(labels)):
+    finish(7)
+  for label in field_values:
+    if labels.count(label) != 1:
+      finish(7)
+
+  fail_before = state.setdefault("update_fail_before_once", [])
+  if item_id in fail_before:
+    fail_before.remove(item_id)
+    save(state)
+    sys.stderr.write("synthetic update-fields failure before apply\\n")
+    sys.exit(1)
+  invalid_before = state.setdefault("update_invalid_before_once", [])
+  if item_id in invalid_before:
+    invalid_before.remove(item_id)
+    save(state)
+    sys.stdout.write("not-a-version\\n")
+    sys.exit(0)
+  fail_after = state.setdefault("update_fail_after_once", [])
+  flag_fail_after = item_id in fail_after
+  if flag_fail_after:
+    fail_after.remove(item_id)
+  invalid_after = state.setdefault("update_invalid_after_once", [])
+  flag_invalid_after = item_id in invalid_after
+  if flag_invalid_after:
+    invalid_after.remove(item_id)
+  wrong_version_after = state.setdefault("update_wrong_version_after_once", [])
+  flag_wrong_version_after = item_id in wrong_version_after
+  if flag_wrong_version_after:
+    wrong_version_after.remove(item_id)
+  kill_before = state.setdefault("kill_before_apply_once", [])
+  flag_kill_before = item_id in kill_before
+  if flag_kill_before:
+    kill_before.remove(item_id)
+  kill_after = state.setdefault("kill_after_apply_once", [])
+  flag_kill_after = item_id in kill_after
+  if flag_kill_after:
+    kill_after.remove(item_id)
+  if flag_kill_before:
+    save(state)
+    os.kill(os.getppid(), signal.SIGKILL)
+    sys.exit(0)
+
+  # Single edit: update only provided labels, set them CONCEALED, preserve the
+  # rest of the fields, sections, title, category, and item identity.
+  updated_fields = []
+  for field in fields:
+    label = field["label"]
+    if label in field_values:
+      updated = dict(field)
+      updated["type"] = "CONCEALED"
+      updated["value"] = field_values[label]
+      updated_fields.append(updated)
+    else:
+      updated_fields.append(field)
+  destination["fields"] = updated_fields
+  destination["version"] = expected_version + 1
+  new_version = destination["version"]
+  # Mock of Monosecret's internal read-back verification.
+  readback = {{field["label"]: field for field in destination["fields"]}}
+  for label, value in field_values.items():
+    if readback[label].get("type") != "CONCEALED" or readback[label].get("value") != value:
+      finish(9)
+  save(state)
+  if flag_kill_after:
+    os.kill(os.getppid(), signal.SIGKILL)
+    sys.exit(0)
+  if flag_fail_after:
+    sys.stderr.write("synthetic update-fields failure after apply\\n")
+    sys.exit(1)
+  if flag_invalid_after:
+    sys.stdout.write("not-a-version\\n")
+    sys.exit(0)
+  if flag_wrong_version_after:
+    sys.stdout.write(str(new_version + 1) + "\\n")
+    sys.exit(0)
+  sys.stdout.write(str(new_version) + "\\n")
+  sys.exit(0)
+
+finish(97)
 """
   write_executable(path, script)
 
@@ -775,6 +724,18 @@ state = json.loads(STATE.read_text())
 state.setdefault("calls", []).append(args)
 STATE.write_text(json.dumps(state, sort_keys=True))
 os.execv(REAL, [REAL, *args])
+"""
+  write_executable(path, script)
+
+
+def make_forbidden_op(path, sentinel_path):
+  script = f"""#!{sys.executable}
+from pathlib import Path
+import sys
+
+Path({str(sentinel_path)!r}).write_text("direct op invocation is forbidden\\n")
+sys.stderr.write("direct op invocation is forbidden\\n")
+sys.exit(99)
 """
   write_executable(path, script)
 
@@ -1117,24 +1078,43 @@ class RotationHarness:
     self.root = Path(test_case.temp_dir.name)
     self.bin_dir = self.root / "bin"
     self.bin_dir.mkdir()
-    self.op_state_path = self.root / "op-state.json"
-    self.monosecret_state_path = self.root / "monosecret-state.json"
+    self.state_path = self.root / "monosecret-state.json"
     self.openssl_state_path = self.root / "openssl-state.json"
-    self.op_bin = self.bin_dir / "op"
+    self.op_sentinel = self.root / "op-called.txt"
     self.monosecret_bin = self.bin_dir / "monosecret"
     self.openssl_bin = self.bin_dir / "openssl"
-    make_fake_op(self.op_bin, self.op_state_path)
-    make_fake_monosecret(self.monosecret_bin, self.monosecret_state_path, self.op_state_path)
+    make_fake_monosecret(self.monosecret_bin, self.state_path)
     make_fake_openssl(self.openssl_bin, self.openssl_state_path, OPENSSL)
+    make_forbidden_op(self.bin_dir / "op", self.op_sentinel)
 
-    self.op_config_dir = self.root / "op-config"
-    self.op_config_dir.mkdir()
     self.monosecret_file = self.root / "monosecret.toml"
     self.monosecret_file.write_text("# synthetic test placeholder\n")
     self.state_dir = self.root / "state"
+    self.account = "synthetic-desktop-account"
+    self.reason = "rotate synthetic Apple distribution assets"
 
     initial = fixtures.distributions[0]
-    self.op_state = {
+    initial_values = {
+      SECRET_NAMES["team_id"]: TEAM_ID,
+      SECRET_NAMES["certificate_p12"]: initial["p12_b64"],
+      SECRET_NAMES["certificate_password"]: initial["password"],
+      SECRET_NAMES["asc_issuer_id"]: "synthetic-issuer-id",
+      SECRET_NAMES["asc_key_id"]: "SYNTHETICKEYID",
+      SECRET_NAMES["asc_private_key"]: fixtures.asc_key_pem,
+    }
+    self.monosecret_state = {
+      "expected_account": self.account,
+      "expected_reason": self.reason,
+      "expected_provider": PROVIDER,
+      "provider_aliases": {
+        PROVIDER: "onepassword://Signing",
+        "synthetic-cached-provider": (
+          "fallback [onepassword://Signing], "
+          "cached in synthetic-cache for 24h"
+        ),
+        "synthetic-other-provider": "dotenv:.env.synthetic",
+      },
+      "unsupported_onepassword": False,
       "source": {
         "id": SOURCE_ITEM_ID,
         "vault": "Synthetic Source Vault",
@@ -1147,7 +1127,7 @@ class RotationHarness:
           "vault": "Synthetic Apps Vault",
           "title": "Synthetic Alpha ios-store",
           "category": "SECURE_NOTE",
-          "sections": [],
+          "sections": [{"id": "synthetic-section", "label": "Synthetic Section"}],
           "version": 1,
           "fields": [
             {"id": "notes", "label": "Notes", "type": "STRING", "value": "preserve-alpha-field"},
@@ -1201,44 +1181,20 @@ class RotationHarness:
           ],
         },
       },
-      "fail_edits_once": [],
-      "apply_then_fail_once": [],
-      "silent_success_once": [],
-      "kill_after_apply_once": [],
-      "kill_before_apply_once": [],
-      "arm_post_snapshot_failure_once": [],
-      "fail_snapshot_once": [],
-      "arm_post_list_failure_once": [],
-      "fail_list_once_vault": None,
-      "calls": [],
-      "forbidden_calls": [],
-    }
-    initial_values = {
-      SECRET_NAMES["team_id"]: TEAM_ID,
-      SECRET_NAMES["certificate_p12"]: initial["p12_b64"],
-      SECRET_NAMES["certificate_password"]: initial["password"],
-      SECRET_NAMES["asc_issuer_id"]: "synthetic-issuer-id",
-      SECRET_NAMES["asc_key_id"]: "SYNTHETICKEYID",
-      SECRET_NAMES["asc_private_key"]: fixtures.asc_key_pem,
-    }
-    self.monosecret_state = {
-      "expected_provider": PROVIDER,
-      "provider_aliases": {
-        PROVIDER: "onepassword://Signing",
-        "synthetic-cached-provider": (
-          "fallback [onepassword://Signing], "
-          "cached in synthetic-cache for 24h"
-        ),
-        "synthetic-other-provider": "dotenv:.env.synthetic",
-      },
       "values": dict(initial_values),
       "stale_values": dict(initial_values),
       "bump_source_version_on_export": False,
+      "update_fail_before_once": [],
+      "update_fail_after_once": [],
+      "update_invalid_before_once": [],
+      "update_invalid_after_once": [],
+      "update_wrong_version_after_once": [],
+      "kill_after_apply_once": [],
+      "kill_before_apply_once": [],
       "calls": [],
     }
     self.openssl_state = {"calls": []}
-    self.save_op_state()
-    self.save_monosecret_state()
+    self.save_state()
     self.save_openssl_state()
 
     self.asc = FakeASC(
@@ -1270,18 +1226,14 @@ class RotationHarness:
       "config_version": 1,
       "state_dir": str(self.state_dir),
       "binaries": {
-        "op": str(self.op_bin),
         "monosecret": str(self.monosecret_bin),
         "openssl": str(self.openssl_bin),
       },
-      "op": {
-        "account": "synthetic-desktop-account",
-        "config_dir": str(self.op_config_dir),
-      },
       "monosecret": {
         "file": str(self.monosecret_file),
+        "account": self.account,
         "provider": PROVIDER,
-        "reason": "rotate synthetic Apple distribution assets",
+        "reason": self.reason,
         "secrets": dict(SECRET_NAMES),
       },
       "source": {"vault": "Synthetic Source Vault", "item_id": SOURCE_ITEM_ID},
@@ -1318,25 +1270,25 @@ class RotationHarness:
     }
     self.config_path.write_text(json.dumps(self.config, indent=2))
 
-  def save_op_state(self):
-    self.op_state_path.write_text(json.dumps(self.op_state, sort_keys=True))
-
-  def save_monosecret_state(self):
-    self.monosecret_state_path.write_text(json.dumps(self.monosecret_state, sort_keys=True))
+  def save_state(self):
+    self.state_path.write_text(json.dumps(self.monosecret_state, sort_keys=True))
 
   def save_openssl_state(self):
     self.openssl_state_path.write_text(json.dumps(self.openssl_state, sort_keys=True))
 
-  def load_op_state(self):
-    return json.loads(self.op_state_path.read_text())
-
-  def load_monosecret_state(self):
-    return json.loads(self.monosecret_state_path.read_text())
+  def load_state(self):
+    return json.loads(self.state_path.read_text())
 
   def load_openssl_state(self):
     return json.loads(self.openssl_state_path.read_text())
 
-  def state(self):
+  def update_state(self, mutator):
+    state = self.load_state()
+    mutator(state)
+    self.state_path.write_text(json.dumps(state, sort_keys=True))
+    self.monosecret_state = state
+
+  def rotation_state(self):
     path = self.state_dir / "state.json"
     return json.loads(path.read_text()) if path.exists() else None
 
@@ -1363,45 +1315,33 @@ class RotationHarness:
         "SECRETSPEC_ANYTHING": "synthetic-ambient-secretspec-override",
         "RUST_LOG": "debug",
         "RUST_LOG_STYLE": "always",
+        "PATH": f"{self.bin_dir}:{env.get('PATH', '')}",
       }
     )
-    return subprocess.run(
+    result = subprocess.run(
       [sys.executable, str(TOOL_PATH), "--config", str(self.config_path), command],
       env=env,
       capture_output=True,
       text=True,
     )
-
-  def update_op_state(self, mutator):
-    state = self.load_op_state()
-    mutator(state)
-    self.op_state_path.write_text(json.dumps(state, sort_keys=True))
-    self.op_state = state
-
-  def update_monosecret_state(self, mutator):
-    state = self.load_monosecret_state()
-    mutator(state)
-    self.monosecret_state_path.write_text(json.dumps(state, sort_keys=True))
-    self.monosecret_state = state
+    if self.op_sentinel.exists():
+      raise AssertionError("direct op invocation is forbidden")
+    return result
 
   def set_source_distribution(self, index, version):
     distribution = self.fixtures.distributions[index]
 
-    def mutate_op(state):
+    def mutate(state):
       state["source"]["version"] = version
-
-    self.update_op_state(mutate_op)
-
-    def mutate_monosecret(state):
       state["values"][SECRET_NAMES["certificate_p12"]] = distribution["p12_b64"]
       state["values"][SECRET_NAMES["certificate_password"]] = distribution["password"]
 
-    self.update_monosecret_state(mutate_monosecret)
+    self.update_state(mutate)
     self.asc.add_certificate(f"asc-cert-{index + 1}", distribution["der"])
     return distribution
 
   def destination_entry(self, item_id):
-    return self.load_op_state()["destinations"][item_id]
+    return self.load_state()["destinations"][item_id]
 
   def destination_fields(self, item_id):
     return {
@@ -1415,34 +1355,23 @@ class RotationHarness:
       for field in self.destination_entry(item_id)["fields"]
     }
 
-  def op_calls(self):
-    return self.load_op_state()["calls"]
-
-  def actual_edit_calls(self):
-    return [
-      call
-      for call in self.op_calls()
-      if call.get("action") == "edit" and not call.get("dry_run")
-    ]
-
-  def snapshot_calls(self):
-    return [
-      call
-      for call in self.op_calls()
-      if call.get("action") == "edit" and call.get("dry_run")
-    ]
-
-  def list_calls(self):
-    return [call for call in self.op_calls() if call.get("action") == "list"]
-
   def monosecret_calls(self):
-    return self.load_monosecret_state()["calls"]
+    return self.load_state()["calls"]
 
-  def monosecret_export_calls(self):
-    return [call for call in self.monosecret_calls() if call.get("kind") == "export"]
+  def calls_of_kind(self, kind):
+    return [call for call in self.monosecret_calls() if call.get("kind") == kind]
 
-  def monosecret_config_calls(self):
-    return [call for call in self.monosecret_calls() if call.get("kind") == "config_show"]
+  def export_calls(self):
+    return self.calls_of_kind("export")
+
+  def config_calls(self):
+    return self.calls_of_kind("config_show")
+
+  def item_version_calls(self):
+    return self.calls_of_kind("onepassword_item-version")
+
+  def update_fields_calls(self):
+    return self.calls_of_kind("onepassword_update-fields")
 
   def incomplete_archives(self):
     if not self.state_dir.exists():
@@ -1451,33 +1380,25 @@ class RotationHarness:
 
   def counts(self):
     return {
-      "op_calls": len(self.op_calls()),
-      "list": len(self.list_calls()),
-      "snapshots": len(self.snapshot_calls()),
-      "actual_edits": len(self.actual_edit_calls()),
       "monosecret": len(self.monosecret_calls()),
+      "config_show": len(self.config_calls()),
+      "exports": len(self.export_calls()),
+      "item_versions": len(self.item_version_calls()),
+      "updates": len(self.update_fields_calls()),
       "asc_requests": len(self.asc.requests),
       "asc_profiles": len(self.asc.profiles),
     }
 
-  def assert_no_secret_leaks_anywhere(self, results, extra_values=(), extra_paths=()):
-    self.assert_no_secret_leaks(results, extra_values=extra_values)
-    secret_values = [
-      self.load_monosecret_state()["values"][SECRET_NAMES["certificate_p12"]],
-      self.load_monosecret_state()["values"][SECRET_NAMES["certificate_password"]],
-      self.load_monosecret_state()["values"][SECRET_NAMES["asc_private_key"]],
-      *extra_values,
-    ]
-    for path in extra_paths:
-      text = Path(path).read_text()
-      for secret_value in secret_values:
-        self.test_case.assertNotIn(secret_value, text, f"secret leaked in {path}")
+  def assert_no_direct_op(self):
+    self.test_case.assertFalse(
+      self.op_sentinel.exists(), "direct op invocation is forbidden"
+    )
 
   def assert_no_secret_leaks(self, results, extra_values=()):
     secret_values = [
-      self.load_monosecret_state()["values"][SECRET_NAMES["certificate_p12"]],
-      self.load_monosecret_state()["values"][SECRET_NAMES["certificate_password"]],
-      self.load_monosecret_state()["values"][SECRET_NAMES["asc_private_key"]],
+      self.load_state()["values"][SECRET_NAMES["certificate_p12"]],
+      self.load_state()["values"][SECRET_NAMES["certificate_password"]],
+      self.load_state()["values"][SECRET_NAMES["asc_private_key"]],
       *extra_values,
     ]
     state_path = self.state_dir / "state.json"
@@ -1490,10 +1411,6 @@ class RotationHarness:
     for label, text in surfaces:
       for secret_value in secret_values:
         self.test_case.assertNotIn(secret_value, text, f"secret leaked in {label}")
-    for call in self.op_calls():
-      argv_text = " ".join(call["argv"])
-      for secret_value in secret_values:
-        self.test_case.assertNotIn(secret_value, argv_text, "secret leaked in op argv")
     for call in self.monosecret_calls():
       argv_text = " ".join(call["argv"])
       for secret_value in secret_values:
@@ -1502,22 +1419,20 @@ class RotationHarness:
       argv_text = " ".join(call)
       for secret_value in secret_values:
         self.test_case.assertNotIn(secret_value, argv_text, "secret leaked in openssl argv")
+    self.assert_no_direct_op()
 
-  def assert_op_contract(self):
-    state = self.load_op_state()
-    self.test_case.assertEqual(state["forbidden_calls"], [])
-    for call in state["calls"]:
-      self.test_case.assertTrue(call["cache_disabled"])
-      self.test_case.assertIn("--cache=false", call["argv"][: call["argv"].index("item")])
-      self.test_case.assertEqual(call["argv"][:3], ["--cache=false", "--account", "synthetic-desktop-account"])
-      self.test_case.assertIn("--config", call["argv"][: call["argv"].index("item")])
-      self.test_case.assertFalse(call["any_op_env"])
-      self.test_case.assertFalse(call["monosecret_env_override"])
-      self.test_case.assertFalse(call["secretspec_env_override"])
-      self.test_case.assertFalse(call["rust_log_env"])
-      self.test_case.assertTrue(call["home_present"])
-      self.test_case.assertTrue(call["path_present"])
-      self.test_case.assertIn(call["action"], ("list", "edit"))
+  def assert_no_secret_leaks_anywhere(self, results, extra_values=(), extra_paths=()):
+    self.assert_no_secret_leaks(results, extra_values=extra_values)
+    secret_values = [
+      self.load_state()["values"][SECRET_NAMES["certificate_p12"]],
+      self.load_state()["values"][SECRET_NAMES["certificate_password"]],
+      self.load_state()["values"][SECRET_NAMES["asc_private_key"]],
+      *extra_values,
+    ]
+    for path in extra_paths:
+      text = Path(path).read_text()
+      for secret_value in secret_values:
+        self.test_case.assertNotIn(secret_value, text, f"secret leaked in {path}")
 
   def assert_monosecret_env(self, call):
     for flag in (
@@ -1533,42 +1448,82 @@ class RotationHarness:
   def assert_monosecret_provider_check(self, call):
     argv = call["argv"]
     self.test_case.assertEqual(call.get("kind"), "config_show")
-    self.test_case.assertIn("config", argv)
-    self.test_case.assertIn("show", argv)
-    self.test_case.assertIn("--json", argv)
-    self.test_case.assertIn("--provider", argv)
-    self.test_case.assertEqual(argv[argv.index("--provider") + 1], PROVIDER)
-    self.test_case.assertEqual(argv[:2], ["-f", str(self.monosecret_file)])
+    self.test_case.assertEqual(
+      argv,
+      [
+        "-f",
+        str(self.monosecret_file),
+        "config",
+        "show",
+        "--provider",
+        PROVIDER,
+        "--json",
+      ],
+    )
     self.assert_monosecret_env(call)
 
   def assert_monosecret_export(self, call, expected_count=6):
     argv = call["argv"]
     self.test_case.assertEqual(call.get("kind"), "export")
-    self.test_case.assertIn("export", argv)
+    self.test_case.assertEqual(
+      argv[:5],
+      [
+        "-f",
+        str(self.monosecret_file),
+        "--reason",
+        self.reason,
+        "export",
+      ],
+    )
     self.test_case.assertNotIn("get", argv)
-    self.test_case.assertIn("-f", argv)
-    self.test_case.assertIn("--reason", argv)
-    self.test_case.assertIn("--provider", argv)
-    provider = argv[argv.index("--provider") + 1]
-    self.test_case.assertEqual(provider, PROVIDER)
-    self.test_case.assertIn("--format", argv)
+    self.test_case.assertEqual(
+      argv[argv.index("--provider") + 1], PROVIDER
+    )
     self.test_case.assertEqual(argv[argv.index("--format") + 1], "json")
-    self.test_case.assertIn("--include", argv)
     include = argv[argv.index("--include") + 1].split(",")
     self.test_case.assertEqual(set(include), set(SECRET_NAMES.values()))
     self.test_case.assertEqual(len(include), expected_count)
-    self.test_case.assertEqual(call["argv"][:3], ["-f", str(self.monosecret_file), "--reason"])
     self.assert_monosecret_env(call)
 
   def assert_monosecret_batch(self, expected_exports):
-    exports = self.monosecret_export_calls()
+    exports = self.export_calls()
     self.test_case.assertEqual(len(exports), expected_exports)
-    configs = self.monosecret_config_calls()
+    configs = self.config_calls()
     self.test_case.assertEqual(len(configs), expected_exports)
     for call in exports:
       self.assert_monosecret_export(call)
     for call in configs:
       self.assert_monosecret_provider_check(call)
+
+  def assert_item_version_call(self, call):
+    argv = call["argv"]
+    self.test_case.assertEqual(call.get("kind"), "onepassword_item-version")
+    self.test_case.assertEqual(
+      argv[:4],
+      ["onepassword", "item-version", "--account", self.account],
+    )
+    self.test_case.assertEqual(argv[argv.index("--vault") + 1], call["vault"])
+    self.test_case.assertEqual(argv[argv.index("--item-id") + 1], call["item_id"])
+    self.test_case.assertEqual(argv[argv.index("--reason") + 1], self.reason)
+    self.test_case.assertEqual(len(argv), 10)
+    self.assert_monosecret_env(call)
+
+  def assert_update_fields_call(self, call):
+    argv = call["argv"]
+    self.test_case.assertEqual(call.get("kind"), "onepassword_update-fields")
+    self.test_case.assertEqual(
+      argv[:4],
+      ["onepassword", "update-fields", "--account", self.account],
+    )
+    self.test_case.assertEqual(argv[argv.index("--vault") + 1], call["vault"])
+    self.test_case.assertEqual(argv[argv.index("--item-id") + 1], call["item_id"])
+    self.test_case.assertEqual(
+      argv[argv.index("--expected-version") + 1], call["expected_version"]
+    )
+    self.test_case.assertEqual(argv[argv.index("--reason") + 1], self.reason)
+    self.test_case.assertNotIn("=", " ".join(argv))
+    self.test_case.assertIsInstance(json.loads(call["stdin"]), dict)
+    self.assert_monosecret_env(call)
 
   def assert_no_cert_mutations(self):
     for request in self.asc.requests:
@@ -1598,6 +1553,11 @@ class RotationHarness:
     self.test_case.assertEqual(entries["Notes"]["value"], value)
     self.test_case.assertEqual(entries["Notes"]["type"], "STRING")
 
+  def assert_notes_correctly_preserved(self):
+    self.assert_notes(ALPHA_ITEM_ID, "preserve-alpha-field")
+    self.assert_notes(BETA_ITEM_ID, "preserve-beta-field")
+    self.assert_notes(GAMMA_ITEM_ID, "preserve-gamma-field")
+
 
 class AppleDistributionRotationTests(unittest.TestCase):
   @classmethod
@@ -1619,12 +1579,13 @@ class AppleDistributionRotationTests(unittest.TestCase):
     harness = self.harness
     first = self.fixtures.distributions[0]
     second = self.fixtures.distributions[1]
-
     result = harness.run_tool("rotate")
     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
     self.assertIn("rotation complete: 3/3 apps updated; source_version=1", result.stdout)
-    harness.assert_op_contract()
+    harness.assert_no_direct_op()
     harness.assert_monosecret_batch(1)
+    for call in harness.item_version_calls():
+      harness.assert_item_version_call(call)
     self.assertEqual(len(harness.asc.profiles), 3)
     self.assertEqual(harness.asc.auth_failures, [])
     self.assertEqual(
@@ -1646,39 +1607,33 @@ class AppleDistributionRotationTests(unittest.TestCase):
       harness.assert_target_fields(item_id, labels, first, profiles_by_bundle[bundle_id]["cms"])
       harness.assert_notes(item_id, note)
       self.assertEqual(harness.destination_entry(item_id)["version"], 2)
-
-    self.assertEqual(len(harness.snapshot_calls()), 6)
-    for call in harness.snapshot_calls():
-      self.assertEqual(call["stdin"], "{}")
-      self.assertTrue(call["dry_run"])
     self.assertEqual(
-      [call["item_id"] for call in harness.snapshot_calls()],
-      [
-        ALPHA_ITEM_ID,
-        ALPHA_ITEM_ID,
-        BETA_ITEM_ID,
-        BETA_ITEM_ID,
-        GAMMA_ITEM_ID,
-        GAMMA_ITEM_ID,
-      ],
+      harness.destination_entry(ALPHA_ITEM_ID)["sections"],
+      [{"id": "synthetic-section", "label": "Synthetic Section"}],
     )
-    self.assertEqual(len(harness.actual_edit_calls()), 3)
-    for call in harness.actual_edit_calls():
-      template = json.loads(call["stdin"])
-      labels = [field["label"] for field in template["fields"]]
-      self.assertIn("Notes", labels)
-      self.assertEqual(len(template["fields"]), 5)
-      self.assertEqual(
-        {field["type"] for field in template["fields"] if field["label"] != "Notes"},
-        {"CONCEALED"},
-      )
-
-    state = harness.state()
+    updates = harness.update_fields_calls()
+    self.assertEqual(len(updates), 3)
+    label_map = {
+      ALPHA_ITEM_ID: ALPHA_LABELS,
+      BETA_ITEM_ID: BETA_LABELS,
+      GAMMA_ITEM_ID: GAMMA_LABELS,
+    }
+    for call in updates:
+      harness.assert_update_fields_call(call)
+      payload = json.loads(call["stdin"])
+      self.assertEqual(set(payload), set(label_map[call["item_id"]].values()))
+    alpha_update = next(call for call in updates if call["item_id"] == ALPHA_ITEM_ID)
+    self.assertEqual(json.loads(alpha_update["stdin"]), {
+      ALPHA_LABELS["team_id"]: TEAM_ID,
+      ALPHA_LABELS["certificate_p12"]: first["p12_b64"],
+      ALPHA_LABELS["certificate_password"]: first["password"],
+      ALPHA_LABELS["profile"]: base64.b64encode(profiles_by_bundle[ALPHA_BUNDLE]["cms"]).decode("ascii"),
+    })
+    state = harness.rotation_state()
     self.assertEqual(state["status"], "complete")
     self.assertEqual(state["source"]["version"], 1)
     self.assertEqual(state["source"]["certificate_sha256"], first["sha256"])
     self.assertEqual(state["pre_write_versions"], {"alpha": 1, "beta": 1, "gamma": 1})
-    self.assertEqual(set(state["apps"]), {"alpha", "beta", "gamma"})
     for app_name in ("alpha", "beta", "gamma"):
       entry = state["apps"][app_name]
       self.assertEqual(entry["status"], "complete")
@@ -1692,21 +1647,20 @@ class AppleDistributionRotationTests(unittest.TestCase):
     harness.assert_no_secret_leaks([result])
 
     counts_before = harness.counts()
-    noop = harness.run_tool("tick")
-    self.assertEqual(noop.returncode, 0, noop.stdout + noop.stderr)
-    self.assertIn("noop: source_version=1 already applied", noop.stdout)
+    tick = harness.run_tool("tick")
+    self.assertEqual(tick.returncode, 0, tick.stdout + tick.stderr)
+    self.assertIn("noop: source_version=1 already applied", tick.stdout)
     counts_after = harness.counts()
-    for key in ("snapshots", "actual_edits", "monosecret", "asc_requests", "asc_profiles"):
+    for key in ("config_show", "exports", "updates", "asc_requests", "asc_profiles"):
       self.assertEqual(counts_after[key], counts_before[key], key)
-    self.assertEqual(counts_after["list"], counts_before["list"] + 1)
-    harness.assert_op_contract()
-    harness.assert_no_secret_leaks([result, noop])
+    self.assertEqual(counts_after["item_versions"], counts_before["item_versions"] + 1)
+    self.assertEqual(harness.rotation_state(), state)
+    harness.assert_no_secret_leaks([result, tick])
 
     harness.set_source_distribution(1, 2)
     renewal = harness.run_tool("tick")
     self.assertEqual(renewal.returncode, 0, renewal.stdout + renewal.stderr)
     self.assertIn("rotation complete: 3/3 apps updated; source_version=2", renewal.stdout)
-    harness.assert_op_contract()
     harness.assert_monosecret_batch(2)
     self.assertEqual(len(harness.asc.profiles), 6)
     new_profiles = harness.asc.profiles[3:]
@@ -1729,22 +1683,22 @@ class AppleDistributionRotationTests(unittest.TestCase):
       harness.assert_target_fields(item_id, labels, second, profiles_by_bundle[bundle_id]["cms"])
       harness.assert_notes(item_id, note)
       self.assertEqual(harness.destination_entry(item_id)["version"], 3)
-    state = harness.state()
+    state = harness.rotation_state()
     self.assertEqual(state["status"], "complete")
     self.assertEqual(state["source"]["version"], 2)
     self.assertEqual(state["source"]["certificate_sha256"], second["sha256"])
     self.assertEqual(state["pre_write_versions"], {"alpha": 2, "beta": 2, "gamma": 2})
     self.assertNotIn(first["p12_b64"], (harness.state_dir / "state.json").read_text())
     harness.assert_no_cert_mutations()
-    harness.assert_no_secret_leaks([result, noop, renewal])
+    harness.assert_no_secret_leaks([result, tick, renewal])
 
     noop_two = harness.run_tool("tick")
     self.assertEqual(noop_two.returncode, 0, noop_two.stdout + noop_two.stderr)
     self.assertIn("noop: source_version=2 already applied", noop_two.stdout)
     self.assertEqual(len(harness.asc.profiles), 6)
-    harness.assert_no_secret_leaks([result, noop, renewal, noop_two])
+    harness.assert_no_secret_leaks([result, tick, renewal, noop_two])
 
-  def test_partial_write_failure_stops_and_recovery(self):
+  def test_partial_update_failure_stops_and_recovery(self):
     harness = self.harness
     first = self.fixtures.distributions[0]
     second = self.fixtures.distributions[1]
@@ -1756,27 +1710,32 @@ class AppleDistributionRotationTests(unittest.TestCase):
     self.assertEqual(len(harness.asc.profiles), 3)
 
     harness.set_source_distribution(1, 2)
-    harness.update_op_state(lambda state: state.update({"fail_edits_once": [BETA_ITEM_ID]}))
-
+    harness.update_state(lambda state: state.update({"update_fail_before_once": [BETA_ITEM_ID]}))
     partial = harness.run_tool("tick")
     self.assertEqual(partial.returncode, 1, partial.stdout + partial.stderr)
     self.assertIn("partial: 1/3 apps updated; source_version=2", partial.stdout)
     self.assertIn("alpha: complete", partial.stdout)
-    self.assertIn("beta: failed (op_write_failed)", partial.stdout)
+    self.assertIn("beta: failed (monosecret_update_failed)", partial.stdout)
     self.assertIn("gamma: pending", partial.stdout)
-    state = harness.state()
+    state = harness.rotation_state()
     self.assertEqual(state["status"], "partial")
+    self.assertEqual(state["last_error"], "monosecret_update_failed")
     self.assertEqual(state["source"]["version"], 2)
     self.assertEqual(state["source"]["certificate_sha256"], second["sha256"])
     self.assertEqual(state["pre_write_versions"], {"alpha": 2, "beta": 2, "gamma": 2})
     self.assertEqual(state["apps"]["alpha"]["status"], "complete")
-    self.assertEqual(state["apps"]["beta"]["status"], "failed")
-    self.assertEqual(state["apps"]["beta"]["error"], "op_write_failed")
-    self.assertEqual(state["apps"]["beta"]["pre_write_version"], 2)
+    beta_entry = state["apps"]["beta"]
+    self.assertEqual(beta_entry["status"], "failed")
+    self.assertEqual(beta_entry["error"], "monosecret_update_failed")
+    self.assertTrue(beta_entry["write_uncertain"])
+    self.assertEqual(beta_entry["write_uncertain_reason"], "monosecret_update_failed")
+    self.assertIsNone(beta_entry["write_uncertain_observed_version"])
+    self.assertEqual(beta_entry["pre_write_version"], 2)
+    self.assertEqual(beta_entry["last_attempt_pre_write_version"], 2)
+    beta_orphan_id = beta_entry["profile_id"]
+    self.assertEqual(beta_entry["created_profile_ids"], [beta_orphan_id])
     self.assertEqual(state["apps"]["gamma"]["status"], "pending")
     self.assertNotIn("profile_id", state["apps"]["gamma"])
-    beta_orphan_id = state["apps"]["beta"]["profile_id"]
-    self.assertEqual(state["apps"]["beta"]["created_profile_ids"], [beta_orphan_id])
     alpha_v2 = harness.destination_fields(ALPHA_ITEM_ID)
     self.assertEqual(alpha_v2[ALPHA_LABELS["certificate_p12"]], second["p12_b64"])
     self.assertEqual(harness.destination_fields(BETA_ITEM_ID), beta_v1)
@@ -1787,17 +1746,15 @@ class AppleDistributionRotationTests(unittest.TestCase):
     self.assertEqual(len(harness.asc.profiles), 5)
     self.assertEqual(harness.asc.auth_failures, [])
     self.assertEqual(
-      [call["item_id"] for call in harness.actual_edit_calls()[-2:]],
+      [call["item_id"] for call in harness.update_fields_calls()[-2:]],
       [ALPHA_ITEM_ID, BETA_ITEM_ID],
     )
-    harness.assert_op_contract()
     harness.assert_no_secret_leaks([first_run, partial])
 
     counts = harness.counts()
     no_retry = harness.run_tool("tick")
     self.assertEqual(no_retry.returncode, 1, no_retry.stdout + no_retry.stderr)
-    self.assertIn("partial: 1/3 apps updated; source_version=2", no_retry.stdout)
-    self.assertIn("beta: failed (op_write_failed)", no_retry.stdout)
+    self.assertIn("beta: failed (monosecret_update_failed)", no_retry.stdout)
     self.assertIn("gamma: pending", no_retry.stdout)
     self.assertEqual(harness.counts(), counts)
     harness.assert_no_secret_leaks([first_run, partial, no_retry])
@@ -1805,14 +1762,16 @@ class AppleDistributionRotationTests(unittest.TestCase):
     recovery = harness.run_tool("recover")
     self.assertEqual(recovery.returncode, 0, recovery.stdout + recovery.stderr)
     self.assertIn("rotation complete: 3/3 apps updated; source_version=2", recovery.stdout)
-    state = harness.state()
+    state = harness.rotation_state()
     self.assertEqual(state["status"], "complete")
-    self.assertEqual(state["source"]["version"], 2)
     self.assertEqual(state["pre_write_versions"], {"alpha": 2, "beta": 2, "gamma": 2})
     self.assertEqual(state["apps"]["alpha"]["created_profile_ids"], [state["apps"]["alpha"]["profile_id"]])
-    self.assertEqual(len(state["apps"]["beta"]["created_profile_ids"]), 2)
-    self.assertEqual(state["apps"]["beta"]["created_profile_ids"][0], beta_orphan_id)
-    self.assertNotEqual(state["apps"]["beta"]["profile_id"], beta_orphan_id)
+    beta_entry = state["apps"]["beta"]
+    self.assertNotIn("write_uncertain", beta_entry)
+    self.assertNotIn("error", beta_entry)
+    self.assertEqual(len(beta_entry["created_profile_ids"]), 2)
+    self.assertEqual(beta_entry["created_profile_ids"][0], beta_orphan_id)
+    self.assertNotEqual(beta_entry["profile_id"], beta_orphan_id)
     self.assertEqual(len(state["apps"]["gamma"]["created_profile_ids"]), 1)
     self.assertEqual(len(harness.asc.profiles), 7)
     recovery_profiles = harness.asc.profiles[counts["asc_profiles"] :]
@@ -1823,8 +1782,7 @@ class AppleDistributionRotationTests(unittest.TestCase):
     self.assertTrue(
       all(profile["certificate_resource_ids"] == ["asc-cert-2"] for profile in recovery_profiles)
     )
-    alpha_after = harness.destination_fields(ALPHA_ITEM_ID)
-    self.assertEqual(alpha_after, alpha_v2)
+    self.assertEqual(harness.destination_fields(ALPHA_ITEM_ID), alpha_v2)
     beta_final = harness.destination_fields(BETA_ITEM_ID)
     gamma_final = harness.destination_fields(GAMMA_ITEM_ID)
     self.assertEqual(beta_final[BETA_LABELS["certificate_p12"]], second["p12_b64"])
@@ -1835,14 +1793,12 @@ class AppleDistributionRotationTests(unittest.TestCase):
     self.assertEqual(
       base64.b64decode(gamma_final[GAMMA_LABELS["profile"]]), recovery_profiles[1]["cms"]
     )
-    harness.assert_notes(ALPHA_ITEM_ID, "preserve-alpha-field")
-    harness.assert_notes(BETA_ITEM_ID, "preserve-beta-field")
-    harness.assert_notes(GAMMA_ITEM_ID, "preserve-gamma-field")
+    harness.assert_notes_correctly_preserved()
     self.assertEqual(harness.destination_entry(ALPHA_ITEM_ID)["version"], 3)
     self.assertEqual(harness.destination_entry(BETA_ITEM_ID)["version"], 3)
     self.assertEqual(harness.destination_entry(GAMMA_ITEM_ID)["version"], 3)
     self.assertEqual(
-      [call["item_id"] for call in harness.actual_edit_calls()[counts["actual_edits"] :]],
+      [call["item_id"] for call in harness.update_fields_calls()[counts["updates"] :]],
       [BETA_ITEM_ID, GAMMA_ITEM_ID],
     )
     self.assertNotEqual(
@@ -1850,6 +1806,7 @@ class AppleDistributionRotationTests(unittest.TestCase):
     )
     self.assertEqual(first["p12_b64"], alpha_v1[ALPHA_LABELS["certificate_p12"]])
     harness.assert_no_secret_leaks([first_run, partial, no_retry, recovery])
+    harness.assert_monosecret_batch(3)
 
     final_noop = harness.run_tool("tick")
     self.assertEqual(final_noop.returncode, 0, final_noop.stdout + final_noop.stderr)
@@ -1867,28 +1824,24 @@ class AppleDistributionRotationTests(unittest.TestCase):
     self.assertIn("alpha: complete", result.stdout)
     self.assertIn("beta: failed (asc_http_500)", result.stdout)
     self.assertIn("gamma: pending", result.stdout)
-    state = harness.state()
+    state = harness.rotation_state()
     self.assertEqual(state["status"], "partial")
     self.assertEqual(state["pre_write_versions"], {"alpha": 1, "beta": 1, "gamma": 1})
     self.assertEqual(state["apps"]["alpha"]["status"], "complete")
     self.assertEqual(state["apps"]["beta"]["status"], "failed")
     self.assertEqual(state["apps"]["beta"]["error"], "asc_http_500")
+    self.assertNotIn("last_attempt_pre_write_version", state["apps"]["beta"])
     self.assertEqual(state["apps"]["gamma"]["status"], "pending")
     self.assertEqual(len(harness.asc.profiles), 1)
     self.assertEqual(harness.asc.profiles[0]["bundle_id"], ALPHA_BUNDLE)
     self.assertEqual(
-      [call["item_id"] for call in harness.actual_edit_calls()], [ALPHA_ITEM_ID]
-    )
-    self.assertEqual(
-      [call["item_id"] for call in harness.snapshot_calls()],
-      [ALPHA_ITEM_ID, ALPHA_ITEM_ID, BETA_ITEM_ID],
+      [call["item_id"] for call in harness.update_fields_calls()], [ALPHA_ITEM_ID]
     )
     harness.assert_target_fields(ALPHA_ITEM_ID, ALPHA_LABELS, first, harness.asc.profiles[0]["cms"])
     self.assertEqual(harness.destination_fields(BETA_ITEM_ID)[BETA_LABELS["certificate_p12"]], "old-beta-value")
     self.assertEqual(harness.destination_fields(GAMMA_ITEM_ID)[GAMMA_LABELS["certificate_p12"]], "old-gamma-value")
     self.assertEqual(harness.destination_entry(BETA_ITEM_ID)["version"], 1)
     self.assertEqual(harness.destination_entry(GAMMA_ITEM_ID)["version"], 1)
-    self.assertEqual(harness.actual_edit_calls()[0]["item_id"], ALPHA_ITEM_ID)
     harness.assert_no_secret_leaks([result])
 
     counts = harness.counts()
@@ -1900,34 +1853,28 @@ class AppleDistributionRotationTests(unittest.TestCase):
     recovery = harness.run_tool("recover")
     self.assertEqual(recovery.returncode, 0, recovery.stdout + recovery.stderr)
     self.assertIn("rotation complete: 3/3 apps updated; source_version=1", recovery.stdout)
-    state = harness.state()
+    state = harness.rotation_state()
     self.assertEqual(state["status"], "complete")
     self.assertEqual(state["pre_write_versions"], {"alpha": 1, "beta": 1, "gamma": 1})
     self.assertEqual(len(harness.asc.profiles), 3)
     self.assertEqual(
-      [call["item_id"] for call in harness.actual_edit_calls()[counts["actual_edits"] :]],
+      [call["item_id"] for call in harness.update_fields_calls()[counts["updates"] :]],
       [BETA_ITEM_ID, GAMMA_ITEM_ID],
     )
-    self.assertEqual(len(state["apps"]["alpha"]["created_profile_ids"]), 1)
-    self.assertEqual(len(state["apps"]["beta"]["created_profile_ids"]), 1)
-    self.assertEqual(len(state["apps"]["gamma"]["created_profile_ids"]), 1)
-    self.assert_notes_correctly_preserved(harness)
+    for app_name in ("alpha", "beta", "gamma"):
+      self.assertEqual(len(state["apps"][app_name]["created_profile_ids"]), 1)
+    harness.assert_notes_correctly_preserved()
     harness.assert_no_secret_leaks([result, no_retry, recovery])
-
-  def assert_notes_correctly_preserved(self, harness):
-    harness.assert_notes(ALPHA_ITEM_ID, "preserve-alpha-field")
-    harness.assert_notes(BETA_ITEM_ID, "preserve-beta-field")
-    harness.assert_notes(GAMMA_ITEM_ID, "preserve-gamma-field")
 
   def test_interrupted_after_apply_requires_reconciliation_and_archives_on_rotate(self):
     harness = self.harness
     first = self.fixtures.distributions[0]
-    harness.update_op_state(
+    harness.update_state(
       lambda state: state.update({"kill_after_apply_once": [ALPHA_ITEM_ID]})
     )
     killed = harness.run_tool("rotate")
     self.assertNotEqual(killed.returncode, 0)
-    state = harness.state()
+    state = harness.rotation_state()
     self.assertEqual(state["status"], "in_progress")
     self.assertEqual(state["source"]["version"], 1)
     self.assertEqual(state["pre_write_versions"], {"alpha": 1, "beta": 1, "gamma": 1})
@@ -1964,15 +1911,13 @@ class AppleDistributionRotationTests(unittest.TestCase):
     self.assertIn("reason: recovery_reconciliation_required", recover.stdout)
     self.assertIn("alpha: writing", recover.stdout)
     self.assertIn("reconciliation required", recover.stdout)
-    after_recover_counts = harness.counts()
-    self.assertEqual(after_recover_counts["list"], counts["list"] + 2)
-    for key in ("op_calls", "snapshots", "actual_edits", "monosecret", "asc_requests", "asc_profiles"):
-      if key == "op_calls":
-        self.assertEqual(after_recover_counts[key], counts[key] + 2)
-      else:
-        self.assertEqual(after_recover_counts[key], counts[key], key)
+    after_recover = harness.counts()
+    self.assertEqual(after_recover["item_versions"], counts["item_versions"] + 2)
+    self.assertEqual(after_recover["monosecret"], counts["monosecret"] + 2)
+    for key in ("config_show", "exports", "updates", "asc_requests", "asc_profiles"):
+      self.assertEqual(after_recover[key], counts[key], key)
     self.assertEqual(len(harness.asc.profiles), 1)
-    state = harness.state()
+    state = harness.rotation_state()
     self.assertEqual(state["status"], "partial")
     self.assertEqual(state["last_error"], "recovery_reconciliation_required")
     self.assertEqual(state["pre_write_versions"], {"alpha": 1, "beta": 1, "gamma": 1})
@@ -1982,6 +1927,8 @@ class AppleDistributionRotationTests(unittest.TestCase):
     self.assertEqual(alpha_entry["created_profile_ids"], [alpha_profile_id])
     self.assertEqual(alpha_entry["pre_write_version"], 1)
     self.assertEqual(alpha_entry["last_attempt_pre_write_version"], 1)
+    self.assertTrue(alpha_entry["write_uncertain"])
+    self.assertEqual(alpha_entry["write_uncertain_observed_version"], 2)
     self.assertEqual(alpha_entry["recovery_observed_version"], 2)
     self.assertEqual(alpha_entry["recovery_error"], "recovery_reconciliation_required")
     self.assertEqual(state["apps"]["beta"]["status"], "pending")
@@ -1993,15 +1940,15 @@ class AppleDistributionRotationTests(unittest.TestCase):
     self.assertEqual(repeated.returncode, 1, repeated.stdout + repeated.stderr)
     self.assertIn("reason: recovery_reconciliation_required", repeated.stdout)
     self.assertEqual(len(harness.asc.profiles), 1)
-    self.assertEqual(len(harness.actual_edit_calls()), 1)
-    self.assertEqual(len(harness.monosecret_calls()), 2)
+    self.assertEqual(len(harness.update_fields_calls()), 1)
+    self.assertEqual(len(harness.export_calls()), 1)
     self.assertEqual(harness.incomplete_archives(), [])
-    state = harness.state()
+    state = harness.rotation_state()
     self.assertEqual(state["apps"]["alpha"]["created_profile_ids"], [alpha_profile_id])
     self.assertEqual(state["apps"]["alpha"]["recovery_observed_version"], 2)
     harness.assert_no_secret_leaks_anywhere([killed, tick, recover, repeated])
 
-    archived_state = harness.state()
+    archived_state = harness.rotation_state()
     explicit = harness.run_tool("rotate")
     self.assertEqual(explicit.returncode, 0, explicit.stdout + explicit.stderr)
     self.assertIn("rotation complete: 3/3 apps updated; source_version=1", explicit.stdout)
@@ -2013,17 +1960,16 @@ class AppleDistributionRotationTests(unittest.TestCase):
     archived_payload = json.loads(archive.read_text())
     self.assertEqual(archived_payload, archived_state)
     self.assertEqual(archived_payload["apps"]["alpha"]["status"], "writing")
+    self.assertTrue(archived_payload["apps"]["alpha"]["write_uncertain"])
     self.assertEqual(archived_payload["apps"]["alpha"]["created_profile_ids"], [alpha_profile_id])
     self.assertEqual(archived_payload["pre_write_versions"], {"alpha": 1, "beta": 1, "gamma": 1})
-    self.assertEqual(archived_payload["apps"]["alpha"]["recovery_observed_version"], 2)
-    self.assertEqual(json.loads(archive.read_text()), archived_state)
-    state = harness.state()
+    state = harness.rotation_state()
     self.assertEqual(state["status"], "complete")
     self.assertEqual(state["pre_write_versions"], {"alpha": 2, "beta": 1, "gamma": 1})
     self.assertEqual(len(state["apps"]["alpha"]["created_profile_ids"]), 1)
     self.assertNotEqual(state["apps"]["alpha"]["created_profile_ids"][0], alpha_profile_id)
     self.assertEqual(len(harness.asc.profiles), 4)
-    self.assert_notes_correctly_preserved(harness)
+    harness.assert_notes_correctly_preserved()
     harness.assert_no_secret_leaks_anywhere(
       [killed, tick, recover, repeated, explicit], extra_paths=[archive]
     )
@@ -2038,12 +1984,12 @@ class AppleDistributionRotationTests(unittest.TestCase):
   def test_interrupted_before_apply_recovery_reissues_safely(self):
     harness = self.harness
     first = self.fixtures.distributions[0]
-    harness.update_op_state(
+    harness.update_state(
       lambda state: state.update({"kill_before_apply_once": [ALPHA_ITEM_ID]})
     )
     killed = harness.run_tool("rotate")
     self.assertNotEqual(killed.returncode, 0)
-    state = harness.state()
+    state = harness.rotation_state()
     self.assertEqual(state["status"], "in_progress")
     self.assertEqual(state["pre_write_versions"], {"alpha": 1, "beta": 1, "gamma": 1})
     alpha_entry = state["apps"]["alpha"]
@@ -2067,7 +2013,7 @@ class AppleDistributionRotationTests(unittest.TestCase):
     recovery = harness.run_tool("recover")
     self.assertEqual(recovery.returncode, 0, recovery.stdout + recovery.stderr)
     self.assertIn("rotation complete: 3/3 apps updated; source_version=1", recovery.stdout)
-    state = harness.state()
+    state = harness.rotation_state()
     self.assertEqual(state["status"], "complete")
     self.assertEqual(state["pre_write_versions"], {"alpha": 1, "beta": 1, "gamma": 1})
     alpha_entry = state["apps"]["alpha"]
@@ -2082,7 +2028,7 @@ class AppleDistributionRotationTests(unittest.TestCase):
     self.assertEqual(harness.destination_entry(BETA_ITEM_ID)["version"], 2)
     self.assertEqual(harness.destination_entry(GAMMA_ITEM_ID)["version"], 2)
     harness.assert_target_fields(ALPHA_ITEM_ID, ALPHA_LABELS, first, harness.asc.profiles[1]["cms"])
-    self.assert_notes_correctly_preserved(harness)
+    harness.assert_notes_correctly_preserved()
     self.assertEqual(harness.incomplete_archives(), [])
     harness.assert_monosecret_batch(2)
     harness.assert_no_secret_leaks([killed, tick, recovery])
@@ -2113,7 +2059,7 @@ class AppleDistributionRotationTests(unittest.TestCase):
       "apps": {
         "alpha": {
           "status": "failed",
-          "error": "op_write_failed",
+          "error": "monosecret_update_failed",
           "pre_write_version": 1,
           "created_profile_ids": ["synthetic-profile-old"],
         },
@@ -2135,10 +2081,9 @@ class AppleDistributionRotationTests(unittest.TestCase):
     self.assertEqual(state_path.read_bytes(), original_bytes)
     self.assertEqual(harness.incomplete_archives(), [])
     self.assertEqual(len(harness.asc.profiles), 0)
-    self.assertEqual(harness.actual_edit_calls(), [])
-    self.assertEqual(harness.snapshot_calls(), [])
-    self.assertEqual(harness.monosecret_calls(), [])
-    self.assertEqual(len(harness.list_calls()), 1)
+    self.assertEqual(harness.update_fields_calls(), [])
+    self.assertEqual(harness.export_calls(), [])
+    self.assertEqual(len(harness.item_version_calls()), 1)
     harness.assert_no_secret_leaks([result])
 
     counts = harness.counts()
@@ -2158,20 +2103,19 @@ class AppleDistributionRotationTests(unittest.TestCase):
     self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
     self.assertIn("partial: 0/3 apps updated; source_version=1", result.stdout)
     self.assertIn("reason: monosecret_provider_cached", result.stdout)
-    state = harness.state()
+    state = harness.rotation_state()
     self.assertEqual(state["status"], "partial")
     self.assertEqual(state["last_error"], "monosecret_provider_cached")
     self.assertIsNone(state["source"]["certificate_sha256"])
     self.assertEqual(state["pre_write_versions"], {})
-    self.assertEqual(harness.monosecret_export_calls(), [])
-    config_calls = harness.monosecret_config_calls()
+    self.assertEqual(harness.export_calls(), [])
+    config_calls = harness.config_calls()
     self.assertEqual(len(config_calls), 1)
     self.assertIn("synthetic-cached-provider", config_calls[0]["argv"])
     harness.assert_monosecret_env(config_calls[0])
     self.assertEqual(harness.asc.requests, [])
     self.assertEqual(len(harness.asc.profiles), 0)
-    self.assertEqual(harness.snapshot_calls(), [])
-    self.assertEqual(harness.actual_edit_calls(), [])
+    self.assertEqual(harness.update_fields_calls(), [])
     self.assertEqual(harness.destination_fields(ALPHA_ITEM_ID)[ALPHA_LABELS["certificate_p12"]], "old-alpha-value")
     harness.assert_no_secret_leaks([result])
 
@@ -2190,44 +2134,59 @@ class AppleDistributionRotationTests(unittest.TestCase):
     self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
     self.assertIn("partial: 0/3 apps updated; source_version=1", result.stdout)
     self.assertIn("reason: monosecret_provider_not_desktop", result.stdout)
-    state = harness.state()
+    state = harness.rotation_state()
     self.assertEqual(state["status"], "partial")
     self.assertEqual(state["last_error"], "monosecret_provider_not_desktop")
     self.assertEqual(state["pre_write_versions"], {})
-    self.assertEqual(harness.monosecret_export_calls(), [])
-    config_calls = harness.monosecret_config_calls()
+    self.assertEqual(harness.export_calls(), [])
+    config_calls = harness.config_calls()
     self.assertEqual(len(config_calls), 1)
     self.assertIn("synthetic-other-provider", config_calls[0]["argv"])
-    demo_config = next(call for call in config_calls if "synthetic-other-provider" in call["argv"])
-    harness.assert_monosecret_env(demo_config)
+    harness.assert_monosecret_env(config_calls[0])
     self.assertEqual(harness.asc.requests, [])
-    self.assertEqual(len(harness.asc.profiles), 0)
-    self.assertEqual(harness.snapshot_calls(), [])
-    self.assertEqual(harness.actual_edit_calls(), [])
+    self.assertEqual(harness.update_fields_calls(), [])
     harness.assert_no_secret_leaks([result])
 
-  def test_applied_write_failed_verification_requires_reconciliation_for_prior_failed_checkpoint(self):
+  def test_unsupported_monosecret_onepassword_cli_fails_before_apple_side_effects(self):
+    harness = self.harness
+    harness.update_state(lambda state: state.update({"unsupported_onepassword": True}))
+    result = harness.run_tool("rotate")
+    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+    self.assertIn("monosecret_item_version_failed", result.stderr)
+    self.assertIsNone(harness.rotation_state())
+    self.assertEqual(harness.config_calls(), [])
+    self.assertEqual(harness.export_calls(), [])
+    self.assertEqual(harness.update_fields_calls(), [])
+    self.assertEqual(len(harness.item_version_calls()), 1)
+    self.assertEqual(harness.asc.requests, [])
+    self.assertEqual(len(harness.asc.profiles), 0)
+    self.assertEqual(harness.incomplete_archives(), [])
+    self.assertEqual(harness.destination_fields(ALPHA_ITEM_ID)[ALPHA_LABELS["certificate_p12"]], "old-alpha-value")
+    self.assertEqual(harness.destination_entry(ALPHA_ITEM_ID)["version"], 1)
+    harness.assert_no_secret_leaks([result])
+
+  def test_update_nonzero_after_apply_requires_reconciliation_for_prior_failed_checkpoint(self):
     harness = self.harness
     first = self.fixtures.distributions[0]
-    harness.update_op_state(
-      lambda state: state.update({"arm_post_snapshot_failure_once": [BETA_ITEM_ID]})
+    harness.update_state(
+      lambda state: state.update({"update_fail_after_once": [BETA_ITEM_ID]})
     )
     result = harness.run_tool("rotate")
     self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
     self.assertIn("partial: 1/3 apps updated; source_version=1", result.stdout)
     self.assertIn("alpha: complete", result.stdout)
-    self.assertIn("beta: failed (op_write_verification_failed)", result.stdout)
+    self.assertIn("beta: failed (monosecret_update_failed)", result.stdout)
     self.assertIn("gamma: pending", result.stdout)
-    state = harness.state()
+    state = harness.rotation_state()
     self.assertEqual(state["status"], "partial")
-    self.assertEqual(state["last_error"], "op_write_verification_failed")
+    self.assertEqual(state["last_error"], "monosecret_update_failed")
     self.assertEqual(state["pre_write_versions"], {"alpha": 1, "beta": 1, "gamma": 1})
     beta_entry = state["apps"]["beta"]
     self.assertEqual(beta_entry["status"], "failed")
-    self.assertEqual(beta_entry["error"], "op_write_verification_failed")
+    self.assertEqual(beta_entry["error"], "monosecret_update_failed")
     self.assertTrue(beta_entry["write_uncertain"])
-    self.assertEqual(beta_entry["write_uncertain_reason"], "op_write_verification_failed")
-    self.assertEqual(beta_entry["write_uncertain_observed_version"], 2)
+    self.assertEqual(beta_entry["write_uncertain_reason"], "monosecret_update_failed")
+    self.assertIsNone(beta_entry["write_uncertain_observed_version"])
     self.assertEqual(beta_entry["pre_write_version"], 1)
     self.assertEqual(beta_entry["last_attempt_pre_write_version"], 1)
     beta_profile_id = beta_entry["profile_id"]
@@ -2235,44 +2194,39 @@ class AppleDistributionRotationTests(unittest.TestCase):
     self.assertEqual(harness.destination_entry(BETA_ITEM_ID)["version"], 2)
     harness.assert_target_fields(BETA_ITEM_ID, BETA_LABELS, first, harness.asc.profiles[1]["cms"])
     self.assertEqual(len(harness.asc.profiles), 2)
-    self.assertEqual(harness.actual_edit_calls()[-1]["item_id"], BETA_ITEM_ID)
+    self.assertEqual(harness.update_fields_calls()[-1]["item_id"], BETA_ITEM_ID)
     harness.assert_no_secret_leaks([result])
 
     # Simulate a prior failed checkpoint without the explicit marker, retaining
     # only the recorded write evidence that older runs persisted.
-    def strip_marker(state):
-      beta = state["apps"]["beta"]
-      beta.pop("write_uncertain", None)
-      beta.pop("write_uncertain_reason", None)
-      beta.pop("write_uncertain_observed_version", None)
-
     state_path = harness.state_dir / "state.json"
-    prior_state = harness.state()
-    strip_marker(prior_state)
+    prior_state = harness.rotation_state()
+    for key in ("write_uncertain", "write_uncertain_reason", "write_uncertain_observed_version"):
+      prior_state["apps"]["beta"].pop(key, None)
     state_path.write_text(json.dumps(prior_state, indent=2, sort_keys=True) + "\n")
     state_path.chmod(0o600)
-    self.assertNotIn("write_uncertain", harness.state()["apps"]["beta"])
+    self.assertNotIn("write_uncertain", harness.rotation_state()["apps"]["beta"])
 
     counts = harness.counts()
     recover = harness.run_tool("recover")
     self.assertEqual(recover.returncode, 1, recover.stdout + recover.stderr)
     self.assertIn("partial: 1/3 apps updated; source_version=1", recover.stdout)
     self.assertIn("reason: recovery_reconciliation_required", recover.stdout)
-    self.assertIn("beta: failed (op_write_verification_failed)", recover.stdout)
+    self.assertIn("beta: failed (monosecret_update_failed)", recover.stdout)
     self.assertIn("reconciliation required", recover.stdout)
     after_recover = harness.counts()
-    self.assertEqual(after_recover["list"], counts["list"] + 2)
-    self.assertEqual(after_recover["op_calls"], counts["op_calls"] + 2)
-    for key in ("snapshots", "actual_edits", "monosecret", "asc_requests", "asc_profiles"):
+    self.assertEqual(after_recover["item_versions"], counts["item_versions"] + 2)
+    self.assertEqual(after_recover["monosecret"], counts["monosecret"] + 2)
+    for key in ("config_show", "exports", "updates", "asc_requests", "asc_profiles"):
       self.assertEqual(after_recover[key], counts[key], key)
-    state = harness.state()
+    state = harness.rotation_state()
     self.assertEqual(state["status"], "partial")
     self.assertEqual(state["last_error"], "recovery_reconciliation_required")
     beta_entry = state["apps"]["beta"]
     self.assertEqual(beta_entry["status"], "failed")
-    self.assertEqual(beta_entry["error"], "op_write_verification_failed")
+    self.assertEqual(beta_entry["error"], "monosecret_update_failed")
     self.assertTrue(beta_entry["write_uncertain"])
-    self.assertEqual(beta_entry["write_uncertain_reason"], "op_write_verification_failed")
+    self.assertEqual(beta_entry["write_uncertain_reason"], "monosecret_update_failed")
     self.assertEqual(beta_entry["write_uncertain_observed_version"], 2)
     self.assertEqual(beta_entry["recovery_observed_version"], 2)
     self.assertEqual(beta_entry["recovery_error"], "recovery_reconciliation_required")
@@ -2283,19 +2237,19 @@ class AppleDistributionRotationTests(unittest.TestCase):
     self.assertEqual(state["pre_write_versions"], {"alpha": 1, "beta": 1, "gamma": 1})
     self.assertEqual(harness.destination_entry(BETA_ITEM_ID)["version"], 2)
     self.assertEqual(len(harness.asc.profiles), 2)
-    self.assertEqual(len(harness.actual_edit_calls()), 2)
+    self.assertEqual(len(harness.update_fields_calls()), 2)
     harness.assert_notes(BETA_ITEM_ID, "preserve-beta-field")
     harness.assert_no_secret_leaks([result, recover])
 
     repeated = harness.run_tool("recover")
     self.assertEqual(repeated.returncode, 1)
     self.assertIn("reason: recovery_reconciliation_required", repeated.stdout)
-    self.assertTrue(harness.state()["apps"]["beta"]["write_uncertain"])
-    self.assertEqual(harness.state()["apps"]["beta"]["created_profile_ids"], [beta_profile_id])
+    self.assertTrue(harness.rotation_state()["apps"]["beta"]["write_uncertain"])
+    self.assertEqual(harness.rotation_state()["apps"]["beta"]["created_profile_ids"], [beta_profile_id])
     self.assertEqual(len(harness.asc.profiles), 2)
-    self.assertEqual(len(harness.actual_edit_calls()), 2)
+    self.assertEqual(len(harness.update_fields_calls()), 2)
 
-    archived_state = harness.state()
+    archived_state = harness.rotation_state()
     explicit = harness.run_tool("rotate")
     self.assertEqual(explicit.returncode, 0, explicit.stdout + explicit.stderr)
     self.assertIn("rotation complete: 3/3 apps updated; source_version=1", explicit.stdout)
@@ -2308,37 +2262,79 @@ class AppleDistributionRotationTests(unittest.TestCase):
     self.assertEqual(archived["apps"]["beta"]["recovery_error"], "recovery_reconciliation_required")
     self.assertEqual(archived["apps"]["beta"]["created_profile_ids"], [beta_profile_id])
     self.assertEqual(archived["pre_write_versions"], {"alpha": 1, "beta": 1, "gamma": 1})
-    state = harness.state()
+    state = harness.rotation_state()
     self.assertEqual(state["status"], "complete")
     self.assertEqual(len(harness.asc.profiles), 5)
-    self.assert_notes_correctly_preserved(harness)
+    harness.assert_notes_correctly_preserved()
     harness.assert_no_secret_leaks_anywhere(
       [result, recover, repeated, explicit], extra_paths=[archives[0]]
     )
 
-  def test_uncertain_write_marker_with_unchanged_version_recovers(self):
+  def test_update_invalid_output_after_apply_requires_reconciliation(self):
     harness = self.harness
-    harness.update_op_state(
-      lambda state: state.update(
-        {
-          "silent_success_once": [BETA_ITEM_ID],
-          "arm_post_list_failure_once": [BETA_ITEM_ID],
-        }
-      )
+    first = self.fixtures.distributions[0]
+    harness.update_state(
+      lambda state: state.update({"update_invalid_after_once": [BETA_ITEM_ID]})
     )
     result = harness.run_tool("rotate")
     self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
     self.assertIn("partial: 1/3 apps updated; source_version=1", result.stdout)
-    self.assertIn("alpha: complete", result.stdout)
-    self.assertIn("beta: failed (op_write_verification_failed)", result.stdout)
+    self.assertIn("beta: failed (monosecret_update_invalid_output)", result.stdout)
     self.assertIn("gamma: pending", result.stdout)
-    state = harness.state()
+    state = harness.rotation_state()
+    self.assertEqual(state["last_error"], "monosecret_update_invalid_output")
+    beta_entry = state["apps"]["beta"]
+    self.assertTrue(beta_entry["write_uncertain"])
+    self.assertEqual(beta_entry["write_uncertain_reason"], "monosecret_update_invalid_output")
+    self.assertIsNone(beta_entry["write_uncertain_observed_version"])
+    beta_profile_id = beta_entry["profile_id"]
+    self.assertEqual(beta_entry["created_profile_ids"], [beta_profile_id])
+    self.assertEqual(harness.destination_entry(BETA_ITEM_ID)["version"], 2)
+    harness.assert_target_fields(BETA_ITEM_ID, BETA_LABELS, first, harness.asc.profiles[1]["cms"])
+    self.assertEqual(len(harness.asc.profiles), 2)
+    harness.assert_no_secret_leaks([result])
+
+    counts = harness.counts()
+    recover = harness.run_tool("recover")
+    self.assertEqual(recover.returncode, 1, recover.stdout + recover.stderr)
+    self.assertIn("reason: recovery_reconciliation_required", recover.stdout)
+    self.assertIn("beta: failed (monosecret_update_invalid_output)", recover.stdout)
+    after = harness.counts()
+    self.assertEqual(after["item_versions"], counts["item_versions"] + 2)
+    self.assertEqual(after["monosecret"], counts["monosecret"] + 2)
+    for key in ("config_show", "exports", "updates", "asc_requests", "asc_profiles"):
+      self.assertEqual(after[key], counts[key], key)
+    state = harness.rotation_state()
+    beta_entry = state["apps"]["beta"]
+    self.assertTrue(beta_entry["write_uncertain"])
+    self.assertEqual(beta_entry["write_uncertain_reason"], "monosecret_update_invalid_output")
+    self.assertEqual(beta_entry["write_uncertain_observed_version"], 2)
+    self.assertEqual(beta_entry["recovery_observed_version"], 2)
+    self.assertEqual(beta_entry["profile_id"], beta_profile_id)
+    self.assertEqual(beta_entry["created_profile_ids"], [beta_profile_id])
+    self.assertEqual(state["pre_write_versions"], {"alpha": 1, "beta": 1, "gamma": 1})
+    self.assertEqual(len(harness.asc.profiles), 2)
+    self.assertEqual(len(harness.update_fields_calls()), 2)
+    harness.assert_no_secret_leaks([result, recover])
+
+  def test_uncertain_write_marker_with_unchanged_version_recovers(self):
+    harness = self.harness
+    harness.update_state(
+      lambda state: state.update({"update_invalid_before_once": [BETA_ITEM_ID]})
+    )
+    result = harness.run_tool("rotate")
+    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+    self.assertIn("partial: 1/3 apps updated; source_version=1", result.stdout)
+    self.assertIn("beta: failed (monosecret_update_invalid_output)", result.stdout)
+    self.assertIn("gamma: pending", result.stdout)
+    state = harness.rotation_state()
     self.assertEqual(state["status"], "partial")
     self.assertEqual(state["pre_write_versions"], {"alpha": 1, "beta": 1, "gamma": 1})
     beta_entry = state["apps"]["beta"]
     self.assertEqual(beta_entry["status"], "failed")
-    self.assertEqual(beta_entry["error"], "op_write_verification_failed")
+    self.assertEqual(beta_entry["error"], "monosecret_update_invalid_output")
     self.assertTrue(beta_entry["write_uncertain"])
+    self.assertEqual(beta_entry["write_uncertain_reason"], "monosecret_update_invalid_output")
     self.assertIsNone(beta_entry["write_uncertain_observed_version"])
     self.assertEqual(beta_entry["pre_write_version"], 1)
     self.assertEqual(beta_entry["last_attempt_pre_write_version"], 1)
@@ -2354,7 +2350,7 @@ class AppleDistributionRotationTests(unittest.TestCase):
     recover = harness.run_tool("recover")
     self.assertEqual(recover.returncode, 0, recover.stdout + recover.stderr)
     self.assertIn("rotation complete: 3/3 apps updated; source_version=1", recover.stdout)
-    state = harness.state()
+    state = harness.rotation_state()
     self.assertEqual(state["status"], "complete")
     self.assertEqual(state["pre_write_versions"], {"alpha": 1, "beta": 1, "gamma": 1})
     beta_entry = state["apps"]["beta"]
@@ -2371,69 +2367,16 @@ class AppleDistributionRotationTests(unittest.TestCase):
     self.assertEqual(beta_entry["profile_id"], beta_entry["created_profile_ids"][1])
     self.assertEqual(len(harness.asc.profiles), 4)
     self.assertEqual(
-      [call["item_id"] for call in harness.actual_edit_calls()[counts["actual_edits"] :]],
+      [call["item_id"] for call in harness.update_fields_calls()[counts["updates"] :]],
       [BETA_ITEM_ID, GAMMA_ITEM_ID],
     )
     self.assertEqual(harness.destination_entry(BETA_ITEM_ID)["version"], 2)
     self.assertEqual(harness.destination_entry(GAMMA_ITEM_ID)["version"], 2)
-    self.assert_notes_correctly_preserved(harness)
+    harness.assert_notes_correctly_preserved()
     self.assertEqual(harness.incomplete_archives(), [])
     harness.assert_no_secret_leaks([result, recover])
 
-  def test_write_uncertainty_verification_before_success(self):
-    harness = self.harness
-    harness.update_op_state(
-      lambda state: state.update(
-        {
-          "apply_then_fail_once": [ALPHA_ITEM_ID],
-          "silent_success_once": [BETA_ITEM_ID],
-        }
-      )
-    )
-    result = harness.run_tool("rotate")
-    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-    self.assertIn("partial: 1/3 apps updated; source_version=1", result.stdout)
-    self.assertIn("alpha: complete", result.stdout)
-    self.assertIn("beta: failed (op_write_verification_failed)", result.stdout)
-    self.assertIn("gamma: pending", result.stdout)
-    state = harness.state()
-    self.assertEqual(state["status"], "partial")
-    self.assertEqual(state["pre_write_versions"], {"alpha": 1, "beta": 1, "gamma": 1})
-    self.assertEqual(state["apps"]["alpha"]["status"], "complete")
-    self.assertEqual(state["apps"]["alpha"]["post_write_version"], 2)
-    self.assertEqual(state["apps"]["beta"]["status"], "failed")
-    self.assertEqual(state["apps"]["beta"]["error"], "op_write_verification_failed")
-    self.assertEqual(state["apps"]["gamma"]["status"], "pending")
-    self.assertEqual(len(harness.asc.profiles), 2)
-    self.assertEqual(harness.destination_entry(ALPHA_ITEM_ID)["version"], 2)
-    self.assertEqual(harness.destination_entry(BETA_ITEM_ID)["version"], 1)
-    self.assertEqual(harness.destination_entry(GAMMA_ITEM_ID)["version"], 1)
-    beta_orphan_id = state["apps"]["beta"]["profile_id"]
-    self.assertEqual(state["apps"]["beta"]["created_profile_ids"], [beta_orphan_id])
-    self.assert_notes_correctly_preserved(harness)
-    harness.assert_no_secret_leaks([result])
-
-    counts = harness.counts()
-    no_retry = harness.run_tool("tick")
-    self.assertEqual(no_retry.returncode, 1)
-    self.assertEqual(harness.counts(), counts)
-
-    recovery = harness.run_tool("recover")
-    self.assertEqual(recovery.returncode, 0, recovery.stdout + recovery.stderr)
-    state = harness.state()
-    self.assertEqual(state["status"], "complete")
-    self.assertEqual(state["pre_write_versions"], {"alpha": 1, "beta": 1, "gamma": 1})
-    self.assertEqual(len(state["apps"]["beta"]["created_profile_ids"]), 2)
-    self.assertEqual(state["apps"]["beta"]["created_profile_ids"][0], beta_orphan_id)
-    self.assertEqual(len(harness.asc.profiles), 4)
-    self.assertEqual(
-      [call["item_id"] for call in harness.actual_edit_calls()[counts["actual_edits"] :]],
-      [BETA_ITEM_ID, GAMMA_ITEM_ID],
-    )
-    self.assert_notes_correctly_preserved(harness)
-    harness.assert_no_secret_leaks([result, no_retry, recovery])
-
-  def test_unsafe_item_shape_fails_closed_before_profile_or_write(self):
+  def test_unsafe_item_shape_rejected_by_monosecret_fails_closed(self):
     harness = self.harness
     def duplicate_alpha_field(state):
       fields = state["destinations"][ALPHA_ITEM_ID]["fields"]
@@ -2445,56 +2388,31 @@ class AppleDistributionRotationTests(unittest.TestCase):
           "value": "duplicate",
         }
       )
-    harness.update_op_state(duplicate_alpha_field)
+    harness.update_state(duplicate_alpha_field)
     result = harness.run_tool("rotate")
     self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
     self.assertIn("partial: 0/3 apps updated; source_version=1", result.stdout)
-    self.assertIn("reason: op_item_shape_unsafe", result.stdout)
-    self.assertIn("alpha: failed (op_item_shape_unsafe)", result.stdout)
+    self.assertIn("alpha: failed (monosecret_update_failed)", result.stdout)
     self.assertIn("beta: pending", result.stdout)
     self.assertIn("gamma: pending", result.stdout)
-    state = harness.state()
+    state = harness.rotation_state()
     self.assertEqual(state["status"], "partial")
+    self.assertEqual(state["last_error"], "monosecret_update_failed")
     self.assertEqual(state["pre_write_versions"], {"alpha": 1, "beta": 1, "gamma": 1})
-    self.assertEqual(state["apps"]["alpha"]["error"], "op_item_shape_unsafe")
-    self.assertEqual(len(harness.asc.profiles), 0)
-    self.assertEqual([r for r in harness.asc.requests if r["method"] == "POST"], [])
-    self.assertEqual(harness.actual_edit_calls(), [])
-    self.assertEqual(len(harness.snapshot_calls()), 1)
+    alpha_entry = state["apps"]["alpha"]
+    self.assertEqual(alpha_entry["status"], "failed")
+    self.assertEqual(alpha_entry["error"], "monosecret_update_failed")
+    self.assertTrue(alpha_entry["write_uncertain"])
+    self.assertEqual(alpha_entry["last_attempt_pre_write_version"], 1)
+    self.assertEqual(len(alpha_entry["created_profile_ids"]), 1)
+    self.assertEqual(alpha_entry["profile_id"], alpha_entry["created_profile_ids"][0])
+    self.assertEqual(len(harness.asc.profiles), 1)
     self.assertEqual(harness.destination_entry(ALPHA_ITEM_ID)["version"], 1)
+    self.assertEqual(harness.destination_fields(ALPHA_ITEM_ID)[ALPHA_LABELS["certificate_p12"]], "old-alpha-value")
     self.assertEqual(harness.destination_fields(BETA_ITEM_ID)[BETA_LABELS["certificate_p12"]], "old-beta-value")
     self.assertEqual(harness.destination_fields(GAMMA_ITEM_ID)[GAMMA_LABELS["certificate_p12"]], "old-gamma-value")
-    harness.assert_op_contract()
+    self.assertEqual([call["item_id"] for call in harness.update_fields_calls()], [ALPHA_ITEM_ID])
     harness.assert_no_secret_leaks([result])
-
-    config = self.module.load_config(str(harness.config_path))
-    app = config.apps[0]
-    bad_snapshots = [
-      {"id": ALPHA_ITEM_ID, "fields": [], "files": []},
-      {"id": ALPHA_ITEM_ID, "fields": [{"label": "Notes", "type": "STRING", "value": "x"}], "files": []},
-      {
-        "id": ALPHA_ITEM_ID,
-        "fields": [
-          {"label": label, "type": "STRING", "value": "x"}
-          for label in ALPHA_LABELS.values()
-        ]
-        + [{"label": "Extra", "type": "UNSUPPORTED", "value": "x"}],
-        "files": [],
-      },
-      {
-        "id": ALPHA_ITEM_ID,
-        "fields": [
-          {"label": label, "type": "STRING", "value": "x"}
-          for label in ALPHA_LABELS.values()
-        ],
-        "files": [{"name": "attachment"}],
-      },
-    ]
-    for snapshot in bad_snapshots:
-      with self.subTest(snapshot=snapshot):
-        with self.assertRaises(self.module.RotationError) as context:
-          self.module._validate_item_snapshot_shape(app, snapshot)
-        self.assertEqual(context.exception.code, "op_item_shape_unsafe")
 
   def test_redirect_blocked_cross_origin_without_credential_leak(self):
     harness = self.harness
@@ -2505,13 +2423,12 @@ class AppleDistributionRotationTests(unittest.TestCase):
     self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
     self.assertIn("partial: 0/3 apps updated; source_version=1", result.stdout)
     self.assertIn("reason: asc_redirect_blocked", result.stdout)
-    state = harness.state()
+    state = harness.rotation_state()
     self.assertEqual(state["status"], "partial")
     self.assertEqual(state["last_error"], "asc_redirect_blocked")
     self.assertEqual(state["pre_write_versions"], {"alpha": 1, "beta": 1, "gamma": 1})
     self.assertEqual(len(harness.asc.profiles), 0)
-    self.assertEqual(harness.actual_edit_calls(), [])
-    self.assertEqual(harness.snapshot_calls(), [])
+    self.assertEqual(harness.update_fields_calls(), [])
     self.assertEqual(target.requests, [])
     self.assertEqual(harness.destination_field_entries(ALPHA_ITEM_ID)[ALPHA_LABELS["certificate_p12"]]["value"], "old-alpha-value")
     harness.assert_no_secret_leaks([result])
@@ -2524,14 +2441,14 @@ class AppleDistributionRotationTests(unittest.TestCase):
 
   def test_source_change_during_export_cannot_checkpoint_stale_values(self):
     harness = self.harness
-    harness.update_monosecret_state(
+    harness.update_state(
       lambda state: state.update({"bump_source_version_on_export": True})
     )
     result = harness.run_tool("rotate")
     self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
     self.assertIn("partial: 0/3 apps updated; source_version=1", result.stdout)
     self.assertIn("reason: source_changed_during_export", result.stdout)
-    state = harness.state()
+    state = harness.rotation_state()
     self.assertEqual(state["status"], "partial")
     self.assertEqual(state["source"]["version"], 1)
     self.assertIsNone(state["source"]["certificate_sha256"])
@@ -2539,9 +2456,8 @@ class AppleDistributionRotationTests(unittest.TestCase):
     self.assertEqual(state["apps"]["alpha"]["status"], "pending")
     self.assertEqual(len(harness.asc.profiles), 0)
     self.assertEqual(harness.asc.requests, [])
-    self.assertEqual(harness.actual_edit_calls(), [])
-    self.assertEqual(harness.snapshot_calls(), [])
-    self.assertEqual(harness.load_op_state()["source"]["version"], 2)
+    self.assertEqual(harness.update_fields_calls(), [])
+    self.assertEqual(harness.load_state()["source"]["version"], 2)
     self.assertEqual(harness.destination_fields(ALPHA_ITEM_ID)[ALPHA_LABELS["certificate_p12"]], "old-alpha-value")
     harness.assert_no_secret_leaks([result])
 
@@ -2554,16 +2470,17 @@ class AppleDistributionRotationTests(unittest.TestCase):
     recover = harness.run_tool("recover")
     self.assertEqual(recover.returncode, 1)
     self.assertIn("source_version_changed", recover.stderr)
-    self.assertEqual(len(harness.monosecret_calls()), counts["monosecret"])
+    self.assertEqual(len(harness.export_calls()), counts["exports"])
+    self.assertEqual(len(harness.config_calls()), counts["config_show"])
+    self.assertEqual(len(harness.update_fields_calls()), counts["updates"])
     self.assertEqual(len(harness.asc.requests), counts["asc_requests"])
-    self.assertEqual(len(harness.actual_edit_calls()), counts["actual_edits"])
 
     second = self.fixtures.distributions[1]
     harness.set_source_distribution(1, 2)
     explicit = harness.run_tool("rotate")
     self.assertEqual(explicit.returncode, 0, explicit.stdout + explicit.stderr)
     self.assertIn("rotation complete: 3/3 apps updated; source_version=2", explicit.stdout)
-    state = harness.state()
+    state = harness.rotation_state()
     self.assertEqual(state["status"], "complete")
     self.assertEqual(state["pre_write_versions"], {"alpha": 1, "beta": 1, "gamma": 1})
     archives = harness.incomplete_archives()
@@ -2602,7 +2519,6 @@ class AppleDistributionRotationTests(unittest.TestCase):
       locked_rotate = harness.run_tool("rotate")
       self.assertEqual(locked_rotate.returncode, 1)
       self.assertIn("rotation_locked", locked_rotate.stderr)
-      self.assertEqual(harness.op_calls(), [])
       self.assertEqual(harness.monosecret_calls(), [])
       self.assertEqual(harness.asc.requests, [])
     finally:
@@ -2613,19 +2529,20 @@ class AppleDistributionRotationTests(unittest.TestCase):
     self.assertEqual(bootstrap.returncode, 0, bootstrap.stdout + bootstrap.stderr)
     self.assertIn("rotation complete: 3/3 apps updated; source_version=1", bootstrap.stdout)
     self.assertEqual(len(harness.asc.profiles), 3)
-    self.assertEqual(harness.state()["status"], "complete")
+    self.assertEqual(harness.rotation_state()["status"], "complete")
     self.assertEqual(
       harness.destination_fields(ALPHA_ITEM_ID)[ALPHA_LABELS["team_id"]], TEAM_ID
     )
     harness.assert_no_secret_leaks([bootstrap])
 
-    counts = (len(harness.monosecret_calls()), len(harness.asc.requests))
+    counts = harness.counts()
     noop = harness.run_tool("tick")
     self.assertEqual(noop.returncode, 0)
     self.assertIn("noop: source_version=1 already applied", noop.stdout)
-    self.assertEqual(
-      (len(harness.monosecret_calls()), len(harness.asc.requests)), counts
-    )
+    after = harness.counts()
+    self.assertEqual(after["item_versions"], counts["item_versions"] + 1)
+    for key in ("config_show", "exports", "updates", "asc_requests", "asc_profiles"):
+      self.assertEqual(after[key], counts[key], key)
     harness.assert_no_secret_leaks([bootstrap, noop])
 
   def test_profile_and_p12_verification_rejections(self):
@@ -2634,13 +2551,12 @@ class AppleDistributionRotationTests(unittest.TestCase):
       config_version=1,
       state_dir=str(Path(self.temp_dir.name) / "unit-state"),
       binaries=module.BinaryConfig(
-        op=str(Path(self.temp_dir.name) / "op"),
         monosecret=str(Path(self.temp_dir.name) / "monosecret"),
         openssl=OPENSSL,
       ),
-      op=module.OpConfig(account=None, config_dir=None),
       monosecret=module.MonosecretConfig(
         file=str(Path(self.temp_dir.name) / "monosecret.toml"),
+        account=self.harness.account,
         provider=PROVIDER,
         reason="unit",
         secrets={key: f"UNIT_{key}" for key in module.SECRET_KEYS},
@@ -2852,23 +2768,26 @@ class AppleDistributionRotationTests(unittest.TestCase):
       "ASC_ISSUER_ID",
       "ASC_KEY_ID",
       "ASC_PRIVATE_KEY",
+      "monosecret.account",
       "monosecret.provider",
+      "onepassword://Signing",
+      "onepassword item-version",
+      "onepassword update-fields",
+      "export --format json",
       "pre_write_versions",
       "created_profile_ids",
       "1Password item history",
-      "replacement",
-      "CONCEALED",
-      "export --format json",
-      "config show",
       "state.incomplete",
+      "write_uncertain",
       "recovery_reconciliation_required",
       "RUST_LOG",
-      "onepassword://Signing",
-      "write_uncertain",
       "monosecret_provider_not_desktop",
+      "CONCEALED",
     ):
       self.assertIn(token, docs)
     self.assertIn("operator-local", docs)
+    self.assertNotIn("op item get", docs)
+    self.assertNotIn("dry-run", docs)
 
     module = self.module
     self.assertEqual(
@@ -2889,19 +2808,16 @@ class AppleDistributionRotationTests(unittest.TestCase):
       monosecret_file.write_text("# synthetic placeholders\n")
       cms_ca = root / "trust.pem"
       cms_ca.write_text("-----BEGIN CERTIFICATE-----\nSynthetic\n-----END CERTIFICATE-----\n")
-      op_config_dir = root / "op-config"
-      op_config_dir.mkdir()
       config = {
         "config_version": 1,
         "state_dir": str(root / "state"),
         "binaries": {
-          "op": str(binary),
           "monosecret": str(binary),
           "openssl": str(binary),
         },
-        "op": {"account": "synthetic-account", "config_dir": str(op_config_dir)},
         "monosecret": {
           "file": str(monosecret_file),
+          "account": "synthetic-account",
           "provider": PROVIDER,
           "reason": "synthetic test",
           "secrets": dict(SECRET_NAMES),
@@ -2928,6 +2844,7 @@ class AppleDistributionRotationTests(unittest.TestCase):
       config_path.write_text(json.dumps(config))
       loaded = module.load_config(str(config_path))
       self.assertEqual(loaded.config_version, 1)
+      self.assertEqual(loaded.monosecret.account, "synthetic-account")
       self.assertEqual(loaded.monosecret.provider, PROVIDER)
       self.assertEqual(loaded.apps[0].fields.profile, ALPHA_LABELS["profile"])
 
@@ -2941,8 +2858,16 @@ class AppleDistributionRotationTests(unittest.TestCase):
         self.assertIn(expected, context.exception.detail)
 
       expect_config_error(lambda item: item.update({"unknown": True}), "unknown key")
+      expect_config_error(lambda item: item.update({"op": {}}), "unknown key")
       expect_config_error(
-        lambda item: item["binaries"].update({"op": "relative/op"}), "absolute path"
+        lambda item: item["binaries"].update({"op": str(binary)}), "unknown key"
+      )
+      expect_config_error(
+        lambda item: item["binaries"].update({"monosecret": "relative"}),
+        "absolute path",
+      )
+      expect_config_error(
+        lambda item: item["monosecret"].pop("account"), "account"
       )
       expect_config_error(
         lambda item: item["monosecret"].pop("provider"), "provider"
