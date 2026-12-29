@@ -1,7 +1,7 @@
 {
 	"repository": "https://github.com/mattpocock/skills",
 	"ref": "main",
-	"resolvedSha": "6634aff3416b6cd9cc6ac825ab68349096ff35eb",
+	"resolvedSha": "558baad362af1352fb24c7998d758ba15ed8d581",
 	"skills": [
 		"diagnosing-bugs",
 		"writing-for-agents",
