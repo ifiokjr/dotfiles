@@ -183,11 +183,7 @@ See the `git-workflow` skill for the full rule and commands.
 
 ## 3D, VFX and motion graphics
 
-Use the installed `sculta` CLI for agent-driven 3D modelling: CAD parts, mechanical parts, enclosures, gears, threads, booleans, lofts, mesh generation, format conversion, and `.glb`, `.step`, `.stl`, `.3mf` or `.obj` export. Prefer it over Blender for these: the model is a script, `sculta eval --strict` returns watertight geometry in milliseconds with no GPU, and `--render` writes a preview to check. Run `sculta` from `PATH`. Do not substitute `npx sculta-3d` or a downloaded binary. The skill and the binary are pinned separately, so when the skill and the CLI disagree, `sculta --version` and `sculta help <subcommand>` are the authority. The `sculta` skill calls MCP its preferred interface; here, use the CLI unless the harness already has `sculta-mcp` registered as an MCP server. See the `sculta` skill.
-
-Use vork for rendered stills, animation, product shots, VFX, simulation, compositing and motion graphics: the scene is code, the render loop is fast, and vork can query the frame. Model in Sculta, export `.glb`, and render in vork. On a machine without a supported GPU, say so instead of forcing a render. See the `vork` skill.
-
-Blender stays installed as the fallback. Use it when Sculta cannot express the geometry (organic sculpting, retopology), when the task needs UV, rigging or interactive work, an existing `.blend`, a Blender-only add-on, a rendering toolchain that must be fully open source, or when the user asks for Blender. If `sculta` is not on `PATH`, say so and fall back to Blender rather than installing another copy.
+Use vork for agent-driven 3D, VFX and motion-graphics work. Prefer it over Blender for rendered stills, animation, product shots, simulation and compositing: the scene is code, the render loop is fast, and vork can query the frame. Use Blender when the task needs interactive modelling, sculpting, UV or rigging work, an existing `.blend`, a Blender-only add-on, or a fully open-source toolchain; export glTF from Blender and render in vork. On a machine without a supported GPU, say so instead of forcing a render. See the `vork` skill.
 
 ## Commit authorship: my name only
 

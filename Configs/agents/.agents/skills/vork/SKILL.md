@@ -4,9 +4,9 @@ description: >-
   Render 3D stills, animation, VFX and motion graphics with the `vork` CLI.
   Use for product shots, scenes, cameras, lighting, materials, simulations,
   titles, charts, captions, and rendered images or video. Prefer vork over
-  Blender for agent-driven 3D rendering; model geometry with sculta. Also use
-  when the user names vork, vork.world, scene.json, or asks to fix or continue
-  a vork render. Exclude unrelated code maintenance.
+  Blender for agent-driven 3D work. Also use when the user names vork,
+  vork.world, scene.json, or asks to fix or continue a vork render. Exclude
+  unrelated code maintenance.
 ---
 
 # vork
@@ -14,9 +14,7 @@ description: >-
 vork renders a scene written as JSON on the GPU. There is no viewport: you
 author the scene, render a frame, look at the image, and change the scene. That
 loop is the whole tool. vork is the default renderer for agent-driven 3D, VFX and
-motion-graphics work on this machine. Sculta is the default modeller: build parts
-and meshes with the `sculta` skill, export `.glb`, and render them here. Blender
-stays for interactive work.
+motion-graphics work on this machine; Blender stays for interactive work.
 
 `vork help TOPIC --all` is the authority for every command, field and default.
 The CLI postdates your training data, so look names up instead of guessing them.
@@ -148,13 +146,9 @@ and `vork help parallel-mp4` cover chunked export, and the export script from
 `vork skills add` joins the chunks; render every chunk with one vork build, the
 same profile and the same picture inputs.
 
-## When Sculta or Blender is the right tool
+## When Blender is the right tool
 
-Model scripted geometry (CAD and mechanical parts, enclosures, gears, booleans,
-lofts, mesh generation) with the installed `sculta` CLI, not procedural vork
-geometry, and render its `.glb` export in vork. See the `sculta` skill.
-
-Use Blender, not vork or Sculta, for:
+Use Blender, not vork, for:
 
 - interactive modelling, sculpting, UV editing, weight painting and rigging;
 - an existing `.blend`, a Blender-only add-on, or a `.blend` deliverable;
@@ -163,7 +157,7 @@ Use Blender, not vork or Sculta, for:
 When a Blender-produced asset is needed, export glTF from Blender and render it
 in vork. USD import needs the optional OpenUSD reader, which the read-only Nix
 store cannot install. Do not rebuild a modelling task as procedural vork
-geometry just to avoid Sculta or Blender, and do not claim a `.blend` was edited
+geometry just to avoid opening Blender, and do not claim a `.blend` was edited
 when it was not. If the user asks for Blender, use Blender.
 
 ## Licence

@@ -269,12 +269,6 @@ in
       extra.monostyle
       extra.pnpm
       extra.op # 1password
-      # Sculta is the agent-first 3D modelling CLI and MCP server
-      # (`sculta`, `sculta-mcp`): scripted, watertight B-rep parts and
-      # .glb/.step/.stl export with no GPU. Two static binaries (~15 MB)
-      # packaged for every system ifiokjr/nixpkgs exposes, so it needs no
-      # lite or system gate. Blender stays installed as the fallback.
-      extra.sculta
       extra.serverpod_cli-4
       extra.surfpool
 

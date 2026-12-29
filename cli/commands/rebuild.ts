@@ -87,11 +87,6 @@ import {
 } from "../lib/pstack.ts";
 import { runLoggedRebuild } from "../lib/rebuild_log.ts";
 import {
-	SCULTA_SOURCE,
-	syncScultaSkills,
-	verifyScultaSkillDeployment,
-} from "../lib/sculta.ts";
-import {
 	SECURITY_AUDIT_SOURCE,
 	syncSecurityAuditSkills,
 	verifySecurityAuditSkillDeployment,
@@ -1750,14 +1745,6 @@ export function managedSkillSyncSteps(): ManagedSkillSyncStep[] {
 					result.resolvedSha.slice(0, 12)
 				})`,
 		},
-		{
-			source: SCULTA_SOURCE,
-			sync: syncScultaSkills,
-			successMessage: (result) =>
-				`Updated ${result.skillCount} Sculta skill at ${result.resolvedRef} (${
-					result.resolvedSha.slice(0, 12)
-				})`,
-		},
 	];
 }
 
@@ -1917,9 +1904,6 @@ async function updateManagedAgentSkills(
 		...(await verifySlopperSkillDeployment(context.dotfilesDir, homeDir, {
 			skipSkills,
 		})).map((issue) => `Slopper: ${issue}`),
-		...(await verifyScultaSkillDeployment(context.dotfilesDir, homeDir, {
-			skipSkills,
-		})).map((issue) => `Sculta: ${issue}`),
 	];
 	if (deploymentIssues.length > 0) {
 		for (const issue of deploymentIssues) {
