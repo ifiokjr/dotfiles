@@ -903,6 +903,45 @@ def verify_monosecret_provider(config: Config) -> None:
     )
 
 
+def verify_monosecret_update_fields_cli(config: Config) -> None:
+  """Require the non-secret update-fields help interface before any ASC call."""
+
+  try:
+    result = _run_process(
+      [
+        config.binaries.monosecret,
+        "onepassword",
+        "update-fields",
+        "--help",
+      ],
+      env=_desktop_only_environment(),
+      timeout=30,
+    )
+  except RotationError as exc:
+    raise RotationError(
+      "monosecret_update_fields_unsupported",
+      "Monosecret onepassword update-fields --help could not be verified",
+    ) from exc
+  if result.returncode != 0:
+    raise RotationError(
+      "monosecret_update_fields_unsupported",
+      "Monosecret onepassword update-fields is missing or unsupported",
+    )
+  try:
+    help_text = (result.stdout + b"\n" + result.stderr).decode("utf-8")
+  except UnicodeDecodeError as exc:
+    raise RotationError(
+      "monosecret_update_fields_unsupported",
+      "Monosecret onepassword update-fields --help output was not UTF-8",
+    ) from exc
+  for flag in ("--account", "--vault", "--item-id", "--expected-version", "--reason"):
+    if flag not in help_text:
+      raise RotationError(
+        "monosecret_update_fields_unsupported",
+        "Monosecret onepassword update-fields --help is missing required flags",
+      )
+
+
 def read_secrets(config: Config) -> SecretValues:
   """Resolve the complete secret batch with one scoped Monosecret export."""
 
@@ -1641,6 +1680,7 @@ def _preflight(
   *,
   resume: bool,
 ) -> Preflight:
+  verify_monosecret_update_fields_cli(config)
   before_export = observe_source_version(config)
   if before_export != state["source"].get("version"):
     raise RotationError(

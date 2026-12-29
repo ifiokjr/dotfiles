@@ -4,8 +4,9 @@
 <dict>
 	<!-- Replace all four placeholders, write the rendered file outside the repo,
 	     validate it with `plutil -lint`, and load it manually. This template is
-	     not installed or loaded by Tuckr. The tick entry only calls `op item list`
-	     for Secure Note metadata; missing secrets are never polled here. -->
+	     not installed or loaded by Tuckr. The tick entry only calls Monosecret
+	     `onepassword item-version` for Secure Note metadata; missing secrets are
+	     never polled here. -->
 	<key>Label</key>
 	<string>org.dotfiles.apple-distribution-rotate</string>
 	<key>ProgramArguments</key>

@@ -432,7 +432,13 @@ def flag_value(flag):
 if "onepassword" in args:
   sub_index = args.index("onepassword") + 1
   subcommand = args[sub_index] if sub_index < len(args) else None
-  kind = f"onepassword_{{subcommand}}" if subcommand in ("item-version", "update-fields") else "invalid"
+  if subcommand in ("item-version", "update-fields"):
+    if subcommand == "update-fields" and "--help" in args:
+      kind = "onepassword_update_fields_help"
+    else:
+      kind = f"onepassword_{{subcommand}}"
+  else:
+    kind = "invalid"
 elif "config" in args and "show" in args:
   kind = "config_show"
 elif "export" in args and "get" not in args:
@@ -528,6 +534,24 @@ if kind == "export":
     state["source"]["version"] = int(state["source"]["version"]) + 1
     state["bump_source_version_on_export"] = False
   save(state)
+  sys.exit(0)
+
+if kind == "onepassword_update_fields_help":
+  mode = state.get("update_fields_help_mode")
+  if mode == "unsupported":
+    sys.stderr.write("unknown onepassword subcommand update-fields\\n")
+    sys.exit(2)
+  if mode == "missing_flag":
+    sys.stdout.write(
+      "Usage: monosecret onepassword update-fields "
+      "--account ACCOUNT --vault VAULT --item-id ID --reason REASON\\n"
+    )
+    sys.exit(0)
+  sys.stdout.write(
+    "Usage: monosecret onepassword update-fields "
+    "--account ACCOUNT --vault VAULT --item-id ID "
+    "--expected-version N --reason REASON\\n"
+  )
   sys.exit(0)
 
 if kind == "onepassword_item-version":
@@ -1115,6 +1139,7 @@ class RotationHarness:
         "synthetic-other-provider": "dotenv:.env.synthetic",
       },
       "unsupported_onepassword": False,
+      "update_fields_help_mode": None,
       "source": {
         "id": SOURCE_ITEM_ID,
         "vault": "Synthetic Source Vault",
@@ -1373,6 +1398,9 @@ class RotationHarness:
   def update_fields_calls(self):
     return self.calls_of_kind("onepassword_update-fields")
 
+  def update_fields_help_calls(self):
+    return self.calls_of_kind("onepassword_update_fields_help")
+
   def incomplete_archives(self):
     if not self.state_dir.exists():
       return []
@@ -1506,6 +1534,11 @@ class RotationHarness:
     self.test_case.assertEqual(argv[argv.index("--item-id") + 1], call["item_id"])
     self.test_case.assertEqual(argv[argv.index("--reason") + 1], self.reason)
     self.test_case.assertEqual(len(argv), 10)
+    self.assert_monosecret_env(call)
+
+  def assert_update_fields_help_call(self, call):
+    self.test_case.assertEqual(call.get("kind"), "onepassword_update_fields_help")
+    self.test_case.assertEqual(call["argv"], ["onepassword", "update-fields", "--help"])
     self.assert_monosecret_env(call)
 
   def assert_update_fields_call(self, call):
@@ -2164,6 +2197,69 @@ class AppleDistributionRotationTests(unittest.TestCase):
     self.assertEqual(harness.destination_fields(ALPHA_ITEM_ID)[ALPHA_LABELS["certificate_p12"]], "old-alpha-value")
     self.assertEqual(harness.destination_entry(ALPHA_ITEM_ID)["version"], 1)
     harness.assert_no_secret_leaks([result])
+
+  def test_partial_monosecret_install_without_update_fields_fails_before_asc(self):
+    harness = self.harness
+    harness.update_state(
+      lambda state: state.update({"update_fields_help_mode": "unsupported"})
+    )
+    result = harness.run_tool("rotate")
+    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+    self.assertIn("partial: 0/3 apps updated; source_version=1", result.stdout)
+    self.assertIn("reason: monosecret_update_fields_unsupported", result.stdout)
+    state = harness.rotation_state()
+    self.assertEqual(state["status"], "partial")
+    self.assertEqual(state["last_error"], "monosecret_update_fields_unsupported")
+    self.assertIsNone(state["source"]["certificate_sha256"])
+    self.assertEqual(state["pre_write_versions"], {})
+    self.assertEqual(state["apps"]["alpha"]["status"], "pending")
+    help_calls = harness.update_fields_help_calls()
+    self.assertEqual(len(help_calls), 1)
+    harness.assert_update_fields_help_call(help_calls[0])
+    item_calls = harness.item_version_calls()
+    self.assertEqual(len(item_calls), 1)
+    harness.assert_item_version_call(item_calls[0])
+    self.assertEqual(harness.config_calls(), [])
+    self.assertEqual(harness.export_calls(), [])
+    self.assertEqual(harness.update_fields_calls(), [])
+    self.assertEqual(harness.asc.requests, [])
+    self.assertEqual(harness.asc.profiles, [])
+    self.assertEqual(harness.destination_entry(ALPHA_ITEM_ID)["version"], 1)
+    self.assertEqual(
+      harness.destination_fields(ALPHA_ITEM_ID)[ALPHA_LABELS["certificate_p12"]],
+      "old-alpha-value",
+    )
+    harness.assert_no_secret_leaks([result])
+
+    harness.update_state(
+      lambda state: state.update({"update_fields_help_mode": "missing_flag"})
+    )
+    missing_flag = harness.run_tool("rotate")
+    self.assertEqual(
+      missing_flag.returncode, 1, missing_flag.stdout + missing_flag.stderr
+    )
+    self.assertIn("partial: 0/3 apps updated; source_version=1", missing_flag.stdout)
+    self.assertIn(
+      "reason: monosecret_update_fields_unsupported", missing_flag.stdout
+    )
+    self.assertEqual(len(harness.update_fields_help_calls()), 2)
+    for call in harness.update_fields_help_calls():
+      harness.assert_update_fields_help_call(call)
+    self.assertEqual(len(harness.item_version_calls()), 2)
+    self.assertEqual(harness.config_calls(), [])
+    self.assertEqual(harness.export_calls(), [])
+    self.assertEqual(harness.update_fields_calls(), [])
+    self.assertEqual(harness.asc.requests, [])
+    self.assertEqual(harness.asc.profiles, [])
+    self.assertEqual(harness.destination_entry(ALPHA_ITEM_ID)["version"], 1)
+    self.assertEqual(
+      harness.destination_fields(ALPHA_ITEM_ID)[ALPHA_LABELS["certificate_p12"]],
+      "old-alpha-value",
+    )
+    state = harness.rotation_state()
+    self.assertEqual(state["status"], "partial")
+    self.assertEqual(state["last_error"], "monosecret_update_fields_unsupported")
+    harness.assert_no_secret_leaks([result, missing_flag])
 
   def test_update_nonzero_after_apply_requires_reconciliation_for_prior_failed_checkpoint(self):
     harness = self.harness
