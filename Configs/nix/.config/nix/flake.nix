@@ -3,6 +3,9 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
+    # Last known-good nixpkgs, for packages current unstable cannot build. The
+    # rev in the URL stops `nix flake update` from moving it.
+    nixpkgs-holdback.url = "github:NixOS/nixpkgs/1e69be93f90631933f1b6cb823bc985c152d2575";
     darwin.url = "github:nix-darwin/nix-darwin/master";
     darwin.inputs.nixpkgs.follows = "nixpkgs";
     home-manager.url = "github:nix-community/home-manager/master";
@@ -58,6 +61,7 @@
       darwin,
       home-manager,
       nixpkgs,
+      nixpkgs-holdback,
       ifiokjr-nixpkgs,
       devenv,
       nix-homebrew,
@@ -208,6 +212,27 @@
               meta = prev.starship.meta;
             };
 
+          # clang 23 rejects MacNative.m declaring IOSurfaceRef (already a
+          # pointer) as a pointer to it. gfxstream sits under podman so it fails
+          # the whole system. Same fix as
+          # https://github.com/NixOS/nixpkgs/pull/607718; the guard makes this
+          # a no-op once nixpkgs carries that fix, after which it can be
+          # deleted. Older clang builds the upstream package, which is
+          # prebuilt, so it is left alone.
+          gfxstream = prev.gfxstream.overrideAttrs (
+            old:
+            prev.lib.optionalAttrs (
+              prev.lib.versionAtLeast prev.stdenv.cc.version "22"
+              && !prev.lib.hasInfix "MacNative.m" (old.postPatch or "")
+            ) {
+              postPatch = (old.postPatch or "") + ''
+                substituteInPlace host/gl/glestranslator/EGL/MacNative.m \
+                  --replace-warn 'IOSurfaceRef* surface = (IOSurfaceRef*)iosurface;' \
+                    'IOSurfaceRef surface = (IOSurfaceRef)iosurface;'
+              '';
+            }
+          );
+
           # vfkit is used as-is: the pinned nixpkgs has vfkit 0.6.3 and krunkit
           # prebuilt on cache.nixos.org, so the local cctools `ld` crash on
           # macOS 26 (which an earlier override worked around) never runs.
@@ -319,6 +344,19 @@
             };
         };
 
+      # Packages taken from `nixpkgs-holdback`. Remove an entry once unstable
+      # builds it again; drop the input when none are left.
+      holdbackOverlay =
+        _final: prev:
+        let
+          held = nixpkgs-holdback.legacyPackages.${prev.stdenv.hostPlatform.system};
+        in
+        {
+          # 0.7.1 vendors sqlx-postgres 0.7.4, which rustc 1.100 rejects
+          # (never-type fallback). Same version, prebuilt on cache.nixos.org.
+          inherit (held) lsp-ai;
+        };
+
       # Overlay consulted by `dot rebuild`'s auto-recovery: when an upstream
       # package's test suite fails in the sandboxed Nix build (e.g. setuid /
       # permission tests that can't pass as non-root `nixbld`), the rebuild
@@ -353,6 +391,7 @@
       sharedOverlays = [
         bunOverlay
         darwinWorkaroundsOverlay
+        holdbackOverlay
         disableChecksOverlay
       ];
 

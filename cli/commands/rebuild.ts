@@ -18,7 +18,7 @@ import {
 	writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import {
 	detectArch,
 	findExecutable,
@@ -1440,8 +1440,48 @@ async function restoreFlakeLock(
 	await writeFile(lockPath, previousLock, "utf8");
 }
 
+/** Read the committed flake.lock, or null when unavailable or untracked. */
+async function readCommittedFlakeLock(
+	context: RebuildContext,
+): Promise<string | null> {
+	const result = await runCommand(
+		["git", "-C", context.flakeDir, "show", "HEAD:./flake.lock"],
+		{
+			cwd: context.dotfilesDir,
+			stdin: "null",
+			stdout: "piped",
+			stderr: "null",
+		},
+	).catch(() => null);
+	if (!result?.success) return null;
+	return result.stdout ?? null;
+}
+
+function validationBuildSpec(
+	context: RebuildContext,
+	config: Pick<MachineConfig, "system" | "username">,
+	nix: string,
+): RebuildAttemptSpec {
+	return {
+		args: withSudoIfNeeded(context, [
+			nix,
+			"build",
+			"--no-link",
+			"--impure",
+			"--no-write-lock-file",
+			`${context.flakeDir}#${systemDerivationAttr(config)}`,
+		]).args,
+		context,
+		extraEnv: nixEnv(context),
+		ulimit: process.platform === "darwin",
+	};
+}
+
 /** Restore the pre-update lock and report why the update was discarded. */
 async function rollbackFlakeUpdate(
+	context: RebuildContext,
+	config: Pick<MachineConfig, "system" | "username">,
+	nix: string,
 	lockPath: string,
 	previousLock: string | null,
 	reason: string,
@@ -1459,12 +1499,47 @@ async function rollbackFlakeUpdate(
 	}
 
 	await restoreFlakeLock(lockPath, previousLock);
+	const committedLock = await readCommittedFlakeLock(context);
+	if (committedLock === null || committedLock === previousLock) {
+		printWarning(
+			`Updated flake inputs ${reason}; restored the previous flake.lock and continuing with the existing inputs. Fix the error above, then re-run dot rebuild --update.`,
+		);
+		return {
+			checked: false,
+			detail: `updated flake inputs ${reason}; restored previous flake.lock`,
+			disabledChecks: new Set(),
+			status: "ROLLED_BACK",
+		};
+	}
+
 	printWarning(
-		`Updated flake inputs ${reason}; restored the previous flake.lock and continuing with the existing inputs. Fix the error above, then re-run dot rebuild --update.`,
+		`Updated flake inputs ${reason}; the restored previous flake.lock differs from the committed one, so validating it before continuing`,
+	);
+	const build = await runWithCheckRetry(
+		validationBuildSpec(context, config, nix),
+	);
+	if (build.ok) {
+		return {
+			checked: false,
+			detail:
+				`updated flake inputs ${reason}; kept the restored uncommitted flake.lock (validated)`,
+			disabledChecks: build.disabled,
+			status: "ROLLED_BACK",
+		};
+	}
+
+	const savedPath = join(
+		tmpdir(),
+		`dot-rebuild-flake.lock-${crypto.randomUUID()}.bak`,
+	);
+	await writeFile(savedPath, previousLock, "utf8");
+	await writeFile(lockPath, committedLock, "utf8");
+	printWarning(
+		`The restored uncommitted flake.lock also failed to build (exit ${build.code}); replaced it with the committed flake.lock and saved the previous content to ${savedPath}`,
 	);
 	return {
 		checked: false,
-		detail: `updated flake inputs ${reason}; restored previous flake.lock`,
+		detail: `updated flake inputs ${reason}; the restored uncommitted flake.lock also failed to build (exit ${build.code}), so the committed flake.lock is now in place (previous lock saved to ${savedPath})`,
 		disabledChecks: new Set(),
 		status: "ROLLED_BACK",
 	};
@@ -1535,6 +1610,9 @@ export async function updateFlakeInputs(
 		const check = await runFlakeCheck(context, nix);
 		if (!check.ok) {
 			return await rollbackFlakeUpdate(
+				context,
+				config,
+				nix,
 				lockPath,
 				previousLock,
 				`failed flake check (exit ${check.code})`,
@@ -1543,21 +1621,14 @@ export async function updateFlakeInputs(
 	}
 
 	printInfo("Building the updated target configuration");
-	const build = await runWithCheckRetry({
-		args: withSudoIfNeeded(context, [
-			nix,
-			"build",
-			"--no-link",
-			"--impure",
-			"--no-write-lock-file",
-			`${context.flakeDir}#${systemDerivationAttr(config)}`,
-		]).args,
-		context,
-		extraEnv: nixEnv(context),
-		ulimit: process.platform === "darwin",
-	});
+	const build = await runWithCheckRetry(
+		validationBuildSpec(context, config, nix),
+	);
 	if (!build.ok) {
 		return await rollbackFlakeUpdate(
+			context,
+			config,
+			nix,
 			lockPath,
 			previousLock,
 			`failed to build (exit ${build.code}); build log: ${build.logPath}`,
@@ -2131,9 +2202,31 @@ async function maybeCheckFlake(
 	});
 }
 
-function exitFailedBuild(result: CheckRetryResult): never {
+async function exitFailedBuild(
+	context: RebuildContext,
+	result: CheckRetryResult,
+): Promise<never> {
 	printError(
 		`Rebuild failed (exit code ${result.code}). Build log: ${result.logPath}`,
+	);
+	const lockPath = join(context.flakeDir, "flake.lock");
+	const [currentLock, committedLock] = await Promise.all([
+		readFile(lockPath, "utf8").catch(() => null),
+		readCommittedFlakeLock(context),
+	]);
+	if (
+		currentLock !== null && committedLock !== null &&
+		currentLock !== committedLock
+	) {
+		const relativeLockPath = relative(context.dotfilesDir, lockPath);
+		printWarning(
+			`flake.lock differs from the committed version; restore it with: git -C ${
+				shellQuote(context.dotfilesDir)
+			} restore ${shellQuote(relativeLockPath)}`,
+		);
+	}
+	printInfo(
+		"dot self install rebuilds the dot CLI from the checkout without needing a successful rebuild",
 	);
 	process.exit(result.code || 1);
 }
@@ -2160,7 +2253,7 @@ async function runRebuild(
 			ulimit: true,
 			extraEnv: nixEnv(context),
 		}, disabledChecks);
-		if (!result.ok) exitFailedBuild(result);
+		if (!result.ok) await exitFailedBuild(context, result);
 		printSuccess("Configuration rebuilt successfully");
 		printInfo(
 			"Both system (darwin) and user (home-manager) configurations have been updated.",
@@ -2190,7 +2283,7 @@ async function runRebuild(
 			USER: config.username,
 		},
 	}, disabledChecks);
-	if (!result.ok) exitFailedBuild(result);
+	if (!result.ok) await exitFailedBuild(context, result);
 	printSuccess("Configuration rebuilt successfully");
 	printInfo("Home-manager configuration has been updated.");
 }

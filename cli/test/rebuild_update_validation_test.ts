@@ -8,6 +8,7 @@ import {
 	systemDerivationAttr,
 	updateFlakeInputs,
 } from "../commands/rebuild.ts";
+import { runCommand } from "../lib/config.ts";
 import {
 	type ManagedSkillSource,
 	verifyManagedSkillDeployment,
@@ -47,6 +48,12 @@ case "$1" in
     printf '%s\\n' "$*" >> ./build-args
     printf '%s\\n' "\${DOT_DISABLE_CHECKS_PKGS:-}" >> ./build-envs
     if [ -f ./build-fails ]; then exit 1; fi
+    if [ -f ./build-fails-for ]; then
+      while IFS= read -r marker; do
+        [ -n "$marker" ] || continue
+        if grep -qF -- "$marker" ./Configs/nix/.config/nix/flake.lock; then exit 1; fi
+      done < ./build-fails-for
+    fi
     if [ -f ./build-check-fails ] && [ ! -f ./build-retried ]; then
       : > ./build-retried
       echo "error: cannot build '/nix/store/0123456789abcdef0123456789abcdef-failing-pkg-1.2.3.drv'" >&2
@@ -98,6 +105,53 @@ async function fixture(
 
 async function readLock(f: Fixture): Promise<string> {
 	return await readFile(join(f.context.flakeDir, "flake.lock"), "utf8");
+}
+
+async function git(
+	dir: string,
+	args: string[],
+	env?: Record<string, string>,
+): Promise<string> {
+	const result = await runCommand(["git", ...args], {
+		cwd: dir,
+		env,
+		stdin: "null",
+		stdout: "piped",
+		stderr: "null",
+	});
+	if (!result.success) {
+		throw new Error(`git ${args.join(" ")} failed with exit ${result.code}`);
+	}
+	return result.stdout ?? "";
+}
+
+/**
+ * Make the fixture a git repo whose HEAD commits `committedLock`, then leave
+ * `workingLock` on disk. Uses commit-tree with author env vars so no git
+ * config (identity or signing) is written or changed.
+ */
+async function initGitLock(
+	f: Fixture,
+	committedLock: string,
+	workingLock: string,
+): Promise<void> {
+	const lockPath = join(f.context.flakeDir, "flake.lock");
+	await writeFile(lockPath, committedLock, "utf8");
+	await git(f.dir, ["init", "-q", "-b", "main"]);
+	await git(f.dir, ["add", "Configs/nix/.config/nix/flake.lock"]);
+	const tree = (await git(f.dir, ["write-tree"])).trim();
+	const commit = (await git(
+		f.dir,
+		["commit-tree", tree, "-m", "init"],
+		{
+			GIT_AUTHOR_EMAIL: "test@example.com",
+			GIT_AUTHOR_NAME: "Test",
+			GIT_COMMITTER_EMAIL: "test@example.com",
+			GIT_COMMITTER_NAME: "Test",
+		},
+	)).trim();
+	await git(f.dir, ["update-ref", "refs/heads/main", commit]);
+	await writeFile(lockPath, workingLock, "utf8");
 }
 
 async function exists(path: string): Promise<boolean> {
@@ -173,6 +227,93 @@ test("updateFlakeInputs restores the previous lock when the build fails", async 
 		expect(result.detail).toContain("restored previous flake.lock");
 		expect(await readLock(f)).toBe("old-lock");
 		expect(await readLines(join(f.dir, "build-envs"))).toEqual([""]);
+	} finally {
+		await rm(f.dir, { recursive: true, force: true });
+	}
+});
+
+test("updateFlakeInputs falls back to the committed lock when the uncommitted lock is broken", async () => {
+	const f = await fixture("broken-lock", "new-lock");
+	const logs: string[] = [];
+	const consoleSpy = spyOn(console, "log").mockImplementation(
+		(...args: unknown[]) => {
+			logs.push(args.map(String).join(" "));
+		},
+	);
+	try {
+		await initGitLock(f, "committed-lock", "broken-lock");
+		await writeFile(
+			join(f.dir, "build-fails-for"),
+			"new-lock\nbroken-lock\n",
+			"utf8",
+		);
+
+		const result = await updateFlakeInputs(f.context, MACHINE, {
+			nixBin: f.nix,
+		});
+
+		expect(result.status).toBe("ROLLED_BACK");
+		expect(result.checked).toBe(false);
+		expect(result.disabledChecks.size).toBe(0);
+		expect(result.detail).toContain("failed to build");
+		expect(result.detail).toContain("committed flake.lock");
+		expect(await readLock(f)).toBe("committed-lock");
+		expect(await readLines(join(f.dir, "build-args"))).toHaveLength(2);
+
+		const savedPath = result.detail.match(/saved to ([^)]+)\)/)?.[1];
+		expect(savedPath).toBeDefined();
+		if (!savedPath) throw new Error("expected saved lock path in detail");
+		expect(savedPath.startsWith(f.dir)).toBe(false);
+		expect(await readFile(savedPath, "utf8")).toBe("broken-lock");
+		const output = logs.join("\n");
+		expect(output).toContain(savedPath);
+		expect(output).toContain("failed to build");
+		await rm(savedPath, { force: true });
+	} finally {
+		consoleSpy.mockRestore();
+		await rm(f.dir, { recursive: true, force: true });
+	}
+});
+
+test("updateFlakeInputs keeps a working uncommitted lock after rolling back", async () => {
+	const f = await fixture("working-lock", "new-lock");
+	try {
+		await initGitLock(f, "committed-lock", "working-lock");
+		await writeFile(join(f.dir, "build-fails-for"), "new-lock\n", "utf8");
+		await writeFile(join(f.dir, "build-check-fails"), "", "utf8");
+
+		const result = await updateFlakeInputs(f.context, MACHINE, {
+			nixBin: f.nix,
+		});
+
+		expect(result.status).toBe("ROLLED_BACK");
+		expect(result.checked).toBe(false);
+		expect([...result.disabledChecks]).toEqual(["failing-pkg"]);
+		expect(result.detail).toContain(
+			"kept the restored uncommitted flake.lock",
+		);
+		expect(await readLock(f)).toBe("working-lock");
+		expect(await readLines(join(f.dir, "build-args"))).toHaveLength(3);
+	} finally {
+		await rm(f.dir, { recursive: true, force: true });
+	}
+});
+
+test("updateFlakeInputs restores a clean lock without an extra build", async () => {
+	const f = await fixture("clean-lock", "new-lock");
+	try {
+		await initGitLock(f, "clean-lock", "clean-lock");
+		await writeFile(join(f.dir, "build-fails-for"), "new-lock\n", "utf8");
+
+		const result = await updateFlakeInputs(f.context, MACHINE, {
+			nixBin: f.nix,
+		});
+
+		expect(result.status).toBe("ROLLED_BACK");
+		expect(result.checked).toBe(false);
+		expect(result.detail).toContain("restored previous flake.lock");
+		expect(await readLock(f)).toBe("clean-lock");
+		expect(await readLines(join(f.dir, "build-args"))).toHaveLength(1);
 	} finally {
 		await rm(f.dir, { recursive: true, force: true });
 	}
