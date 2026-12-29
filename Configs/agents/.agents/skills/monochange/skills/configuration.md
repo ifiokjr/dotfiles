@@ -240,6 +240,346 @@ This filter applies only to the group's changelog file. `monochange notes` and p
 
 Use a group only for packages that genuinely release as one unit. A group collapses several package releases into a single outward release identity, so unrelated packages should stay out.
 
+## Release cohorts
+
+<!-- {=configurationReleaseCohortsSnippet} -->
+
+Use release cohorts to give parts of one repository independent release tracks. The [release cohorts guide](https://monochange.dev/book/guide/18-release-cohorts) walks through a complete setup; this section is the reference. Each `[cohort.<id>]` table lists the packages and groups that release together, with their own pending changesets, versions, and release pull request. Workspaces without these tables are unaffected.
+
+### Set up independent release pull requests
+
+This example gives a backend, a frontend, and an SDK group separate release pull requests. The workspace already declares `[source]` and the packages `server`, `web`, `sdk-js`, `sdk-react`, and `docs`:
+
+```toml
+[group.sdk]
+packages = ["sdk-js", "sdk-react"]
+version_format = "primary"
+
+[cohort.backend]
+members = ["server"]
+
+[cohort.frontend]
+members = ["web"]
+
+[cohort.sdk]
+members = ["sdk"] # the group id, not its packages
+```
+
+No cohort lists `docs`, so it stays in the built-in `default` cohort, which keeps its own release pull request. Do not declare `[cohort.default]`.
+
+These tables are the whole setup:
+
+- **Pull request settings are inherited** from `[source.pull_requests]`, and `strategy` is already `"rolling"` by default. Branches, titles, and labels are made distinct for you. Add `[cohort.<id>.pull_requests]` only for a value that must differ, such as `title` or `labels`. `enabled`, `base`, `branch_prefix`, and `sync` always apply to the whole repository.
+- **GitHub's `Latest` badge** follows the cohort that holds the `version_format = "primary"` owner, here `sdk`, or `default` when there is none. Set `latest = true` on at most one cohort, and only to move the badge. `latest = false` opts a cohort out.
+- **Each changeset file targets one cohort.** When you select packages from several cohorts, `monochange create` writes one file for each. Split an existing mixed file yourself: keep every bump, and give each file only the details about its own packages.
+
+### Freeze the releases of a busy cohort
+
+A cohort whose release pull request goes stale before CI finishes can use [frozen release cuts](https://monochange.dev/book/guide/16-frozen-release-cuts) while the others stay rolling. This freezes only the backend's releases:
+
+```toml
+[cohort.backend.pull_requests]
+strategy = "cut"
+
+[source.releases]
+branches = ["main", "release/*"] # cuts are tagged and published from release/*
+```
+
+`release/*` in `monochange.toml` also covers `release/backend/v1.2.0`. In a GitHub Actions `branches` filter, `*` stops at a slash, so write `release/**` there.
+
+- **Each cohort has at most one open cut**, from `<branch_prefix>/backend/<cut_id>` into the frozen `release/backend/<cut_id>`. Status banners and `/refresh` concern only that cohort.
+- **`strategy = "cut"` in `[source.pull_requests]`** also applies to `default` and to every cohort that does not set its own `strategy`. Set `"rolling"` on the cohorts that should not cut.
+- **Custom branches need `{{ cohort }}`.** When more than one cohort cuts, validation rejects a `branch_template` without it, because two cohorts can release the same version.
+- **Start every release job from a clean checkout of the base branch.** monochange refuses to commit one cohort's release on another cohort's release branch.
+- **When you move a cohort from rolling to cut,** merge or close its release pull request and delete the `<branch_prefix>/<cohort>` branch first. Git cannot store that branch next to `<branch_prefix>/<cohort>/<cut_id>`.
+
+### Check ownership and preview each cohort
+
+Formatting is optional and rewrites the whole `monochange.toml`. If your task allows that, do it before the checks. Run `monochange format` to sort cohort tables and members, then `monochange format --check` to verify.
+
+After your last edit, run the checks in this order:
+
+```bash
+monochange step validate
+monochange cohorts list
+monochange preview --cohort all --format json
+```
+
+If you edit anything after that, even with `monochange format`, the results are out of date: run `validate`, `cohorts list`, and every preview again. Start with `validate`, because `cohorts list` also prints some setups that validation rejects. `monochange step validate` has no `--format` option; the other two accept `--format json`. The list shows the members, pending changesets, release branch, policy, and `latest` of each cohort. The preview prints one `{cohort, plan}` entry per cohort.
+
+If a dependency blocks one cohort, `--cohort all` fails without printing any plan. The error names the blocked cohort and the dependency. Preview each cohort that `monochange cohorts list` shows as pending, including `default`. Skip the others, because a single-cohort preview fails when nothing is pending:
+
+```bash
+monochange preview --cohort backend --format json
+monochange preview --cohort sdk --format json
+monochange preview --cohort default --format json
+```
+
+Previews never change manifests, changelogs, changesets, or release records (unless you pass `--release-json`). `--cohort all` writes nothing. A single-cohort preview can write caches to `.monochange/local/`, which is ignored, so leave them there. Never delete `.monochange/` to clean up, because it can hold committed release records and prerelease state. Always pass `--cohort`: `monochange preview` stops without it, and `monochange next` shows only the `default` cohort.
+
+| Question                                          | Command                                      |
+| ------------------------------------------------- | -------------------------------------------- |
+| Which cohorts have changesets waiting to release? | `monochange cohorts list`                    |
+| Which cohorts need a new release job since a ref? | `monochange cohorts affected --since "$REF"` |
+
+The answers differ. A cohort with older changesets is pending but not affected. A cohort that just lost its last changeset is affected but has nothing pending, and its job closes the release pull request.
+
+### Choose what happens to dependents in other cohorts
+
+Set `cross_cohort_bumps` on the cohort that **depends on** another cohort's packages. For example, if `sdk-js` depends on `server`, this stops a backend release that would also bump the SDK:
+
+```toml
+[cohort.sdk]
+members = ["sdk"]
+cross_cohort_bumps = "error"
+```
+
+While a backend change is pending, the `backend` preview then fails by design, and `sdk` can still release. To release both together, put them in one cohort instead. Omit the key to use `"handoff"`:
+
+<!-- {/configurationReleaseCohortsSnippet} -->
+
+<!-- {=releaseCohortBumpPolicies} -->
+
+| Policy                | When a dependency in another cohort is released                                                                                                                                                              |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `"handoff"` (default) | Adds a `.changeset/handoff-<hash>.md` patch changeset for the dependent packages, and updates their dependency constraints when those exclude the new version. The `default` cohort always uses this policy. |
+| `"ignore"`            | Leaves the cohort alone, and warns when one of its dependency constraints excludes the new version.                                                                                                          |
+| `"error"`             | Stops the other cohort's release before anything is written, and names each blocked dependency.                                                                                                              |
+
+<!-- {/releaseCohortBumpPolicies} -->
+
+<!-- {=configurationReleaseCohortsDetails} -->
+
+A handoff never releases the dependent package itself: the package keeps its version, and its own pending changesets stay in place. For example, when `sdk` depends on `api-types`, releasing `api-types` 2.0.0 adds this file, which the `sdk` cohort's next release consumes like any other changeset:
+
+```markdown
+---
+sdk:
+  bump: patch
+  caused_by: ["api-types"]
+---
+
+# Updated `api-types` to 2.0.0
+```
+
+- Edit the generated changeset if the dependent package needs a larger bump or a better note. Describe the package's own changes in a separate changeset, so that they also reach its dependents when cohorts depend on each other.
+- Each released package normally adds one changeset per dependent cohort. Preparing the same release again produces the same file names.
+- Cohorts can depend on each other in a cycle, for example through development dependencies. `caused_by` then also lists the earlier releases, and a bump is never handed back to a package or group that caused it. A new change in any of the cohorts still goes around once. If separate causes led to one release, each cause gets its own changeset.
+- The release record lists the generated files under `handoff_changesets`.
+- If the releasing cohort uses `strategy = "cut"`, the file and the new version reach the base branch together, when the sync pull request is merged. Until then the dependent package releases without them, and keeps the constraint it has. `monochange cohorts list` shows the files that wait.
+- Each constraint is checked on its own. If a package lists the same dependency for production and development, only the ranges that exclude the new version change.
+- A warning names every constraint that needs a manual check: tags, URLs, and other values that are not version ranges, and Go requirements on another major version, because the import path changes too. Local paths are left alone.
+- Prereleases add no handoff changesets and do not change other cohorts' constraints.
+- Dependencies that do not propagate, such as those with `parent_bump = "none"`, are not handed off.
+- Versions in the root `[workspace.dependencies]` table are updated to the new version under every policy, even when their range already allows it, because the whole Cargo workspace shares them.
+
+### All cohort keys
+
+`[cohort.<id>]` accepts these keys. Packages and groups that no cohort lists use the default column, because `default` has no table of its own:
+
+| Key                  | Default                                                                                     | What it does                                                                                  |
+| -------------------- | ------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| `members`            | Required, at least one                                                                      | The package and group ids that release together.                                              |
+| `latest`             | `true` for the cohort with the `version_format = "primary"` owner, or `default` without one | Gives the GitHub `Latest` badge to this cohort's releases. At most one cohort can set `true`. |
+| `cross_cohort_bumps` | `"handoff"`                                                                                 | What happens to this cohort when a dependency in another cohort is released.                  |
+| `pull_requests`      | Every key inherited                                                                         | This cohort's release pull request settings, listed below.                                    |
+
+Each key of `[cohort.<id>.pull_requests]` that you leave out comes from the same key in `[source.pull_requests]`. The default applies when neither sets it. A list such as `labels` replaces the inherited one:
+
+| Key                   | Default                                 | What it does                                                                                                                        |
+| --------------------- | --------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `strategy`            | `"rolling"`                             | `"rolling"` rebuilds the pull request on every change. `"cut"` freezes it.                                                          |
+| `title`               | `"chore(release): prepare release"`     | Pull request title. `(<id>)` is appended if it does not contain `{{ cohort }}`.                                                     |
+| `commit_subject`      | The cohort's `title`                    | Subject of the release commit. `(<id>)` is appended the same way.                                                                   |
+| `labels`              | `["release", "automated"]`              | Pull request labels. `release:<id>` is always added.                                                                                |
+| `auto_merge`          | `false`                                 | Asks the provider to merge the pull request when its checks pass.                                                                   |
+| `verified_commits`    | `false`                                 | On GitHub Actions, tries to replace the pushed release commit with one that GitHub verifies.                                        |
+| `body_style`          | `"full"`                                | `"full"` includes the release notes. `"summary"` lists only the targets and changelog paths.                                        |
+| `max_body_chars`      | The provider's limit, `65536` on GitHub | Longest pull request body, in characters.                                                                                           |
+| `cut.branch_template` | `"release/{{ cohort }}/{{ cut_id }}"`   | The frozen branch of a cut.                                                                                                         |
+| `cut.trigger`         | `"sticky"`                              | With `"sticky"`, a release run leaves an open cut frozen. With `"manual"`, every release run cuts again, so run it only on request. |
+| `cut.source_commit`   | `"latest_green"`                        | Cuts from the newest base commit whose checks passed. `"head"` uses the newest commit.                                              |
+| `cut.refresh_command` | `"/refresh"`                            | The comment that the status banner tells reviewers to write. Your workflow has to react to it.                                      |
+| `cut.status_banner`   | `true`                                  | Shows in the pull request how far the base branch has moved since the cut.                                                          |
+| `cut.retention`       | `"delete"`                              | Deletes the frozen branch after publishing, or keeps it with `"keep"`.                                                              |
+
+- The `cut.*` keys go in `[cohort.<id>.pull_requests.cut]`. Each one inherits separately from `[source.pull_requests.cut]`, and they only matter when the cohort uses `strategy = "cut"`.
+- The `default` cohort cuts from `release/{{ cut_id }}`, or from `release/{{ cohort }}/{{ cut_id }}` when another cohort cuts too.
+- `enabled`, `base`, `branch_prefix`, and `sync` exist only in `[source.pull_requests]`. Validation rejects them in a cohort.
+
+### Rules for ids and members
+
+- Cohort ids must match `^[a-z0-9]+(?:[-_][a-z0-9]+)*$`. `default`, `release`, and `all` are reserved.
+- Unassigned owners belong to the implicit `default` cohort, configured through `[source.pull_requests]`. Explicit `--cohort default` remains selectable even when every package and group belongs to a named cohort.
+- `members` must be non-empty and disjoint across cohorts; list each `[group.<id>]` as a whole rather than individual group members.
+- Owners that inherit Cargo `[workspace.package].version`, share a `versioned_files` path (including glob matches), or write the same changelog path must stay in one cohort; append-mode `[changelog.outputs.*]` entries cannot span cohorts.
+
+### Run one release job per cohort
+
+Each cohort owns one release pull request:
+
+| Part                     | Named cohort                                                                                                  | `default` cohort                      |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------- | ------------------------------------- |
+| Head branch              | `<branch_prefix>/<cohort>`, whatever the command is called                                                    | `<branch_prefix>/<command>`, as today |
+| Title and commit subject | The effective template with `{{ cohort }}` rendered; `(<cohort>)` is appended when the template never uses it | The configured template               |
+| Labels                   | The effective `labels` plus `release:<cohort>`                                                                | The configured `labels`               |
+| Body                     | Names the cohort, lists pending upstream cohorts, and ends with a hidden marker naming the managing cohort    | The same                              |
+
+Release one cohort per run, for example from a matrix over `monochange cohorts list --format json`. `--cohort all` works only for dry runs.
+
+```bash
+monochange run release-pr --cohort backend
+```
+
+To skip the cohorts whose release pull request is still current, build the matrix from the cohorts that changed since the last push instead:
+
+```bash
+set -euo pipefail
+
+if [[ "${BEFORE:-}" =~ ^0*$ ]]; then
+  # No previous commit: a new branch, or a scheduled or manual run.
+  cohorts="$(monochange cohorts list --format json-min | jq -c '[.cohorts[].id]')"
+else
+  cohorts="$(monochange cohorts affected --since "$BEFORE" --format json-min --jq .affected)"
+fi
+
+echo "cohorts=$cohorts" >> "$GITHUB_OUTPUT" # cohorts=["backend","sdk"]
+```
+
+On GitHub, set `BEFORE` to `${{ github.event.before }}` in the step's `env`, and check out the full history with `fetch-depth: 0`. On a branch's first push it is all zeros, which is not a commit, so the script lists every cohort. That list needs the separate `jq` program, because the built-in `--jq` selects values but cannot build an array.
+
+Read the output into the matrix with `fromJSON`, and skip the matrix job when the list is `[]`. Rerun failed or cancelled jobs, because the next push only compares its own changes. A scheduled or manual run has no `BEFORE`, so it lists every cohort and also catches up.
+
+The release job needs a token as well as permissions: GitHub does not pass its token to `run` steps, so set `GITHUB_TOKEN` on the step that runs monochange. In this job, `cohorts` is the job that runs the script above and has a `cohorts` output:
+
+```yaml
+jobs:
+  release-pr:
+    needs: cohorts
+    if: needs.cohorts.outputs.cohorts != '[]'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        cohort: ${{ fromJSON(needs.cohorts.outputs.cohorts) }}
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - run: npm install --global @monochange/cli
+      - name: set the git identity for release commits
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
+      - run: monochange run release-pr --cohort "$COHORT"
+        env:
+          COHORT: ${{ matrix.cohort }}
+          GITHUB_TOKEN: ${{ github.token }}
+```
+
+- **Both backends** need `GITHUB_TOKEN` and `pull-requests: write`, because monochange closes an empty cohort's pull request with that token, even with `backend = "hosted"`. Without a token, the job of an empty cohort fails.
+- **Local backend:** monochange commits and pushes with git, so it needs `contents: write`, the credentials that `actions/checkout` saves, a git identity, and `fetch-depth: 0` to update an existing release branch. Allow GitHub Actions to create pull requests in the repository's Actions settings. Make sure the repository has each `release:<cohort>` label and any other label you configure.
+- **Hosted backend:** also grant `id-token: write` and set `MONOCHANGE_RELEASE_BACKEND: hosted` in the release step's `env`. Remove the git identity step and set `persist-credentials: false` on the checkout. Keep `contents: write`, which lets the token upload the release files. See [GitHub App installation](https://monochange.dev/book/guide/github-app).
+
+| Change since the ref                                                                                                                       | Affected cohorts                                                            |
+| ------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------- |
+| A changeset was added, edited, renamed, removed, or moved to another cohort                                                                | Its current and previous cohorts, including one that has no changesets left |
+| A cohort's prerelease state or release record                                                                                              | That cohort                                                                 |
+| A file that a pending release writes: manifest, changelog, versioned file, shared lockfile, or a dependency constraint in another cohort   | Every cohort whose release writes it                                        |
+| Another cohort's manifest: the version of a package this cohort depends on, or its dependency on a package this cohort is about to release | The cohort that reads it                                                    |
+| The pending upstream packages or groups that a cohort's release pull request lists                                                         | That cohort, if it has a pending release                                    |
+| `monochange.toml` or `.monochange/overrides.toml`, a ref that is not an ancestor of `HEAD`, or an earlier changeset that cannot be parsed  | Every cohort                                                                |
+| Source files without a changeset                                                                                                           | None                                                                        |
+
+- A cohort whose release cannot be planned is also affected, so that its own job reports the error.
+- Uncommitted and untracked files count as changes. The command writes no files and makes no network requests.
+- After a force push, or on a branch that is behind its base, the ref is not an ancestor. Pass the merge base to compare a branch with its base: `--since "$(git merge-base origin/main HEAD)"`.
+- JSON output has the ids in `affected`, the resolved commit in `since`, and every cohort in `cohorts` with its `reasons`. Each reason has a `kind` (`configuration`, `history`, `changesets`, `release_state`, `release_files`, `upstream_changesets`, `dependencies`, or `planning`) and the changed `paths`. When a cohort's changesets or release state changed, its other reasons are not listed.
+- Tags, dates, and environment variables are not part of the comparison.
+- The command does not analyze source code, but preparing a release does, so a source-only change can raise the bump of a pending release without its cohort being listed. If you rely on that analysis instead of changesets, build the matrix from `monochange cohorts list` on every push.
+
+When the selected cohort has nothing to release, `OpenReleaseRequest` closes that cohort's open release pull request instead of failing, so do not gate the step on `number_of_changesets`. It only closes a pull request that uses the cohort's exact head branch and base in the same repository and carries the cohort's marker. A pull request without the marker, such as one opened by hand or before cohorts were adopted, is reported and left open. Closing uses the provider API with the workflow's own token, even with `backend = "hosted"`, so on GitHub grant the job `pull-requests: write` and set `GITHUB_TOKEN` on the release step, as in the job above.
+
+On GitHub, a release command also leaves a cohort's open pull request alone when publishing it again would change nothing, so its branch and running checks survive unrelated pushes. There is no release commit, push, or hosted app call. The output says `(skipped)`, and the JSON output has the cohort and its pull request number:
+
+```json
+{ "current_release_request": { "cohort": "sdk", "number": 7 } }
+```
+
+This needs no configuration, but all of these must hold:
+
+- The workflow ends with `PrepareRelease`, an optional `CommitRelease`, and `OpenReleaseRequest`. A `Command` or any other step between or after them always updates the pull request. Steps before `PrepareRelease` are fine.
+- The same command prepared the release, and the workspace has no other changed files.
+- The checkout is at the tip of the base branch, and GitHub confirms that the pull request matches, has no conflicts, and does not have to be up to date with its base.
+
+If any of this is false or unknown, the pull request is updated as usual. A failed lookup, for example without `GITHUB_TOKEN`, prints a warning and also updates it. Dry runs do not look.
+
+### Update a current pull request with `--refresh`
+
+`--refresh` works only on a command that declares it. To update a current pull request anyway, add a `refresh` input to the command's existing `inputs`, and run `monochange run release-pr --cohort sdk --refresh`. The steps do not need to forward it:
+
+```toml
+[cli.release-pr]
+inputs = [
+	# keep the command's other inputs
+	{ name = "refresh", type = "boolean", default = false },
+]
+```
+
+- File contents are not compared. A release commit that was amended by hand but kept its message counts as current until you use `--refresh`.
+- `PrepareRelease` still writes locally before the check: versions, changelogs, and deleted changesets stay uncommitted in the checkout. Running the same command again reuses that prepared release as long as the commit, configuration, and files stay the same. Once any of them changes, `PrepareRelease` stops with an error if one of the cohort's committed changesets is deleted in the checkout, because releasing without it could close or overwrite the pull request. Use a fresh checkout for each run, as CI jobs do, or restore every file the earlier run changed, not only the changesets. To drop a changeset from the release, commit its deletion. Dry runs and other cohorts are not stopped.
+
+monochange refuses to write a release request when a command name would put the `default` cohort on a named cohort's branch, when another cohort's release branch is checked out (including the `default` cohort's `<branch_prefix>/<command>` branch), or when `max_body_chars` is too small for the cohort line and marker in the pull request body.
+
+The pull request body lists every other cohort that has pending changesets for a package or group this release depends on, directly or through other packages:
+
+```markdown
+- cohort: `backend`
+- unreleased changes in upstream cohorts (release them first if this release needs their changes):
+  - `sdk`: `core`
+```
+
+Development dependencies, changesets that only use the `none` bump, and the handoff changesets this release writes are not listed. The list is information only. It is rebuilt on every update, so it goes away once the upstream cohorts are released. If `max_body_chars` leaves too little room, the body names only the cohorts, then only their number, and finally omits the list.
+
+### Publish and keep state per cohort
+
+Before publishing, `monochange publish readiness` checks the registries for every version that a released package requires from another cohort. It warns by default. To stop a release from publishing before its upstream cohorts, block instead and publish only what the resulting artifact calls ready:
+
+```bash
+monochange publish readiness --from HEAD --cross-cohort-dependencies block --output .monochange/local/readiness.json
+monochange step plan-publish-rate-limits --readiness .monochange/local/readiness.json --format json
+```
+
+See [`PublishReadiness`](https://monochange.dev/book/reference/cli-steps/20-publish-readiness#dependencies-on-other-cohorts) for the findings and their limits.
+
+`tag-release`, `publish-release`, `publish-packages`, and `plan-publish-rate-limits` need no `--cohort`: the release record names its cohort, and their JSON output includes `cohort` for a named one. On GitHub, `PublishRelease` sends `make_latest` for every release. Only the cohort marked `latest` takes the `Latest` badge, on its `version_format = "primary"` owner when it has one; drafts and prereleases never do. Without `[cohort.*]`, `make_latest` is not sent.
+
+Each GitHub release of a workspace with cohorts also ends with a hidden HTML comment. It names the cohort and the pull requests whose changesets the release contains, so that monochange.dev marks only their [feedback](https://monochange.dev/book/guide/feedback-agent-builds) as shipped. The comment counts towards `[source.releases].max_body_chars`, and longer notes are shortened to keep it. If you edit a draft before you publish it, leave the comment in place: without it, the release marks all merged feedback of the repository as shipped, and a damaged one marks none.
+
+Prerelease state is committed per cohort, so preparing one cohort never changes another cohort's counters, stable baselines, or reported changesets:
+
+| Cohort                                       | Prerelease state file                        |
+| -------------------------------------------- | -------------------------------------------- |
+| `default`, and workspaces without `[cohort]` | `.monochange/prerelease-state.json`          |
+| `[cohort.<id>]`                              | `.monochange/prerelease-state/<cohort>.json` |
+
+When every member of a cohort, including `default`, graduates to stable, `PrepareRelease` deletes that cohort's file and lists it in `changed_files`, so the release commit carries the deletion. Commit both locations; only `.monochange/local/` is ignored.
+
+Adding, renaming, or removing a cohort changes which file its members use. monochange never moves the entries itself: `prepare-release` stops for the affected cohorts, and `monochange step validate` lists every entry that is in the wrong file. For a workspace that already has prerelease state, move it in the same change that adds `[cohort.<id>]`:
+
+1. Copy `.monochange/prerelease-state.json` to `.monochange/prerelease-state/<cohort>.json` for each cohort named in the error.
+2. In every file, keep only that cohort's own `packages`, `groups`, and `settled_changeset_targets`. Leave the versions and `release_note_changesets` as they are.
+3. Delete a file that has no entries left, then run `monochange step validate`.
+
+A state file that is malformed or has an unsupported `schema_version` stops every cohort, because it could hold any member's series. Restore it from git history rather than deleting it.
+
+A workspace that already defines a `[cli.cohorts]` workflow keeps running it as `monochange cohorts` until it declares its first `[cohort.<id>]`. From then on `monochange cohorts` is the built-in command, and the workflow stays available as `monochange run cohorts`.
+
+<!-- {/configurationReleaseCohortsDetails} -->
+
 ## Versioned files
 
 `versioned_files` lists extra files that `PrepareRelease` should version-stamp. A bare string infers the package ecosystem:
@@ -727,6 +1067,6 @@ For repositories that need build numbers, calendar/date templates, or computed v
 
 ## Formatting
 
-Run `monochange format` after editing the file. It keeps comments and the document header, orders top-level sections, sorts `[package.*]`, `[group.*]`, `[version_scheme.*]`, `[ecosystems.*]`, and `[cli.*]` tables by id, sorts group members, and leaves CLI workflows at the end. Use `monochange format --check` in CI to fail when the file needs formatting without rewriting it.
+Run `monochange format` after editing the file. It keeps comments and the document header, orders top-level sections, sorts `[package.*]`, `[group.*]`, `[cohort.*]`, `[version_scheme.*]`, `[ecosystems.*]`, and `[cli.*]` tables by id, sorts group packages and cohort members, and leaves CLI workflows at the end. Use `monochange format --check` in CI to fail when the file needs formatting without rewriting it.
 
 Validate custom workflows with `monochange step validate` and inspect them with `monochange help`.
