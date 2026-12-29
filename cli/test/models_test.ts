@@ -157,7 +157,7 @@ test("checked-in models.toml parses cleanly and obeys policy invariants", async 
 		"opencode-go/deepseek-v4.1-flash",
 	);
 	expect(config.tiers.implement.candidates[1].provider).toBe("opencode-go-2");
-	expect(config.tiers.design.candidates[0].model).toBe("claude-opus-5-5");
+	expect(config.tiers.design.candidates[0].model).toBe("claude-opus-5-6");
 	expect(
 		config.tiers.design.candidates.some((candidate) =>
 			candidate.model === "gpt-6.3-astra" &&
