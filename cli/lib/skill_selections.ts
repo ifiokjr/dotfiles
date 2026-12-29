@@ -38,6 +38,7 @@ import { MONOCHANGE_SOURCE } from "./monochange.ts";
 import { PATROL_SOURCE } from "./patrol.ts";
 import { PINA_SOURCE } from "./pina.ts";
 import { PSTACK_SOURCE } from "./pstack.ts";
+import { SCULTA_SOURCE } from "./sculta.ts";
 import { SECURITY_AUDIT_SOURCE } from "./security_audit.ts";
 import { SLOPPER_SOURCE } from "./slopper.ts";
 
@@ -98,6 +99,11 @@ export const SKILL_COLLECTIONS: readonly SkillCollection[] = [
 		id: "slopper",
 		summary: "Slopper (slopper.day) launches",
 		source: SLOPPER_SOURCE,
+	},
+	{
+		id: "sculta",
+		summary: "Sculta headless 3D modelling",
+		source: SCULTA_SOURCE,
 	},
 ];
 
