@@ -132,3 +132,9 @@ test("sculta deployment verification checks shared and Pi paths", async () => {
 		await rm(tempDir, { recursive: true, force: true });
 	}
 });
+
+test("sculta sync sends a generic User-Agent", () => {
+	// The User-Agent goes to GitHub with every sync request, so it must not
+	// identify the person or machine running it.
+	expect(SCULTA_SOURCE.userAgent).toBe("sculta-skill-sync");
+});

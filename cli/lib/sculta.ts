@@ -7,8 +7,8 @@ import {
 } from "./managed_skills.ts";
 
 // Sculta ships its agent skill in the CLI repository. Tracking the latest
-// release keeps the skill on the same version as the `sculta` binary that
-// ifiokjr/nixpkgs packages from that release's archives.
+// release keeps the skill on a released version. The `sculta` binary is pinned
+// separately by the ifiokjr-nixpkgs flake input, so the two can differ.
 const SCULTA_SOURCE: ManagedSkillSource = {
 	compatibilityRoots: [".pi/agent/skills"],
 	channel: "release",
@@ -24,7 +24,7 @@ const SCULTA_SOURCE: ManagedSkillSource = {
 	],
 	tempPrefix: "dot-sculta-",
 	transactionLabel: "sculta",
-	userAgent: "ifiokjr-dotfiles-sculta-skill-sync",
+	userAgent: "sculta-skill-sync",
 };
 
 export const SCULTA_SKILLS = SCULTA_SOURCE.skills.map((skill) => skill.name);
