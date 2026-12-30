@@ -71,6 +71,7 @@ note = "OpenAI frontier adversarial reviewer (sol-loop)"
 
 [council.members.options]
 reasoningEffort = "high"
+serviceTier = "default"
 
 [tiers.simple]
 description = "Quick single-file edits, triage, formatting, summaries, lightweight lookups"
@@ -143,6 +144,7 @@ note = "Primary computer-use workhorse on Codex"
 
 [tiers.computer-use.candidates.options]
 reasoningEffort = "high"
+serviceTier = "default"
 
 [[tiers.computer-use.candidates]]
 provider = "codex"
@@ -152,6 +154,7 @@ note = "Codex escalation when Terra stalls"
 
 [tiers.computer-use.candidates.options]
 reasoningEffort = "high"
+serviceTier = "default"
 
 [[tiers.computer-use.candidates]]
 provider = "antigravity"
@@ -182,6 +185,7 @@ note = "Reliable underlying workhorse on Codex"
 
 [tiers.long-horizon.candidates.options]
 reasoningEffort = "high"
+serviceTier = "default"
 
 [[tiers.long-horizon.candidates]]
 provider = "codex"
@@ -191,6 +195,7 @@ note = "Codex escalation when Terra fails"
 
 [tiers.long-horizon.candidates.options]
 reasoningEffort = "high"
+serviceTier = "default"
 
 [tiers.performance]
 description = "Performance work: profiling, benchmarking, optimization, and work that combines performance with security"
@@ -212,6 +217,7 @@ note = "Extra-intelligence fallback when Neon is low"
 
 [tiers.performance.candidates.options]
 reasoningEffort = "high"
+serviceTier = "default"
 
 [[tiers.performance.candidates]]
 provider = "claudeAgent"
@@ -233,6 +239,7 @@ note = "Preferred extra-intelligence pick on high: cheap frontier reasoning, nat
 
 [tiers.judgment.candidates.options]
 reasoningEffort = "high"
+serviceTier = "default"
 
 [[tiers.judgment.candidates]]
 provider = "antigravity"
@@ -260,6 +267,7 @@ note = "Independent third-provider escalation"
 
 [tiers.judgment.candidates.options]
 reasoningEffort = "high"
+serviceTier = "default"
 
 [tiers.review]
 description = "Adversarial code review, security review, and bug hunting (sol-loop / council; pair with the performance tier's Neon xhigh when performance and security work overlap)"
@@ -281,6 +289,7 @@ note = "Adversarial review loop standard (sol-loop)"
 
 [tiers.review.candidates.options]
 reasoningEffort = "high"
+serviceTier = "default"
 
 [[tiers.review.candidates]]
 provider = "claudeAgent"
@@ -311,6 +320,7 @@ note = "Preferred for video understanding, logos, video/animation, 3D models, an
 
 [tiers.design.candidates.options]
 reasoningEffort = "high"
+serviceTier = "default"
 
 [[tiers.design.candidates]]
 provider = "claudeAgent"
@@ -359,3 +369,4 @@ note = "Codex Terra orchestrator fallback"
 
 [tiers.orchestrate.candidates.options]
 reasoningEffort = "high"
+serviceTier = "default"
