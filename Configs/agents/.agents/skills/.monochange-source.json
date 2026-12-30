@@ -1,6 +1,6 @@
 {
 	"repository": "https://github.com/monochange/monochange",
-	"ref": "v0.27.1",
+	"ref": "monochange_app/v0.8.0",
 	"resolvedSha": "df16e681801c12f6fea548a970399df29af8f9cf",
 	"skills": [
 		"monochange"
