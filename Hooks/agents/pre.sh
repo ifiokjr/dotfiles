@@ -94,6 +94,41 @@ remove_stale_opencode_config() {
 	fi
 }
 
+# ---------------------------------------------------------------------------
+# Remove superseded ZCode config symlinks
+# ---------------------------------------------------------------------------
+# The ZCode harness support was removed from the repo, so Tuckr no longer knows
+# about these files and leaves the deployed symlinks behind as dangling links
+# into the checkout. Remove only those exact links when their target still
+# points into the deleted ZCode config group, then prune directories that are
+# empty. Real files and links to anything else belong to the user and stay.
+remove_stale_zcode_config() {
+	local deployed_root="$HOME/.zcode"
+	local agents_dir="$deployed_root/agents"
+	local deployed_link
+	local target
+
+	for deployed_link in \
+		"$deployed_root/AGENTS.md" \
+		"$agents_dir/deep-auditor.md" \
+		"$agents_dir/performance-auditor.md" \
+		"$agents_dir/security-auditor.md"; do
+		[ -L "$deployed_link" ] || continue
+		target="$(readlink "$deployed_link")"
+		case "$target" in
+		*/Configs/agents/.zcode/*)
+			rm -f "$deployed_link"
+			echo "Removed stale ZCode config symlink: $deployed_link"
+			;;
+		esac
+	done
+
+	# Ignore failures: a non-empty or user-owned directory is left untouched.
+	rmdir "$agents_dir" 2>/dev/null || true
+	rmdir "$deployed_root" 2>/dev/null || true
+}
+
 migrate_computer_use
 migrate_monochange
 remove_stale_opencode_config
+remove_stale_zcode_config

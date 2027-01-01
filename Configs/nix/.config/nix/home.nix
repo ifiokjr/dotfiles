@@ -8,7 +8,6 @@
   alwaysOn ? false,
   unattendedSudo ? false,
   dailyRebuild ? false,
-  presets ? [ ],
   ifiokjr-nixpkgs,
   devenv,
   ...
@@ -79,13 +78,6 @@ let
     pkgs.stdenv.hostPlatform.system == "aarch64-darwin"
     || pkgs.stdenv.hostPlatform.system == "aarch64-linux"
     || pkgs.stdenv.hostPlatform.system == "x86_64-linux";
-
-  # The agent-apps preset installs ZCode, whose CLI ships inside the app
-  # bundle. The wrapper makes it available to any process with ~/.local/bin on
-  # PATH, including non-interactive agent runs. The pnpm group owns the agent
-  # CLIs themselves, and `pnpm:global:sync` exposes their wrappers on the same
-  # path, so there is only one installed version to keep current.
-  agentApps = builtins.elem "agent-apps" presets;
 
   # 1Password SSH agent socket path by platform. Headless Linux hosts (such as
   # cloud VMs and CI) do not run the 1Password desktop app, so omit
@@ -371,21 +363,6 @@ in
       };
     }
     (lib.mkIf pkgs.stdenv.hostPlatform.isDarwin {
-      # ZCode ships its CLI inside the app bundle, so point at the bundled binary
-      # instead of adding a second install to keep the two in lockstep.
-      ".local/bin/zcode" = lib.mkIf agentApps {
-        executable = true;
-        text = ''
-          #!/bin/sh
-          cli="/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs"
-          if [ ! -x "$cli" ]; then
-            echo "zcode: $cli is missing; install the ZCode app (agent-apps preset)" >&2
-            exit 127
-          fi
-          exec "$cli" "$@"
-        '';
-      };
-
       # macOS processes without an absolute XDG_CONFIG_HOME and older mbx versions.
       "Library/Application Support/mbx/config.toml" = {
         force = true; # Replace the plain copy of the old policy when its contents change.

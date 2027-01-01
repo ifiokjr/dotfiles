@@ -284,12 +284,13 @@
           # Every version is also wrapped to sanitize an inherited PWD before
           # the real binary starts. Nushell trusts the PWD env var over
           # getcwd(3) and validates it instead of canonicalizing it, so any
-          # parent that spawns `nu` with a trailing slash in PWD (ZCode.app's
-          # integrated terminal does this for workspace directories) bricks
-          # the shell at startup with "$env.PWD contains trailing slashes";
-          # there is no in-session recovery because even `cd` needs a valid
-          # cwd. Trailing slashes are stripped, and a non-absolute PWD is
-          # unset so nushell falls back to the real working directory.
+          # parent that spawns `nu` with a trailing slash in PWD (some editor
+          # and terminal integrations do this when opening a workspace
+          # directory) bricks the shell at startup with "$env.PWD contains
+          # trailing slashes"; there is no in-session recovery because even
+          # `cd` needs a valid cwd. Trailing slashes are stripped, and a
+          # non-absolute PWD is unset so nushell falls back to the real working
+          # directory.
           nushell =
             let
               nushell' =

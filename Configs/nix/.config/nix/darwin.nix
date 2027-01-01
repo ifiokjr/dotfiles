@@ -234,7 +234,6 @@ in
         "claude" # Claude desktop app; the claude CLI comes from the pnpm group
         "cursor" # Cursor editor; the cask also links its `cursor` CLI into /opt/homebrew/bin
         "opencode-desktop" # OpenCode desktop app; the opencode CLI comes from the pnpm group
-        "zcode" # ZCode desktop app; also ships the bundled zcode CLI
       ]
     );
 

@@ -34,7 +34,7 @@ The dedicated flag selects internal preset `locked-down`. Only `nix` qualifies a
 
 ## Active Hooks
 
-- `Hooks/agents/pre.sh`: Preserve a previous Codex-exported Computer Use skill before the managed bridge is deployed.
+- `Hooks/agents/pre.sh`: Preserve a previous Codex-exported Computer Use skill before the managed bridge is deployed, and remove superseded config symlinks.
 - `Hooks/agents/post.sh`: Verify agent tooling and expose dotfiles-managed skills to Codex.
 - `Hooks/nix/post.sh`: rebuild system config after Nix deployment.
 - `Hooks/nushell/post.sh`: generate vendor autoload and configure shell behavior.

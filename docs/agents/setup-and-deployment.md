@@ -56,7 +56,7 @@ The setup script prints a human-readable execution plan before deployment so use
 
 Machine presets are per-machine feature sets stored in `machine.nix`. They are separate from the setup presets above and independent of `lite`, so a CLI-focused machine can opt into exactly the tools its job needs.
 
-- `agent-apps`: installs the AI coding agent suite — Antigravity (desktop app plus the `agy` CLI), Claude (desktop app; the `claude` CLI comes from the pnpm group), Cursor (desktop app; the cask also links its `cursor` CLI), OpenCode (desktop app; the `opencode` CLI comes from the pnpm group), T3 Code (desktop app; the `t3` CLI comes from Nix), and ZCode (desktop app plus its bundled CLI). Intended for fleet machines that run agents, where `lite` still keeps the GUI-heavy personal apps off.
+- `agent-apps`: installs the AI coding agent suite — Antigravity (desktop app plus the `agy` CLI), Claude (desktop app; the `claude` CLI comes from the pnpm group), Cursor (desktop app; the cask also links its `cursor` CLI), OpenCode (desktop app; the `opencode` CLI comes from the pnpm group), and T3 Code (desktop app; the `t3` CLI comes from Nix). Intended for fleet machines that run agents, where `lite` still keeps the GUI-heavy personal apps off.
 
 ```bash
 dot machine add-preset agent-apps

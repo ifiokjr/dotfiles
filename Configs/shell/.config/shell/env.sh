@@ -214,17 +214,6 @@ fi
 pnpmg() { pnpm --dir "${XDG_CONFIG_HOME:-$HOME/.config}/pnpm-global" "$@"; }
 
 # ---------------------------------------------------------------------------
-# ZCode
-# ---------------------------------------------------------------------------
-# zcode runs the CLI bundled inside ZCode.app (macOS only). Arguments pass
-# through untouched.
-if [ "$(uname -s)" = "Darwin" ] && [ -x "/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs" ]; then
-	zcode() {
-		"/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs" "$@"
-	}
-fi
-
-# ---------------------------------------------------------------------------
 # Claude Desktop
 # ---------------------------------------------------------------------------
 # ccd opens a folder as a Claude Code session in Claude Desktop, the way
