@@ -9,9 +9,12 @@
  * Add to Claude:
  *   claude mcp add tart-vm -- deno run -A /path/to/mcp-server-tart.ts
  *
- * Prerequisites (nix-managed):
+ * Prerequisites:
  *   - Apple Silicon Mac, macOS 13+
- *   - tart, sshpass, deno, vncdo (all via nix)
+ *   - tart and deno via nix
+ *   - sshpass and vncdo are intentionally not installed globally (banned by
+ *     tests/security-audit.sh); provide them ephemerally:
+ *     nix shell nixpkgs#deno nixpkgs#sshpass 'nixpkgs#python3Packages.vncdotool' -c deno run -A ...
  *
  * References:
  *   - Tart: https://tart.run

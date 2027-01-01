@@ -160,6 +160,8 @@ in
       lib.optionals (!lite) [
         # Productivity & Communication
         "1password"
+        "chatgpt" # ChatGPT desktop app
+        "claude" # Claude desktop app; the claude CLI comes from the pnpm group
         "discord"
         "figma"
         "setapp"
@@ -182,6 +184,7 @@ in
         "dbeaver-community"
         "gdevelop"
         "ghostty"
+        "grok-build-app" # Grok app (installs Grok Bot.app)
         "opencode-desktop"
         "podman-desktop"
         "react-native-debugger"
@@ -238,12 +241,12 @@ in
     );
 
     # Xcode has no Homebrew cask (Apple distributes it only through the App
-    # Store), so lite desktop machines get it declaratively via `mas`. Each
+    # Store), so desktop machines get it declaratively via `mas`. Each
     # machine must be signed into the App Store first — `mas install` cannot
     # authenticate, and brew bundle fails activation on unsigned-in machines.
     # The `xcodes` CLI in environment.systemPackages remains the tool for
     # pinning non-latest Xcode versions on any machine.
-    masApps = lib.optionalAttrs (isDesktop && lite) {
+    masApps = lib.optionalAttrs isDesktop {
       Xcode = 497799835;
     };
   };
@@ -366,6 +369,38 @@ in
       WorkingDirectory = "/Users/${username}";
       StandardOutPath = "/Users/${username}/.local/state/dotfiles/rebuild.log";
       StandardErrorPath = "/Users/${username}/.local/state/dotfiles/rebuild.log";
+    };
+  };
+
+  # Guard against runaway CPU and memory use. The script is deployed to
+  # ~/.local/bin/cpu-watchdog by the `scripts` Tuckr group, and this agent
+  # samples every 5 minutes from login onward.
+  launchd.user.agents.cpu-watchdog = {
+    script = ''
+      exec /bin/bash "/Users/${username}/.local/bin/cpu-watchdog" run
+    '';
+    serviceConfig = {
+      RunAtLoad = true;
+      KeepAlive = false;
+      StartInterval = 300;
+      ProcessType = "Background";
+      StandardOutPath = "/Users/${username}/.local/state/cpu-watchdog/launchd.out.log";
+      StandardErrorPath = "/Users/${username}/.local/state/cpu-watchdog/launchd.err.log";
+    };
+  };
+
+  # Prune idle Rust target/ directories every 30 minutes. The script is
+  # deployed to ~/.local/share/secscan/target-prune.sh by the `scripts` Tuckr
+  # group and redirects its own output to prune.log.
+  launchd.user.agents.secscan-prune = {
+    script = ''
+      exec /bin/zsh "$HOME/.local/share/secscan/target-prune.sh"
+    '';
+    serviceConfig = {
+      RunAtLoad = false;
+      KeepAlive = false;
+      StartInterval = 1800;
+      ProcessType = "Background";
     };
   };
 

@@ -1,0 +1,551 @@
+#!/bin/bash
+#
+# cpu-watchdog — five-minute CPU and memory guard for macOS.
+#
+# Every run samples CPU busy percentage and memory used percentage.
+#   • 3 consecutive runs above 90%  -> dialog: wait one hour or clean up now
+#   • still above 90% an hour later -> clean up automatically
+#
+# Cleanup only touches this user's processes. System daemons, terminals,
+# the active agent harness, and compilers/build tools are never killed.
+#
+# Usage:
+#   cpu-watchdog                run one check (the LaunchAgent calls this)
+#   cpu-watchdog check          sample once, print, change nothing
+#   cpu-watchdog status         state and recent log
+#   cpu-watchdog cleanup        clean up now
+#   cpu-watchdog install        install/refresh the LaunchAgent
+#   cpu-watchdog uninstall      remove the LaunchAgent
+#   cpu-watchdog reset          clear the current incident state
+#
+set -u
+
+export PATH="/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin"
+
+LABEL="com.ifiokjr.cpu-watchdog"
+PLIST_PATH="$HOME/Library/LaunchAgents/$LABEL.plist"
+STATE_DIR="${CPU_WATCHDOG_STATE_DIR:-$HOME/.local/state/cpu-watchdog}"
+STATE_FILE="$STATE_DIR/state"
+LOG_FILE="$STATE_DIR/watchdog.log"
+LOCK_DIR="$STATE_DIR/lock"
+
+CPU_THRESHOLD="${CPU_WATCHDOG_CPU_THRESHOLD:-90}"
+MEM_THRESHOLD="${CPU_WATCHDOG_MEM_THRESHOLD:-90}"
+CONSECUTIVE_LIMIT=3
+AUTO_CLEAN_AFTER=3600
+CLEAN_COOLDOWN=1800
+MAX_CLEANUP_ROUNDS=3
+DIALOG_TIMEOUT="${CPU_WATCHDOG_DIALOG_TIMEOUT:-180}"
+
+MIN_HEAVY_CPU="${CPU_WATCHDOG_MIN_HEAVY_CPU:-40}"
+MIN_HEAVY_RSS_KB=$((1536 * 1024))
+MAX_HEAVY_CPU_KILLS=5
+MAX_HEAVY_MEM_KILLS=3
+MAX_KILLS=200
+TERM_GRACE=10
+
+NO_NOTIFY="${CPU_WATCHDOG_NO_NOTIFY:-0}"
+NO_KILL="${CPU_WATCHDOG_NO_KILL:-0}"
+
+# Commands that must never be killed. Matched against "/" + lowercase command line.
+# The leading slash lets us anchor names to a path segment without needing ^ in
+# the middle of an ERE (BSD awk is picky about that).
+PROTECTED_RE='cpu-watchdog|opencode|t3 code|t3-code|zcode[.]app/contents/macos/zcode|iterm|terminal[.]app|safari[.]app/contents/macos/safari|warp[.]app|kitty|wezterm|alacritty|visual studio code|cursor[.]app/contents/macos|chatgpt[.]app/contents/macos/chatgpt|google chrome[.]app/contents/macos/google chrome'
+PROTECTED_RE="$PROTECTED_RE"'|/launchd([ ]|$)|/windowserver([ ]|$)|/loginwindow([ ]|$)|/dock([ ]|$)|/finder([ ]|$)|/systemuiserver([ ]|$)|/controlcenter([ ]|$)|/notificationcenter([ ]|$)|/distnoted([ ]|$)|/coreaudiod([ ]|$)|/cfprefsd([ ]|$)|/tccd([ ]|$)|/securityd([ ]|$)|/opendirectoryd([ ]|$)|/runningboardd([ ]|$)|/installd([ ]|$)|/syslogd([ ]|$)|/logd([ ]|$)|/usereventagent([ ]|$)|/powerd([ ]|$)|/configd([ ]|$)|/mdnsresponder([ ]|$)|/watchdogd([ ]|$)|/thermalmonitord([ ]|$)|/spindump([ ]|$)|/reportcrash([ ]|$)'
+PROTECTED_RE="$PROTECTED_RE"'|rustc|cargo|clippy|rust-analyzer|sccache|swiftc|swift-frontend|swift-build|swift-driver|xcode|actool|ibtool|clang|/ld([ ]|$)|/ld64([ ]|$)|/\(ld\)|mtlcompilerservice|dsymutil|dart([ ]|$)|flutter|gradle|bazel|ninja|cmake|/make([ ]|$)|javac|kotlinc|/java([ ]|$)|/go([ ]|$)'
+
+PROTECTED_RE_EXPORT="$PROTECTED_RE"
+
+mkdir -p "$STATE_DIR" 2>/dev/null || true
+
+log() {
+  local line
+  line="$(date '+%Y-%m-%d %H:%M:%S') $*"
+  printf '%s\n' "$line" >>"$LOG_FILE"
+  if [ "$(stat -f%z "$LOG_FILE" 2>/dev/null || echo 0)" -gt 1048576 ]; then
+    tail -n 2000 "$LOG_FILE" >"$LOG_FILE.tmp" 2>/dev/null && mv "$LOG_FILE.tmp" "$LOG_FILE"
+  fi
+}
+
+load_state() {
+  CONSECUTIVE=0
+  FIRST_HIGH_TS=0
+  NOTIFIED=0
+  SNOOZE_UNTIL=0
+  LAST_CLEANUP_TS=0
+  CLEANUP_ROUNDS=0
+  LAST_RUN_TS=0
+  if [ -f "$STATE_FILE" ]; then
+    . "$STATE_FILE"
+  fi
+}
+
+save_state() {
+  {
+    printf 'CONSECUTIVE=%s\n' "$CONSECUTIVE"
+    printf 'FIRST_HIGH_TS=%s\n' "$FIRST_HIGH_TS"
+    printf 'NOTIFIED=%s\n' "$NOTIFIED"
+    printf 'SNOOZE_UNTIL=%s\n' "$SNOOZE_UNTIL"
+    printf 'LAST_CLEANUP_TS=%s\n' "$LAST_CLEANUP_TS"
+    printf 'CLEANUP_ROUNDS=%s\n' "$CLEANUP_ROUNDS"
+    printf 'LAST_RUN_TS=%s\n' "$LAST_RUN_TS"
+  } >"$STATE_FILE.tmp"
+  mv "$STATE_FILE.tmp" "$STATE_FILE"
+}
+
+acquire_lock() {
+  if mkdir "$LOCK_DIR" 2>/dev/null; then
+    trap 'rmdir "$LOCK_DIR" 2>/dev/null || true' EXIT
+    return 0
+  fi
+  local age
+  age=$(( $(date +%s) - $(stat -f%m "$LOCK_DIR" 2>/dev/null || echo 0) ))
+  if [ "$age" -gt 900 ]; then
+    rm -rf "$LOCK_DIR"
+    if mkdir "$LOCK_DIR" 2>/dev/null; then
+      trap 'rmdir "$LOCK_DIR" 2>/dev/null || true' EXIT
+      return 0
+    fi
+  fi
+  log "skip: previous run still active"
+  return 1
+}
+
+cpu_busy() {
+  top -l 2 -n 0 -s 1 2>/dev/null | awk '
+    /CPU usage/ && $NF == "idle" { v = $(NF - 1); gsub(/%/, "", v); idle = v }
+    END {
+      if (idle == "") exit 1
+      printf "%.1f", 100 - idle
+    }
+  '
+}
+
+mem_used() {
+  local page_size total
+  page_size=$(sysctl -n hw.pagesize) || return 1
+  total=$(sysctl -n hw.memsize) || return 1
+  vm_stat | awk -v ps="$page_size" -v total="$total" '
+    /^Pages wired down:/                 { w = $4; gsub(/\./, "", w) }
+    /^Pages purgeable:/                  { p = $3; gsub(/\./, "", p) }
+    /^Anonymous pages:/                  { a = $3; gsub(/\./, "", a) }
+    /^Pages occupied by compressor:/     { c = $5; gsub(/\./, "", c) }
+    END {
+      if (a == "" || w == "" || c == "") exit 1
+      used = (a + w + c - p) * ps
+      if (used < 0) used = 0
+      printf "%.1f", used * 100 / total
+    }
+  '
+}
+
+load_avg() {
+  sysctl -n vm.loadavg 2>/dev/null | awk '{ print $2 }'
+}
+
+notify() { # title, message
+  [ "$NO_NOTIFY" = "1" ] && return 0
+  /usr/bin/osascript - "$1" "$2" >/dev/null 2>&1 <<'APPLESCRIPT' || true
+on run argv
+  display notification (item 2 of argv) with title (item 1 of argv)
+end run
+APPLESCRIPT
+}
+
+ask_user() { # message -> "Wait 1 hour" | "Clean up now" | timeout | error
+  [ "$NO_NOTIFY" = "1" ] && { echo timeout; return 0; }
+  /usr/bin/osascript - "$1" <<APPLESCRIPT 2>/dev/null || { echo error; return 0; }
+on run argv
+  set msg to item 1 of argv
+  try
+    set r to display dialog msg with title "CPU Watchdog" buttons {"Wait 1 hour", "Clean up now"} default button "Wait 1 hour" with icon caution giving up after $DIALOG_TIMEOUT
+    if gave up of r then return "timeout"
+    return button returned of r
+  on error
+    return "error"
+  end try
+end run
+APPLESCRIPT
+}
+
+snapshot_processes() { # $1 = output file: pid, sys, cpu, rss_kb, command
+  ps -Aww -o pid= -o ppid= -o uid= -o pcpu= -o rss= -o command= 2>/dev/null | awk \
+    -v myuid="$(id -u)" -v mypid="$$" -v protect="$PROTECTED_RE_EXPORT" '
+      {
+        pid = $1 + 0
+        uid = $3 + 0
+        cpu = $4 + 0
+        rss = $5 + 0
+        cmd = $6
+        for (i = 7; i <= NF; i++) cmd = cmd " " $i
+        if (uid != myuid || pid == mypid || cmd == "") next
+        lc = "/" tolower(cmd)
+        if (lc ~ protect) next
+        sys = (cmd ~ /^\/(System|usr|bin|sbin|Library\/Apple)\//) ? 1 : 0
+        printf "%d\t%d\t%.1f\t%d\t%s\n", pid, sys, cpu, rss, cmd
+      }
+    ' >"$1"
+}
+
+build_candidates() { # $1 snapshot, $2 cpu_high, $3 mem_high, $4 out
+  local snap="$1" cpu_high="$2" mem_high="$3" out="$4"
+  : >"$out"
+
+  # Spawn storms: identical command lines. Keep the oldest copy of each group.
+  : >"$out.storm"
+  awk -F'\t' '
+    {
+      pid = $1; cpu = $3; rss = $4; cmd = $5
+      n[cmd]++
+      total_cpu[cmd] += cpu
+      total_rss[cmd] += rss
+      if (!(cmd in oldest) || pid < oldest[cmd]) oldest[cmd] = pid
+      members[cmd] = members[cmd] " " pid
+    }
+    END {
+      for (cmd in n) {
+        if (n[cmd] >= 20 || (n[cmd] >= 5 && (total_cpu[cmd] >= 50 || total_rss[cmd] >= 2097152))) {
+          m = split(members[cmd], a, " ")
+          for (i = 1; i <= m; i++) {
+            if (a[i] != oldest[cmd]) {
+              printf "%s\t%.1f\t%d\tspawn-storm x%05d\t%s\n", a[i], total_cpu[cmd], total_rss[cmd], n[cmd], cmd
+            }
+          }
+        }
+      }
+    }
+  ' "$snap" >"$out.storm"
+  sort -t"$(printf '\t')" -k4,4 -nr "$out.storm" >>"$out"
+  rm -f "$out.storm"
+
+  if [ "$cpu_high" = "1" ]; then
+    awk -F'\t' -v min="$MIN_HEAVY_CPU" \
+      '$2 == 0 && $3 >= min { printf "%s\t%.1f\t%d\theavy-cpu\t%s\n", $1, $3, $4, $5 }' "$snap" |
+      sort -t"$(printf '\t')" -k2,2 -nr |
+      head -n "$MAX_HEAVY_CPU_KILLS" >>"$out"
+  fi
+
+  if [ "$mem_high" = "1" ]; then
+    awk -F'\t' -v min="$MIN_HEAVY_RSS_KB" \
+      '$2 == 0 && $4 >= min { printf "%s\t%.1f\t%d\theavy-mem\t%s\n", $1, $3, $4, $5 }' "$snap" |
+      sort -t"$(printf '\t')" -k3,3 -nr |
+      head -n "$MAX_HEAVY_MEM_KILLS" >>"$out"
+  fi
+
+  awk -F'\t' '!seen[$1]++' "$out" | head -n "$MAX_KILLS" >"$out.dedup"
+  mv "$out.dedup" "$out"
+}
+
+run_cleanup() { # $1 = reason
+  local reason="${1:-manual}"
+  local now snap cand cpu0 mem0 load0 cpu1 mem1
+  local cpu_high=0 mem_high=0 count=0 killed=0 pid c r why cmd
+  now=$(date +%s)
+  mkdir -p "$STATE_DIR"
+
+  cpu0=$(cpu_busy) || cpu0="?"
+  mem0=$(mem_used) || mem0="?"
+  load0=$(load_avg)
+
+  awk -v c="$cpu0" -v t="$CPU_THRESHOLD" 'BEGIN { exit !(c >= t) }' && cpu_high=1
+  awk -v m="$mem0" -v t="$MEM_THRESHOLD" 'BEGIN { exit !(m >= t) }' && mem_high=1
+
+  snap=$(mktemp "${TMPDIR:-/tmp}/cpu-watchdog.XXXXXX") || return 1
+  cand=$(mktemp "${TMPDIR:-/tmp}/cpu-watchdog.XXXXXX") || { rm -f "$snap"; return 1; }
+
+  snapshot_processes "$snap"
+  build_candidates "$snap" "$cpu_high" "$mem_high" "$cand"
+  count=$(wc -l <"$cand" | tr -d ' ')
+
+  log "cleanup($reason): cpu=${cpu0}% mem=${mem0}% load=${load0} candidates=${count}"
+
+  if [ "$NO_KILL" = "1" ]; then
+    while IFS="$(printf '\t')" read -r pid c r why cmd; do
+      [ -n "$pid" ] && log "  would kill $pid ${c}% ${r}KB $why :: $(printf '%s' "$cmd" | cut -c1-160)"
+    done <"$cand"
+    rm -f "$snap" "$cand"
+    return 0
+  fi
+
+  if [ "$count" -eq 0 ]; then
+    log "cleanup($reason): nothing safe to kill"
+    rm -f "$snap" "$cand"
+    notify "CPU Watchdog" "Still above threshold, but every candidate is protected. Manual intervention needed."
+    return 0
+  fi
+
+  while IFS="$(printf '\t')" read -r pid c r why cmd; do
+    [ -n "$pid" ] || continue
+    if kill -0 "$pid" 2>/dev/null; then
+      log "TERM $pid ${c}% ${r}KB $why :: $(printf '%s' "$cmd" | cut -c1-160)"
+      kill -TERM "$pid" 2>/dev/null && killed=$((killed + 1))
+    fi
+  done <"$cand"
+
+  if [ "$killed" -gt 0 ]; then
+    sleep "$TERM_GRACE"
+    while IFS="$(printf '\t')" read -r pid c r why cmd; do
+      [ -n "$pid" ] || continue
+      if kill -0 "$pid" 2>/dev/null; then
+        log "KILL $pid ${c}% ${r}KB $why :: $(printf '%s' "$cmd" | cut -c1-160)"
+        kill -KILL "$pid" 2>/dev/null || true
+      fi
+    done <"$cand"
+  fi
+
+  cpu1=$(cpu_busy) || cpu1="?"
+  mem1=$(mem_used) || mem1="?"
+  log "cleanup($reason): killed=${killed} cpu=${cpu0}%->${cpu1}% mem=${mem0}%->${mem1}%"
+
+  LAST_CLEANUP_TS=$now
+  CLEANUP_ROUNDS=$((CLEANUP_ROUNDS + 1))
+  if awk -v c="$cpu1" -v m="$mem1" -v ct="$CPU_THRESHOLD" -v mt="$MEM_THRESHOLD" 'BEGIN { exit !(c < ct && m < mt) }'; then
+    CONSECUTIVE=0
+    FIRST_HIGH_TS=0
+    NOTIFIED=0
+    SNOOZE_UNTIL=0
+    CLEANUP_ROUNDS=0
+  fi
+  save_state
+
+  notify "CPU Watchdog" "Cleaned up ${killed} process(es). CPU ${cpu0}% → ${cpu1}%, memory ${mem0}% → ${mem1}%."
+
+  rm -f "$snap" "$cand"
+}
+
+build_message() { # cpu mem load cores minutes checks
+  local cpu="$1" mem="$2" load="$3" cores="$4" minutes="$5" checks="$6" top
+  top=$(ps -Aww -o pcpu= -o command= 2>/dev/null | sort -k1,1 -nr | head -n 4 | awk '
+    {
+      cpu = $1; $1 = ""; sub(/^[ \t]+/, "")
+      printf "  %5.1f%%  %s\n", cpu, substr($0, 1, 70)
+    }
+  ')
+  printf 'CPU %s%% · memory %s%% (threshold %s%%)\nLoad %s on %s cores — above threshold for %s min (%s checks).\n\nTop processes:\n%s\n\nSystem daemons and build tools are never killed.\n' \
+    "$cpu" "$mem" "$CPU_THRESHOLD" "$load" "$cores" "$minutes" "$checks" "$top"
+}
+
+cmd_run() {
+  mkdir -p "$STATE_DIR"
+  acquire_lock || return 0
+  load_state
+
+  local now cpu mem load cores high_cpu=0 high_mem=0 why="" minutes answer msg
+  now=$(date +%s)
+
+  # A sleep, reboot, or long pause breaks the "consecutive" chain.
+  if [ "$LAST_RUN_TS" -gt 0 ] && [ "$((now - LAST_RUN_TS))" -gt 900 ]; then
+    log "gap of $(( (now - LAST_RUN_TS) / 60 )) min since last check; starting a new streak"
+    CONSECUTIVE=0
+    FIRST_HIGH_TS=0
+    NOTIFIED=0
+    SNOOZE_UNTIL=0
+    CLEANUP_ROUNDS=0
+  fi
+  LAST_RUN_TS=$now
+
+  cpu=$(cpu_busy) || { log "error: could not sample CPU"; return 1; }
+  mem=$(mem_used) || { log "error: could not sample memory"; return 1; }
+  load=$(load_avg)
+  cores=$(sysctl -n hw.logicalcpu 2>/dev/null || echo "?")
+
+  awk -v c="$cpu" -v t="$CPU_THRESHOLD" 'BEGIN { exit !(c >= t) }' && high_cpu=1
+  awk -v m="$mem" -v t="$MEM_THRESHOLD" 'BEGIN { exit !(m >= t) }' && high_mem=1
+
+  if [ "$high_cpu" -eq 0 ] && [ "$high_mem" -eq 0 ]; then
+    if [ "$CONSECUTIVE" -gt 0 ]; then
+      log "recovered cpu=${cpu}% mem=${mem}% load=${load}/${cores} after ${CONSECUTIVE} high checks"
+    else
+      log "ok cpu=${cpu}% mem=${mem}% load=${load}/${cores}"
+    fi
+    CONSECUTIVE=0
+    FIRST_HIGH_TS=0
+    NOTIFIED=0
+    SNOOZE_UNTIL=0
+    CLEANUP_ROUNDS=0
+    save_state
+    return 0
+  fi
+
+  CONSECUTIVE=$((CONSECUTIVE + 1))
+  if [ "$FIRST_HIGH_TS" -eq 0 ]; then
+    FIRST_HIGH_TS=$now
+  fi
+  save_state
+
+  [ "$high_cpu" -eq 1 ] && why="cpu"
+  [ "$high_mem" -eq 1 ] && why="${why:+$why+}mem"
+  log "high cpu=${cpu}% mem=${mem}% load=${load}/${cores} streak=${CONSECUTIVE} trigger=${why}"
+
+  # 3 consecutive high checks: ask what to do.
+  if [ "$CONSECUTIVE" -ge "$CONSECUTIVE_LIMIT" ] && [ "$NOTIFIED" -eq 0 ] && [ "$now" -ge "$SNOOZE_UNTIL" ]; then
+    minutes=$(( (now - FIRST_HIGH_TS) / 60 ))
+    msg=$(build_message "$cpu" "$mem" "$load" "$cores" "$minutes" "$CONSECUTIVE")
+    NOTIFIED=1
+    save_state
+    answer=$(ask_user "$msg")
+    case "$answer" in
+      "Clean up now")
+        log "user chose: clean up now"
+        run_cleanup "user"
+        return 0
+        ;;
+      "Wait 1 hour")
+        SNOOZE_UNTIL=$((now + 3600))
+        save_state
+        log "user chose: wait 1 hour"
+        return 0
+        ;;
+      *)
+        log "notification dismissed ($answer); auto cleanup at $(( (FIRST_HIGH_TS + AUTO_CLEAN_AFTER - now) / 60 )) min"
+        ;;
+    esac
+  fi
+
+  # An hour of continuous trouble: clean up without asking.
+  if [ "$CONSECUTIVE" -ge "$CONSECUTIVE_LIMIT" ] &&
+     [ "$((now - FIRST_HIGH_TS))" -ge "$AUTO_CLEAN_AFTER" ] &&
+     [ "$now" -ge "$SNOOZE_UNTIL" ] &&
+     [ "$((now - LAST_CLEANUP_TS))" -ge "$CLEAN_COOLDOWN" ] &&
+     [ "$CLEANUP_ROUNDS" -lt "$MAX_CLEANUP_ROUNDS" ]; then
+    minutes=$(( (now - FIRST_HIGH_TS) / 60 ))
+    log "auto cleanup: high for ${minutes} min, round $((CLEANUP_ROUNDS + 1))/${MAX_CLEANUP_ROUNDS}"
+    notify "CPU Watchdog" "Still above ${CPU_THRESHOLD}% after ${minutes} min. Cleaning up now."
+    run_cleanup "auto"
+    return 0
+  fi
+
+  if [ "$CLEANUP_ROUNDS" -ge "$MAX_CLEANUP_ROUNDS" ]; then
+    log "cleanup rounds exhausted; leaving the machine alone until it recovers"
+  fi
+
+  return 0
+}
+
+cmd_check() {
+  local cpu mem
+  cpu=$(cpu_busy) || cpu="?"
+  mem=$(mem_used) || mem="?"
+  printf 'CPU     %s%% (threshold %s%%)\n' "$cpu" "$CPU_THRESHOLD"
+  printf 'Memory  %s%% (threshold %s%%)\n' "$mem" "$MEM_THRESHOLD"
+  printf 'Load    %s on %s cores\n' "$(load_avg)" "$(sysctl -n hw.logicalcpu 2>/dev/null || echo '?')"
+  printf 'Swap    %s\n' "$(sysctl -n vm.swapusage 2>/dev/null | sed 's/  */ /g')"
+  if awk -v c="$cpu" -v m="$mem" -v ct="$CPU_THRESHOLD" -v mt="$MEM_THRESHOLD" 'BEGIN { exit !(c >= ct || m >= mt) }'; then
+    printf 'Verdict too high\n'
+  else
+    printf 'Verdict ok\n'
+  fi
+}
+
+cmd_status() {
+  mkdir -p "$STATE_DIR"
+  load_state
+  local cpu mem load cores
+  cpu=$(cpu_busy) || cpu="?"
+  mem=$(mem_used) || mem="?"
+  load=$(load_avg)
+  cores=$(sysctl -n hw.logicalcpu 2>/dev/null || echo "?")
+  printf 'CPU      %s%% (threshold %s%%)\n' "$cpu" "$CPU_THRESHOLD"
+  printf 'Memory   %s%% (threshold %s%%)\n' "$mem" "$MEM_THRESHOLD"
+  printf 'Load     %s on %s cores\n' "$load" "$cores"
+  printf 'Streak   %s consecutive high checks' "$CONSECUTIVE"
+  if [ "$FIRST_HIGH_TS" -gt 0 ]; then
+    printf ' since %s' "$(date -r "$FIRST_HIGH_TS" '+%Y-%m-%d %H:%M')"
+  fi
+  printf '\nNotified %s' "$([ "$NOTIFIED" = "1" ] && echo yes || echo no)"
+  if [ "$SNOOZE_UNTIL" -gt 0 ]; then
+    printf ', snoozed until %s' "$(date -r "$SNOOZE_UNTIL" '+%Y-%m-%d %H:%M')"
+  fi
+  printf '\nCleanup  '
+  if [ "$LAST_CLEANUP_TS" -gt 0 ]; then
+    printf 'last %s, round %s/%s\n' "$(date -r "$LAST_CLEANUP_TS" '+%Y-%m-%d %H:%M')" "$CLEANUP_ROUNDS" "$MAX_CLEANUP_ROUNDS"
+  else
+    printf 'never\n'
+  fi
+  printf '\nRecent log:\n'
+  tail -n 10 "$LOG_FILE" 2>/dev/null || printf '  (empty)\n'
+}
+
+cmd_install() {
+  mkdir -p "$STATE_DIR" "$HOME/Library/LaunchAgents"
+  local script_path
+  script_path="$(cd "$(dirname "$0")" 2>/dev/null && pwd)/$(basename "$0")"
+
+  cat >"$PLIST_PATH" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$LABEL</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>$script_path</string>
+    <string>run</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>StartInterval</key><integer>300</integer>
+  <key>ProcessType</key><string>Background</string>
+  <key>StandardOutPath</key><string>$STATE_DIR/launchd.out.log</string>
+  <key>StandardErrorPath</key><string>$STATE_DIR/launchd.err.log</string>
+</dict>
+</plist>
+PLIST
+
+  plutil -lint "$PLIST_PATH" >/dev/null || { echo "plist failed validation"; return 1; }
+
+  launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+  launchctl bootstrap "gui/$(id -u)" "$PLIST_PATH" || return 1
+  launchctl enable "gui/$(id -u)/$LABEL" 2>/dev/null || true
+  launchctl kickstart -k "gui/$(id -u)/$LABEL" 2>/dev/null || true
+
+  echo "installed $LABEL (every 300s)"
+  echo "plist:  $PLIST_PATH"
+  echo "log:    $LOG_FILE"
+}
+
+cmd_uninstall() {
+  launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+  rm -f "$PLIST_PATH"
+  echo "removed $LABEL"
+}
+
+cmd_reset() {
+  mkdir -p "$STATE_DIR"
+  load_state
+  CONSECUTIVE=0
+  FIRST_HIGH_TS=0
+  NOTIFIED=0
+  SNOOZE_UNTIL=0
+  CLEANUP_ROUNDS=0
+  save_state
+  echo "state reset"
+}
+
+usage() {
+  cat <<'EOF'
+cpu-watchdog — five-minute CPU and memory guard for macOS
+
+  cpu-watchdog            run one check (the LaunchAgent calls this)
+  cpu-watchdog check      sample once, print, change nothing
+  cpu-watchdog status     state and recent log
+  cpu-watchdog cleanup    clean up now
+  cpu-watchdog install    install/refresh the LaunchAgent
+  cpu-watchdog uninstall  remove the LaunchAgent
+  cpu-watchdog reset      clear the current incident state
+
+Thresholds: CPU_WATCHDOG_CPU_THRESHOLD=90, CPU_WATCHDOG_MEM_THRESHOLD=90
+EOF
+}
+
+case "${1:-run}" in
+  run)        cmd_run ;;
+  check)      cmd_check ;;
+  status)     cmd_status ;;
+  cleanup)    load_state; run_cleanup "manual" ;;
+  install)    cmd_install ;;
+  uninstall)  cmd_uninstall ;;
+  reset)      cmd_reset ;;
+  help|-h|--help) usage ;;
+  *)          echo "unknown command: $1" >&2; usage; exit 2 ;;
+esac

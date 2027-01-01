@@ -6,7 +6,7 @@ description: >
   to launch a VM, run commands inside it, take screenshots of the GUI, click or
   type in the desktop, run automated tests in a real desktop environment, or
   manage VM lifecycle (create, clone, snapshot, stop, delete). Requires an Apple
-  Silicon Mac with macOS 13+ and Tart installed via Homebrew.
+  Silicon Mac with macOS 13+ and Tart installed via Nix.
 ---
 
 # Tart VM Skill
@@ -25,26 +25,40 @@ The post-deployment hook registers this MCP server automatically when you run:
 tuckr set claude
 ```
 
-Or register manually:
+Or register manually (the server shells out to `sshpass` and `vncdo`, so
+launch it inside the ephemeral `nix shell` described below):
 
 ```bash
-claude mcp add tart-vm -- deno run -A ~/.claude/skills/tart_vm_control/mcp-server-tart.ts
+claude mcp add tart-vm -- nix shell nixpkgs#deno nixpkgs#sshpass 'nixpkgs#python3Packages.vncdotool' -c deno run -A ~/.claude/skills/tart_vm_control/mcp-server-tart.ts
 ```
 
 ---
 
 ## Prerequisites
 
-All dependencies are managed via nix (`home.nix`). No manual installation needed.
+Tart comes from Nix (`darwin.nix`) and Deno from Nix (`home.nix`). `sshpass`
+and `vncdo` (`python3Packages.vncdotool`) are intentionally **not** installed
+globally — `tests/security-audit.sh` bans them from `home.nix` (attack-enablers
+removed by the 2026-10 audit). Provide them ephemerally with `nix shell` only
+while running VM SSH/VNC workflows:
 
-| Requirement  | Details                                        |
-| ------------ | ---------------------------------------------- |
-| **Hardware** | Apple Silicon Mac (M1/M2/M3/M4)                |
-| **Host OS**  | macOS 13.0 (Ventura) or later                  |
-| **Tart**     | Installed via Homebrew (`cirruslabs/cli/tart`) |
-| **Deno**     | Provided by nix                                |
-| **vncdo**    | Provided by nix (VNC-based GUI control)        |
-| **sshpass**  | Provided by nix                                |
+| Requirement  | Details                                                          |
+| ------------ | ---------------------------------------------------------------- |
+| **Hardware** | Apple Silicon Mac (M1/M2/M3/M4)                                  |
+| **Host OS**  | macOS 13.0 (Ventura) or later                                    |
+| **Tart**     | Installed via Nix (`darwin.nix`)                                 |
+| **Deno**     | Provided by Nix (`home.nix`)                                     |
+| **vncdo**    | Not global; ephemeral `nix shell` (`python3Packages.vncdotool`)  |
+| **sshpass**  | Not global; ephemeral `nix shell`                                |
+
+```bash
+# Ephemeral tools for one VM SSH or VNC command
+nix shell nixpkgs#sshpass 'nixpkgs#python3Packages.vncdotool' -c <command>
+
+# MCP server with deno plus both host tools on PATH
+nix shell nixpkgs#deno nixpkgs#sshpass 'nixpkgs#python3Packages.vncdotool' \
+  -c deno run -A ~/.claude/skills/tart_vm_control/mcp-server-tart.ts
+```
 
 ---
 
