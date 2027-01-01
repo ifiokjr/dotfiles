@@ -45,13 +45,14 @@ Steps:
 
 Before launching a repo-bound cloud session:
 
-1. Confirm an **authorized existing provider integration** binds `<owner/name>` to the chosen provider (`--binding-confirmed`). Do not create new OAuth connections automatically.
-2. Run from a clean checkout whose `origin` matches the GitHub `<owner/name>` slug, `HEAD` equals the full 40-hex `--base-sha`, and `refs/heads/<branch>` on `origin` matches `--base-sha` (verified on `run` via `timeout 30s git ls-remote`).
-3. Verify the remote environment's setup and test commands match what the task needs.
-4. Keep credentials, private paths (`/home/...`, `/Users/...`, `~/...`), owner slug, and user info (`ifiokjr`, emails) out of the prompt. Prompts must not start with `-`.
-5. Repo-bound prompts are prefixed with only the branch and full base SHA, instructing the cloud session to verify `HEAD` before making changes.
-6. After completion, verify results and diffs locally in the parent before publishing.
-7. On disconnect or ambiguity, reconnect or cancel in the provider UI/CLI first — **do not launch a duplicate** while the hold is active.
+1. **Reuse or create a hosted project/environment:** check for a suitable authorized provider cloud project/environment and reuse it first. If none exists or fits, create and configure one as needed via supported provider controls within existing approved integrations and repository scope — no new OAuth/access grants, secrets, or paid overages.
+2. Confirm an **authorized existing provider integration** binds `<owner/name>` to the chosen provider (`--binding-confirmed`). Do not create new OAuth connections automatically.
+3. Run from a clean checkout whose `origin` matches the GitHub `<owner/name>` slug, `HEAD` equals the full 40-hex `--base-sha`, and `refs/heads/<branch>` on `origin` matches `--base-sha` (verified on `run` via `timeout 30s git ls-remote`).
+4. Before substantive work, verify the remote environment's binding, setup/toolchain, and test commands with a quick smoke test.
+5. Keep credentials, private paths (`/home/...`, `/Users/...`, `~/...`), owner slug, and user info (`ifiokjr`, emails) out of the prompt. Prompts must not start with `-`.
+6. Repo-bound prompts are prefixed with only the branch and full base SHA, instructing the cloud session to verify `HEAD` before making changes.
+7. Report the reusable project/environment reference (or any blocker) to the parent. After completion, verify results and diffs locally in the parent before publishing.
+8. On disconnect or ambiguity, reconnect or cancel in the provider UI/CLI first — **do not launch a duplicate** while the hold is active.
 
 ## Quota, model pinning, concurrency, and hold rules
 
