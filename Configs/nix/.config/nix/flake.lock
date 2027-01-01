@@ -3,11 +3,11 @@
     "brew-src": {
       "flake": false,
       "locked": {
-        "lastModified": 1798625343,
-        "narHash": "sha256-FSwPE8SQ44/H8z9essp3789iB9ypsf8FBC3py5HJsxc=",
+        "lastModified": 1798798485,
+        "narHash": "sha256-FOngBOdkK2UbUtwFmYt6DRntLdUL2iFLCbCHd8YBxEY=",
         "owner": "Homebrew",
         "repo": "brew",
-        "rev": "511a86eda35d23657af55d18629bb14a289c1688",
+        "rev": "191449decd3bb66e5b71bbaf1f79695965f20484",
         "type": "github"
       },
       "original": {
@@ -168,11 +168,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1798625128,
-        "narHash": "sha256-UJsOFe6Ii5MK8bjpIAvvWugGlc5MQIulBgBoJhVvVmI=",
+        "lastModified": 1798734104,
+        "narHash": "sha256-EBfOTNraBMMW7TN1BMB571D4r5aC3E7eRLOfl+CaSck=",
         "owner": "nix-community",
         "repo": "home-manager",
-        "rev": "92be9b8251824b857fdc27ace1b413b00a3a53d3",
+        "rev": "74d075d0d6b249101f52b7c9c2ad9f3967442931",
         "type": "github"
       },
       "original": {
@@ -201,11 +201,11 @@
     "homebrew-cask": {
       "flake": false,
       "locked": {
-        "lastModified": 1798621498,
-        "narHash": "sha256-Qb3EzgwXWjttn9VOvibuxrMD/mFhLJRuce/L5eYA01w=",
+        "lastModified": 1798794909,
+        "narHash": "sha256-ENl/v8nORES5bZYpwDayCiFtjtwZS7plhKL2x4hV1s8=",
         "owner": "homebrew",
         "repo": "homebrew-cask",
-        "rev": "cb3945d80f7cb22b558e19460b092d0b3d2b1de2",
+        "rev": "025e919ee433fa69ee1dc443e483ab789141bb68",
         "type": "github"
       },
       "original": {
@@ -217,11 +217,11 @@
     "homebrew-core": {
       "flake": false,
       "locked": {
-        "lastModified": 1798637040,
-        "narHash": "sha256-QtewqE078OMDf+qpZ4l9bYdDM76ypENtBPwudNqz5g8=",
+        "lastModified": 1798797228,
+        "narHash": "sha256-NWq6VT/j7wuhkem5knbW1hl4Q++YZevAvmR7WE0nN2A=",
         "owner": "homebrew",
         "repo": "homebrew-core",
-        "rev": "98bafe2fee56b1eb68f146cbdefa5bee4a959656",
+        "rev": "5534a97f29232ab5909207d22acb8688849021ac",
         "type": "github"
       },
       "original": {
@@ -237,11 +237,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1798610704,
-        "narHash": "sha256-8caAGvR52JC4re9dZdqy2fu7t7KaHAzgCryTgx224f0=",
+        "lastModified": 1798783548,
+        "narHash": "sha256-JEt/Cjv/Ep0pqnG2xbl/Y3nRsoBBa3lMhpuJjUptDS4=",
         "owner": "ifiokjr",
         "repo": "nixpkgs",
-        "rev": "a5d809474888c4a745da2d32c50c8e362347ce75",
+        "rev": "182389166d5390cfae898205ce8dba24a37a5873",
         "type": "github"
       },
       "original": {
@@ -390,11 +390,11 @@
     },
     "nixpkgs_2": {
       "locked": {
-        "lastModified": 1798555731,
-        "narHash": "sha256-L3FzVy5Ykkx7hHbhPXbuKmeta08R90UNctUd+XT9ass=",
+        "lastModified": 1798699736,
+        "narHash": "sha256-xQAWkXG5n1Reh5VymMyQsbUHhemRqeKTVYo7jw7jr1o=",
         "owner": "NixOS",
         "repo": "nixpkgs",
-        "rev": "6c59ec34264d197018d9025e28ee7dbfca99c74b",
+        "rev": "2996381a2e5e795cb45c4fa0d24255d4684a71f1",
         "type": "github"
       },
       "original": {
