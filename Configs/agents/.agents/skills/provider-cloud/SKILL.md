@@ -5,7 +5,7 @@ description: Route substantial portable repository work to same-provider hosted 
 
 # Provider Cloud Compute
 
-Use `scripts/provider-cloud.sh` to probe, dry-run, run, and reconcile provider-hosted cloud compute sessions. Prefer same-provider hosted compute for substantial portable work — especially under pressure on `agy01` or the minis — before falling back to running directly on `agy01`. Use `agy01` as the single dispatch host so lock, hold, and daily trial state stay shared.
+Use `scripts/provider-cloud.sh` to probe, dry-run, run, and reconcile provider-hosted cloud compute sessions. Prefer same-provider hosted compute for substantial portable work — especially under pressure on `agy01` or the minis — before falling back to running directly on `agy01`. Use `agy01` as the single dispatch host so lock and hold state stay shared.
 
 ## Stay local when
 
@@ -26,7 +26,7 @@ All three hosted providers (`codex exec --cloud`, `agy --remote-agent`, and `cla
 
 ## T3 bridge brief
 
-Dispatch from `agy01` (single dispatch host for shared lock/hold/trial state). The parent thread owns review and reports launch plus relayed child updates when available — there are **no automatic live callbacks** from provider cloud VMs, only T3 completion wake.
+Dispatch from `agy01` (single dispatch host for shared lock/hold state). The parent thread owns review and reports launch plus relayed child updates when available — there are **no automatic live callbacks** from provider cloud VMs, only T3 completion wake.
 
 ```text
 Environment: agy01 (single dispatch host for provider-cloud lock/hold state)
@@ -36,7 +36,7 @@ Provider: <codex|agy|claude> | Model: <allowed model> | Effort: <within ceiling>
 Task: <scoped portable task with exact verification commands>
 Steps:
 1. Run `bash ~/.agents/skills/provider-cloud/scripts/provider-cloud.sh doctor`.
-2. Run `dry-run` with all required gates (`--binding-confirmed`, `--hosted-usage-pct` or 1/day included trial).
+2. Run `dry-run` with all required gates (`--binding-confirmed`, `--hosted-usage-pct` or explicit included-tier opt-in flags).
 3. Run `run` (for repo-free Codex, pass `--repo-free`). Capture log path and `thread_id`.
 4. Return exit status, log path, `thread_id`/session ID, hold status, and diff/test evidence.
 ```
@@ -55,12 +55,12 @@ Before launching a repo-bound cloud session:
 
 ## Quota, model pinning, concurrency, and hold rules
 
-- Fresh `dot models status --json` check is required (`enabled=true`, `status=ready`, `stale=false`). Missing or non-numeric `effectiveUsedPercent` fails closed (never treated as `0`). `--dot-models-json` is allowed for `dry-run` only — never `run`.
+- Fresh `dot models status --json` check is required (`enabled=true`, `status=ready`, `stale=false`). Missing, non-numeric, or out-of-range (`0-100`) `effectiveUsedPercent` fails closed (never treated as `0`). `--dot-models-json` is allowed for `dry-run` only — never `run`.
 - For Antigravity, also cross-check `agy usage --json`.
-- Separate hosted compute cap must be checked alongside `dot models`. **Stop at `>= 80%`** on either.
-- If the hosted cap is unknown, pass **both** `--hosted-usage-unknown-trial` and `--included-tier-only` for a conservative trial limited to **once per provider per UTC day** under the lock. Paid overage is always rejected.
+- **No fixed cloud usage cutoff:** `provider-cloud.sh` prints live usage and reset info without percentage-based rejection. Decide per task using fresh provider limits, reset times, expected cost/work size, local pressure on `agy01`/minis, and healthy alternatives; state the reason in your reply or handoff, and respect actual provider exhaustion (do not push through an exhausted/rate-limited provider).
+- Separate hosted compute cap should be passed via `--hosted-usage-pct <0-100>`. If the hosted cap is unknown, pass **both** `--hosted-usage-unknown-trial` and `--included-tier-only` (no static daily cap or marker). Paid overage is always rejected.
 - Allowed models/efforts follow global rules: `agy` (`gemini-helium` `medium`, `gemini-4-neon` `medium|xhigh`), `codex` (`gpt-6.3-astra`, `gpt-6.1-terra`, `gpt-6.2-sol`, effort `low|medium|high`), `claude` (`claude-opus-5-6`, `claude-sonnet-5-6`, effort `low|medium|high|xhigh`). Banned/premium models and Fast mode are rejected.
-- Single-flight lock (`launch.lock` via atomic `mkdir`) wraps hold check, git check, quota check, daily trial marker, and launch. Corrupt or unreconciled `hold.json` always blocks new launches until `reconcile`.
+- Single-flight lock (`launch.lock` via atomic `mkdir`) wraps hold check, git check, quota check, and launch. Corrupt or unreconciled `hold.json` always blocks new launches until `reconcile`.
 
 ## Commands
 

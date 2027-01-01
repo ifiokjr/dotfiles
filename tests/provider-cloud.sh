@@ -157,7 +157,37 @@ cat >"$tmp/dot-high.json" <<'EOF'
       "status": "ready",
       "stale": false,
       "windows": [
-        { "id": "primary", "effectiveUsedPercent": 80 }
+        { "id": "primary", "effectiveUsedPercent": 99, "resetsAt": "2027-01-01T14:00:00Z" }
+      ]
+    }
+  }
+}
+EOF
+
+cat >"$tmp/dot-bad-pct.json" <<'EOF'
+{
+  "providers": {
+    "codex": {
+      "enabled": true,
+      "status": "ready",
+      "stale": false,
+      "windows": [
+        { "id": "primary", "effectiveUsedPercent": "high" }
+      ]
+    }
+  }
+}
+EOF
+
+cat >"$tmp/dot-over-pct.json" <<'EOF'
+{
+  "providers": {
+    "codex": {
+      "enabled": true,
+      "status": "ready",
+      "stale": false,
+      "windows": [
+        { "id": "primary", "effectiveUsedPercent": 101 }
       ]
     }
   }
@@ -312,7 +342,8 @@ MOCK_CODEX_NO_COMPLETE=1 expect_rc 1 "missing turn.completed" run \
 expect_rc 0 "reconcile 2" reconcile --status failed --note "missing turn completed"
 pass "stream-json requires both thread.started ID and turn.completed"
 
-# 6. Quota gates: --dot-models-json rejected on run, missing pct rejected, >=80%, stale, 1/day trial limit.
+# 6. Quota gates: --dot-models-json rejected on run, missing/malformed/out-of-range/stale rejected,
+#    99% on both dot models and hosted allowed, repeat included trial allowed, paid overage rejected.
 expect_rc 1 "dot-models-json rejected on run" run \
 	--provider codex --repo-free --model gpt-6.3-astra --prompt "Hi" \
 	--hosted-usage-pct 10 --dot-models-json "$tmp/dot-ok.json"
@@ -320,20 +351,46 @@ expect_rc 1 "missing effectiveUsedPercent rejected" dry-run \
 	--provider codex --repo-free --model gpt-6.3-astra --prompt "Hi" \
 	--hosted-usage-pct 10 --dot-models-json "$tmp/dot-missing-pct.json"
 grep -q "refusing to assume 0%" "$tmp/err" || fail "missing quota error message missing"
-expect_rc 1 "dot models >= 80%" dry-run \
+expect_rc 1 "malformed string effectiveUsedPercent rejected" dry-run \
 	--provider codex --repo-free --model gpt-6.3-astra --prompt "Hi" \
-	--hosted-usage-pct 10 --dot-models-json "$tmp/dot-high.json"
+	--hosted-usage-pct 10 --dot-models-json "$tmp/dot-bad-pct.json"
+expect_rc 1 "out-of-range effectiveUsedPercent (>100) rejected" dry-run \
+	--provider codex --repo-free --model gpt-6.3-astra --prompt "Hi" \
+	--hosted-usage-pct 10 --dot-models-json "$tmp/dot-over-pct.json"
+expect_rc 1 "malformed hosted-usage-pct (non-numeric) rejected" dry-run \
+	--provider codex --repo-free --model gpt-6.3-astra --prompt "Hi" \
+	--hosted-usage-pct abc --dot-models-json "$tmp/dot-ok.json"
+expect_rc 1 "out-of-range hosted-usage-pct (>100) rejected" dry-run \
+	--provider codex --repo-free --model gpt-6.3-astra --prompt "Hi" \
+	--hosted-usage-pct 101 --dot-models-json "$tmp/dot-ok.json"
+expect_rc 1 "out-of-range hosted-usage-pct (negative) rejected" dry-run \
+	--provider codex --repo-free --model gpt-6.3-astra --prompt "Hi" \
+	--hosted-usage-pct -1 --dot-models-json "$tmp/dot-ok.json"
 expect_rc 1 "dot models stale" dry-run \
 	--provider codex --repo-free --model gpt-6.3-astra --prompt "Hi" \
 	--hosted-usage-pct 10 --dot-models-json "$tmp/dot-stale.json"
-expect_rc 0 "first unknown-cap trial succeeds" run \
+expect_rc 1 "unknown hosted cap without flags rejected" dry-run \
+	--provider codex --repo-free --model gpt-6.3-astra --prompt "Hi" \
+	--dot-models-json "$tmp/dot-ok.json"
+expect_rc 1 "paid overage rejected" dry-run \
+	--provider codex --repo-free --model gpt-6.3-astra --prompt "Hi" \
+	--hosted-usage-pct 10 --paid-overage --dot-models-json "$tmp/dot-ok.json"
+expect_rc 0 "high 99% on both dot models and hosted allowed" dry-run \
+	--provider codex --repo-free --model gpt-6.3-astra --prompt "Hi" \
+	--hosted-usage-pct 99 --dot-models-json "$tmp/dot-high.json"
+grep -q "hosted compute usage: 99%" "$tmp/out" || fail "99% hosted usage not reported"
+grep -q "max_used=99%" "$tmp/out" || fail "99% dot models usage not reported"
+grep -q "resets 2027-01-01T14:00:00Z" "$tmp/out" || fail "window reset time not reported"
+expect_rc 0 "first unknown-cap included trial succeeds" run \
 	--provider codex --repo-free --model gpt-6.3-astra --prompt "Hi" \
 	--hosted-usage-unknown-trial --included-tier-only
-expect_rc 1 "second unknown-cap trial same UTC day blocked" run \
+expect_rc 0 "repeat unknown-cap included trial same UTC day allowed" run \
 	--provider codex --repo-free --model gpt-6.3-astra --prompt "Hi" \
 	--hosted-usage-unknown-trial --included-tier-only
-grep -q "already used" "$tmp/err" || fail "daily trial limit error missing"
-pass "quota strictness, no --dot-models-json on run, and 1/day trial limit enforced"
+if compgen -G "$state_dir/trial-*" >/dev/null; then
+	fail "static daily trial marker should not be created"
+fi
+pass "quota validation, 99% live usage reporting, no --dot-models-json on run, and repeatable included trial enforced"
 
 # 7. Corrupt hold file blocks new launches until reconciled.
 printf '{corrupt json' >"$state_dir/hold.json"

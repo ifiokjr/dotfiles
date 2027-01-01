@@ -4,7 +4,6 @@
 # explicit interactive PTY launches (agy/claude/codex), and hold reconciliation.
 set -euo pipefail
 
-readonly STOP_THRESHOLD_PCT=80
 readonly RUN_TIMEOUT="30m"
 readonly LS_REMOTE_TIMEOUT="30s"
 readonly STATE_DIR="${PROVIDER_CLOUD_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/provider-cloud}"
@@ -41,10 +40,6 @@ help_has() {
 
 now_utc() {
 	date -u +"%Y-%m-%dT%H:%M:%SZ"
-}
-
-today_utc() {
-	date -u +"%Y-%m-%d"
 }
 
 lowercase() {
@@ -292,23 +287,25 @@ check_dot_models_quota() {
 		jq_filter='[.providers[$p].windows[]?]'
 	fi
 
-	# Never treat missing/non-numeric effectiveUsedPercent as 0.
+	# Never treat missing/non-numeric/out-of-range effectiveUsedPercent as 0.
 	local max_used=""
 	max_used="$(printf '%s' "$raw_json" | jq -r --arg p "$provider_key" "
 		$jq_filter
 		| if length == 0 then \"missing\"
-		  elif any(.effectiveUsedPercent | type != \"number\") then \"invalid\"
+		  elif any((.effectiveUsedPercent | type != \"number\") or .effectiveUsedPercent < 0 or .effectiveUsedPercent > 100) then \"invalid\"
 		  else (map(.effectiveUsedPercent) | max | floor | tostring)
 		  end")"
 
 	case "$max_used" in
 		missing) die "no quota windows reported for provider '$provider_key'; refusing to launch without quota data" ;;
-		invalid) die "non-numeric or missing effectiveUsedPercent for provider '$provider_key'; refusing to assume 0%" ;;
+		invalid) die "non-numeric, missing, or out-of-range (0-100) effectiveUsedPercent for provider '$provider_key'; refusing to assume 0%" ;;
 	esac
-	if [ "$max_used" -ge "$STOP_THRESHOLD_PCT" ]; then
-		die "provider '$provider_key' quota used ${max_used}% >= ${STOP_THRESHOLD_PCT}% stop threshold"
-	fi
-	info "dot models quota ok: provider=$provider_key max_used=${max_used}% (<${STOP_THRESHOLD_PCT}%)"
+	local window_summary=""
+	window_summary="$(printf '%s' "$raw_json" | jq -r --arg p "$provider_key" "
+		$jq_filter
+		| map((.id // \"window\") + \"=\" + ((.effectiveUsedPercent | floor | tostring) + \"%\") + (if (.resetsAt // \"\") != \"\" then \"(resets \" + .resetsAt + \")\" else \"\" end))
+		| join(\", \")")"
+	info "dot models quota: provider=$provider_key max_used=${max_used}% windows=[${window_summary}] (no fixed cloud cutoff; agent judges per task)"
 }
 
 check_hosted_cap_gate() {
@@ -316,20 +313,12 @@ check_hosted_cap_gate() {
 	if [ -n "$HOSTED_USAGE_PCT" ]; then
 		printf '%s' "$HOSTED_USAGE_PCT" | grep -Eq '^[0-9]+$' || die "invalid --hosted-usage-pct '$HOSTED_USAGE_PCT': expected integer 0-100"
 		[ "$HOSTED_USAGE_PCT" -le 100 ] || die "invalid --hosted-usage-pct '$HOSTED_USAGE_PCT': must be 0-100"
-		if [ "$HOSTED_USAGE_PCT" -ge "$STOP_THRESHOLD_PCT" ]; then
-			die "hosted compute cap used ${HOSTED_USAGE_PCT}% >= ${STOP_THRESHOLD_PCT}% stop threshold"
-		fi
-		info "hosted compute cap ok: ${HOSTED_USAGE_PCT}% (<${STOP_THRESHOLD_PCT}%)"
+		info "hosted compute usage: ${HOSTED_USAGE_PCT}% (no fixed cloud cutoff; agent judges per task)"
 	else
 		if [ "$HOSTED_USAGE_UNKNOWN_TRIAL" -ne 1 ] || [ "$INCLUDED_TIER_ONLY" -ne 1 ]; then
-			die "hosted compute cap is unknown; pass --hosted-usage-pct <0-79> OR both --hosted-usage-unknown-trial and --included-tier-only (max 1 trial/provider/UTC day)"
+			die "hosted compute cap is unknown; pass --hosted-usage-pct <0-100> OR both --hosted-usage-unknown-trial and --included-tier-only"
 		fi
-		local trial_marker=""
-		trial_marker="$STATE_DIR/trial-${PROVIDER}-$(today_utc)"
-		if [ -f "$trial_marker" ]; then
-			die "unknown hosted-cap trial already used for provider '$PROVIDER' on $(today_utc) (UTC)"
-		fi
-		info "hosted compute cap unknown: conservative included-tier opt-in trial allowed (1/day for $PROVIDER)"
+		info "hosted compute usage unknown: explicit included-tier opt-in accepted for $PROVIDER (no paid overage)"
 	fi
 }
 
@@ -473,7 +462,7 @@ Options:
   --binding-confirmed                 Confirm authorized existing repo/provider binding
   --clean-checkout-confirmed          Confirm clean published checkout (required for claude)
   --hosted-usage-pct <0-100>          Known separate hosted compute usage percent
-  --hosted-usage-unknown-trial        Opt in to 1/provider/UTC-day trial if cap unknown
+  --hosted-usage-unknown-trial        Opt in to included-tier run when hosted cap is unknown
   --included-tier-only                Confirm session uses included tier only (no overage)
   --paid-overage                      FORBIDDEN (always rejected)
   --allow-interactive                 Explicitly allow interactive PTY launch (agy/claude/codex)
@@ -746,7 +735,7 @@ fi
 TIMEOUT_CMD="$(find_timeout_cmd)"
 require_cmd "$PROVIDER"
 
-# Acquire single-flight lock FIRST; check hold, git checkout, quota, and daily trial under the lock.
+# Acquire single-flight lock FIRST; check hold, git checkout, and quota under the lock.
 acquire_lock
 trap 'release_lock' EXIT
 
@@ -756,11 +745,6 @@ if [ "$REPO_FREE" -eq 0 ]; then
 fi
 check_hosted_cap_gate
 check_dot_models_quota "$DOT_PROVIDER_KEY" "$MODEL"
-
-# Record daily trial marker under lock before launch when running unknown-cap trial.
-if [ -z "$HOSTED_USAGE_PCT" ] && [ "$HOSTED_USAGE_UNKNOWN_TRIAL" -eq 1 ] && [ "$INCLUDED_TIER_ONLY" -eq 1 ]; then
-	touch "$STATE_DIR/trial-${PROVIDER}-$(today_utc)"
-fi
 
 umask 077
 mkdir -p "$LOG_DIR"
