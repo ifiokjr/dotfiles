@@ -51,6 +51,57 @@ fi
 VENDOR_AUTOLOAD_DIR=$("$NU_PATH" -c '$nu.data-dir | path join "vendor/autoload"')
 mkdir -p "$VENDOR_AUTOLOAD_DIR"
 
+# Remove retired autoloads that were previously generated for mise.
+# mise integration was removed in #221, so any leftover mise.nu would keep
+# invoking a deleted mise binary on every shell startup. Check Nushell's active
+# vendor/user autoload lists as well as standard macOS/XDG paths because
+# XDG_DATA_HOME can differ between interactive shells and rebuild/reload runs.
+# shellcheck disable=SC2016
+NU_AUTOLOAD_DIRS=$("$NU_PATH" -c '$nu.vendor-autoload-dirs | append $nu.user-autoload-dirs | uniq | str join (char nl)' 2>/dev/null || true)
+SEEN_AUTOLOAD_DIRS=$'\n'
+CANDIDATE_AUTOLOAD_DIRS="$(
+	printf '%s\n' \
+		"$VENDOR_AUTOLOAD_DIR" \
+		"$NU_AUTOLOAD_DIRS" \
+		"${XDG_DATA_HOME:+$XDG_DATA_HOME/nushell/vendor/autoload}" \
+		"${XDG_DATA_HOME:+$XDG_DATA_HOME/nushell/autoload}" \
+		"${XDG_CONFIG_HOME:+$XDG_CONFIG_HOME/nushell/vendor/autoload}" \
+		"${XDG_CONFIG_HOME:+$XDG_CONFIG_HOME/nushell/autoload}" \
+		"$HOME/.local/share/nushell/vendor/autoload" \
+		"$HOME/.local/share/nushell/autoload" \
+		"$HOME/Library/Application Support/nushell/vendor/autoload" \
+		"$HOME/Library/Application Support/nushell/autoload" \
+		"$HOME/.config/nushell/vendor/autoload" \
+		"$HOME/.config/nushell/autoload"
+)"
+while IFS= read -r autoload_dir; do
+	[ -n "$autoload_dir" ] || continue
+	case "$SEEN_AUTOLOAD_DIRS" in
+	*$'\n'"$autoload_dir"$'\n'*) continue ;;
+	esac
+	SEEN_AUTOLOAD_DIRS="${SEEN_AUTOLOAD_DIRS}${autoload_dir}"$'\n'
+
+	mise_file="$autoload_dir/mise.nu"
+	if [ -e "$mise_file" ] || [ -L "$mise_file" ]; then
+		if [ -w "$autoload_dir" ]; then
+			rm -f "$mise_file"
+			echo -e "${YELLOW}!${NC} Removed retired $mise_file"
+		else
+			echo -e "${YELLOW}!${NC} Found retired $mise_file, but $autoload_dir is not writable; remove it manually"
+		fi
+	fi
+
+	if [ ! -x "$HOME/.local/bin/mise" ] && [ -d "$autoload_dir" ]; then
+		for autoload_file in "$autoload_dir"/*.nu; do
+			[ -f "$autoload_file" ] || continue
+			[ "$autoload_file" = "$mise_file" ] && continue
+			if grep -Eq -- '/\.local/bin/mise([^[:alnum:]_-]|$)' "$autoload_file" 2>/dev/null; then
+				echo -e "${YELLOW}!${NC} $autoload_file still references missing ~/.local/bin/mise"
+			fi
+		done
+	fi
+done <<<"$CANDIDATE_AUTOLOAD_DIRS"
+
 # Generate dotfiles CLI completions into Nushell's vendor autoload directory.
 # Nushell automatically loads files in this directory, so users do not need to
 # manually edit config.nu after the nushell group is deployed.

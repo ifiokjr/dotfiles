@@ -216,6 +216,60 @@ def main [] {
         rm $test_file
     }) { $passed += 1 } else { $failed += 1 }
 
+    if (run_test "refresh-nu-vendor-autoloads cleans retired mise.nu across autoload dirs" { ||
+        let temp_home = (^mktemp -d | str trim)
+        let xdg_data = ($temp_home | path join ".local/share")
+        let xdg_config = ($temp_home | path join ".config")
+        let xdg_extra = ($temp_home | path join "xdg-extra")
+        let stale_files = [
+            ($xdg_data | path join "nushell/vendor/autoload/mise.nu")
+            ($temp_home | path join "Library/Application Support/nushell/vendor/autoload/mise.nu")
+            ($xdg_config | path join "nushell/autoload/mise.nu")
+            ($xdg_extra | path join "nushell/vendor/autoload/mise.nu")
+        ]
+        let custom_ref = ($xdg_config | path join "nushell/autoload/99-custom.nu")
+
+        let outcome = (try {
+            for file in $stale_files {
+                mkdir ($file | path dirname)
+                "^/Users/test/.local/bin/mise hook-env\n" | save -f $file
+            }
+            mkdir ($custom_ref | path dirname)
+            "^/Users/test/.local/bin/mise hook-env\n" | save -f $custom_ref
+
+            let res = (
+                with-env {
+                    HOME: $temp_home
+                    XDG_DATA_HOME: $xdg_data
+                    XDG_CONFIG_HOME: $xdg_config
+                    XDG_DATA_DIRS: $xdg_extra
+                } {
+                    ^$"($bin_dir)/refresh-nu-vendor-autoloads" | complete
+                }
+            )
+            if $res.exit_code != 0 {
+                error make { msg: $"refresh-nu-vendor-autoloads exited ($res.exit_code): ($res.stderr)" }
+            }
+            for file in $stale_files {
+                if ($file | path exists) {
+                    error make { msg: $"expected retired mise.nu to be removed: ($file)" }
+                }
+            }
+            if not ($custom_ref | path exists) {
+                error make { msg: $"expected non-mise autoload file to be preserved: ($custom_ref)" }
+            }
+            if not ($res.stdout | str contains "99-custom.nu still references missing ~/.local/bin/mise") {
+                error make { msg: $"expected warning for custom mise reference, got: ($res.stdout)" }
+            }
+            null
+        } catch { |e| $e.msg })
+
+        rm -rf $temp_home
+        if $outcome != null {
+            error make { msg: $outcome }
+        }
+    }) { $passed += 1 } else { $failed += 1 }
+
     # ── Summary ───────────────────────────────────────────────────
     print ""
     header "Test Results"
