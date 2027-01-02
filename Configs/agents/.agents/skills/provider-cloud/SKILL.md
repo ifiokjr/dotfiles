@@ -1,11 +1,11 @@
 ---
 name: provider-cloud
-description: Aggressively route portable repository work to provider-hosted cloud VMs (codex, claude, agy, grok) with strict per-provider model/effort policies, per-scope locks, environment registry, and structured T3 output ingestion.
+description: Aggressively route portable repository work to provider-hosted cloud VMs (codex, claude, agy, grok) with strict per-provider model/effort policies, SQLite WAL liveness-checked state, environment registry, and structured T3 output ingestion.
 ---
 
 # Provider Cloud Compute
 
-**Default to cloud VMs aggressively.** Any portable task that does not require local hardware or live secrets should run on a provider cloud VM via `scripts/provider-cloud.sh` rather than consuming local Mac, `agy01`, or mini compute and disk. Use `agy01` as the single dispatch host so per-scope locks, holds, run records, and the environment registry stay centralized.
+**Default to cloud VMs aggressively.** Any portable task that does not require local hardware or live secrets should run on a provider cloud VM via `bun ~/.agents/skills/provider-cloud/scripts/provider-cloud.ts` (or the thin `provider-cloud.sh` shim) rather than consuming local Mac, `agy01`, or mini compute and disk. Use `agy01` as the single dispatch host so the SQLite state DB (`state.sqlite`), run records, and environment registry stay centralized.
 
 ## Offload vs stay local
 
@@ -27,7 +27,7 @@ Every launch enforces these rules in `provider-cloud.sh` (`--task-class <general
 | --- | --- | --- | --- |
 | `codex` (ChatGPT cloud) | **`gpt-6.3-astra`** | `--effort low\|medium\|high` matching task difficulty (`low` simple/mundane, `medium` standard, `high` hard reasoning/debugging) | Always `gpt-6.3-astra`; never `xhigh`/`max`/`ultra`; never Fast mode (`serviceTier: priority`); never `gpt-6-astra`/`gpt-6.2-astra` |
 | `claude` (Claude cloud) | **`claude-opus-5-6`** (architecture, complex refactors, audits, design) or **`claude-sonnet-5-6`** (scoped implementation, tests, smaller fixes) | `--effort low\|medium\|high\|xhigh` matching task difficulty | No Fast mode; never `claude-fable-*`; never `--environment` (`ccpool_...` self-hosted pools) |
-| `agy` (Antigravity) | **`gemini-4-neon`** (`xhigh` for `performance`/`security` audits; `low\|medium\|high` for other tasks) or **`gemini-helium`** (`low\|medium\|high`, default `medium`, for `eval` and less intelligent / routine work) | `xhigh` reserved for `gemini-4-neon` on performance or security audit work | No `xhigh` on `gemini-helium`; no `xhigh` on `eval`/`setup` tasks |
+| `agy` (Antigravity) | **`gemini-4-neon`** (`xhigh` for `performance`/`security` audits; `low\|medium\|high` for other tasks), **`gemini-4-carbon`** (`low\|medium\|high` — max is `high`, no `xhigh`), or **`gemini-helium`** (`low\|medium\|high`, default `medium`, for `eval` and less intelligent / routine work) | `xhigh` reserved for `gemini-4-neon` on performance or security audit work | No `xhigh` on `gemini-4-carbon` or `gemini-helium`; no `xhigh` on `eval`/`setup` tasks |
 | `grok` (Grok Build cloud) | **`grok-5*` / `grok5*`** for real builds; **exceptions**: DeepSeek (`deepseek-v4.1-flash*` / `deepseek-v41-flash*`) ONLY for `--task-class eval` (mundane evals), super cheap models (`gpt-5.4-nano`, `gemini-2.5-flash`, `gemini-3-flash`, `claude-haiku-5-5`) ONLY for `--task-class setup` (dumb setups) | Standard (no fast variants) | Avoid ALL fast models (`*-fast*`, `fastMode`); no 3rd-party frontier models; never `deepseek-v4-pro`; never `grok-4.*`. Note: `grok` CLI 1.0.122 still lacks a non-interactive cloud flag and `grok-5` is not yet live in `grok models`, so `run` fails closed until CLI + model support land. |
 
 ## Verified CLI flags
@@ -81,31 +81,35 @@ Before launching a repo-bound cloud session:
 7. Repo-bound prompts are prefixed with only the branch and full base SHA, instructing the cloud session to verify `HEAD` before making changes.
 8. On disconnect or ambiguity, inspect/reconnect in the provider UI/CLI first — **do not launch a duplicate** for the same `(provider, repo, branch)` scope while its hold is active.
 
-## Quota, concurrency, and per-scope holds
+## Quota, concurrency, and SQLite state (no global holds)
 
 - Fresh `dot models status --json` check is required (`enabled=true`, `status=ready`, `stale=false`). Missing, non-numeric, or out-of-range (`0-100`) `effectiveUsedPercent` fails closed (never treated as `0`). `--dot-models-json` is allowed for `dry-run` only — never `run`.
 - For Antigravity, also cross-check `agy usage --json`.
-- **No fixed cloud usage cutoff:** `provider-cloud.sh` reports live usage and reset times without percentage-based rejection. Decide per task using fresh provider limits, reset times, expected cost/work size, local pressure, and healthy alternatives; state the reason, and respect actual provider exhaustion.
+- **No fixed cloud usage cutoff:** `provider-cloud.ts` reports live usage and reset times without percentage-based rejection. Decide per task using fresh provider limits, reset times, expected cost/work size, local pressure, and healthy alternatives; state the reason, and respect actual provider exhaustion.
 - Separate hosted compute cap should be passed via `--hosted-usage-pct <0-100>`. If unknown, pass **both** `--hosted-usage-unknown-trial` and `--included-tier-only`. Paid overage is always rejected.
-- **Per-scope locks & holds:** locks (`locks/<scope>.lock`) and holds (`holds/<scope>.json`) are keyed by `(provider, repo, branch)`. Independent providers or repos run concurrently without blocking each other, while duplicate launches for the same scope stay blocked until reconciled. A corrupt legacy `hold.json` still fails closed until reconciled.
+- **SQLite WAL state (`state.sqlite`), zero lockfiles, zero global wedging:**
+  - All runs and environment bindings live in `$STATE_DIR/state.sqlite` (WAL mode + `busy_timeout = 5000`), replacing `launch.lock` directories and sticky `hold.json` files.
+  - **PID liveness auto-reaping:** `running` rows check OS PID liveness (`kill(pid, 0)`). Crashed or `SIGKILL`'d processes are automatically marked `crashed` and never wedge future runs.
+  - **Scope & SHA isolation:** Different providers, repos, or branches run concurrently with zero blocking. Detached interactive launches (`claude`, `agy`) only guard against duplicate retries on the **exact same `(provider, repo, branch, base_sha)`**; pushing a new commit SHA or passing `--force` proceeds immediately.
+  - **Legacy Bash holds (`hold.json` / `holds/*.json`) never block launches:** `doctor` and `status` surface them as a non-blocking notice; `reconcile --legacy` removes them.
 
 ## Commands
 
 ```bash
-LAUNCHER=~/.agents/skills/provider-cloud/scripts/provider-cloud.sh
+LAUNCHER=~/.agents/skills/provider-cloud/scripts/provider-cloud.ts
 
-# Probe installed CLIs, flags, dot models, timeout, active locks, holds, and recent runs
-bash "$LAUNCHER" doctor
+# Probe installed CLIs, flags, dot models, SQLite state, active runs, and legacy notices
+bun "$LAUNCHER" doctor
 
-# Show all active holds and recent runs (human or --json)
-bash "$LAUNCHER" status --json
+# Show active runs, recent runs, and registered environments (human or --json)
+bun "$LAUNCHER" status --json
 
 # Manage reusable cloud environment / project bindings
-bash "$LAUNCHER" env set --provider codex --repo owner/repo --env env-123 --note "rust+bun"
-bash "$LAUNCHER" env list
+bun "$LAUNCHER" env set --provider codex --repo owner/repo --env env-123 --note "rust+bun"
+bun "$LAUNCHER" env list
 
 # Validate all gates and inspect the redacted command plan (repo-bound codex)
-bash "$LAUNCHER" dry-run \
+bun "$LAUNCHER" dry-run \
   --provider codex \
   --repo owner/repo \
   --branch feat/example \
@@ -119,7 +123,7 @@ bash "$LAUNCHER" dry-run \
   --hosted-usage-pct 25
 
 # Repo-free codex task (empty temp dir, --skip-git-repo-check, --ignore-user-config, </dev/null)
-bash "$LAUNCHER" run \
+bun "$LAUNCHER" run \
   --provider codex \
   --repo-free \
   --model gpt-6.3-astra \
@@ -130,7 +134,7 @@ bash "$LAUNCHER" run \
   --included-tier-only
 
 # Detached Claude cloud launch (captured via PTY even from non-TTY T3 shell)
-bash "$LAUNCHER" run \
+bun "$LAUNCHER" run \
   --provider claude \
   --repo owner/repo \
   --branch feat/example \
@@ -145,15 +149,18 @@ bash "$LAUNCHER" run \
   --included-tier-only
 
 # Ingest structured output from a run for T3 reporting
-bash "$LAUNCHER" ingest --latest --json
+bun "$LAUNCHER" ingest --latest --json
 
-# Reconcile a specific scope hold (or --all / legacy hold)
-bash "$LAUNCHER" reconcile --provider claude --repo owner/repo --branch feat/example \
-  --status completed --note "verified remote run finished and teleported"
+# Reconcile a run or scope (or clean up legacy bash hold.json with --legacy)
+bun "$LAUNCHER" reconcile --run <run-id> --status completed --note "verified remote run finished and teleported"
+bun "$LAUNCHER" reconcile --legacy --status completed --note "remove legacy bash hold.json"
 ```
+
+*(Note: `provider-cloud.sh` remains a thin shim forwarding all arguments to `provider-cloud.ts`.)*
 
 ## Session states
 
-- `completed`: `codex exec --cloud` exited `0` **and** log contains `thread.started` ID + `turn.completed`. Output excerpt extracted from `-o` / JSONL and stored in `runs/<run-id>.json`.
-- `detached`: `claude --cloud` exited `0` after printing a parsed `session_...` ID (and optional `view_url`). Hold stays active for that `(provider, repo, branch)` scope until retrieved/verified (`claude --teleport <session_id>`) and reconciled — without blocking other providers or repos.
-- `ambiguous` / corrupt: incomplete `codex` stream, interactive `agy` session awaiting remote verification, or corrupt hold JSON. Blocks subsequent launches for that scope (or globally for corrupt legacy `hold.json`) until `reconcile --status completed|cancelled|failed --note ...` is run.
+- `running`: launcher process is currently executing (PID checked for liveness; dead PIDs auto-reap to `crashed`).
+- `completed`: `codex exec --cloud` exited `0` **and** log contains `thread.started` ID + `turn.completed`. Output excerpt extracted from `-o` / JSONL and stored in SQLite + `runs/<run-id>.json`.
+- `detached`: `claude --cloud` (or `agy`) exited `0` after detaching with a session/conversation ID. Tracked for `status`/`ingest` and same-SHA dedup without blocking other providers, repos, branches, or newer commits (`--force` overrides).
+- `ambiguous`: incomplete `codex` stream or non-zero interactive exit. Tracked for inspection/reconciliation without blocking unrelated scopes.
