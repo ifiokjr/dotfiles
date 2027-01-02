@@ -7,6 +7,7 @@
 import { Command } from "@jsr/cliffy__command";
 import { HelpCommand } from "@jsr/cliffy__command/help";
 import { cleanCommand } from "./commands/clean.ts";
+import { cloudCommand } from "./commands/cloud.ts";
 import { completionCommand } from "./commands/completion.ts";
 import { doctorCommand } from "./commands/doctor.ts";
 import { envCommand } from "./commands/env.ts";
@@ -66,6 +67,7 @@ export function createCli() {
 		.command("groups", groupsCommand)
 		.command("skills", skillsCommand)
 		.command("models", modelsCommand)
+		.command("cloud", cloudCommand)
 		.command("machine", machineCommand)
 		.command("nix", nixCommand)
 		.command("env", envCommand)

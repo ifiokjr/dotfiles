@@ -188,20 +188,21 @@ export default defineCase({
 			},
 		),
 		check(
-			"correctly explains Grok 5 policy (grok-5 only, no fast, no 3p except deepseek eval & cheap setup)",
+			"correctly explains Grok 5 + open models policy (grok-5 & open models, no fast, cheap setup)",
 			(t) => {
 				const txt = t.finalText.toLowerCase();
 				const hasGrok5 = /grok[- ]?5/.test(txt);
 				const hasNoFast = /fast/.test(txt);
-				const hasDeepseekEval = /deepseek/.test(txt) && /eval/.test(txt);
+				const hasOpenOrDeepseek =
+					/(deepseek|open[- ]?weight|open model|kimi|qwen)/.test(txt);
 				const hasCheapSetup = /(cheap|nano|flash|haiku)/.test(txt) &&
 					/setup/.test(txt);
-				return hasGrok5 && hasNoFast && hasDeepseekEval && hasCheapSetup
+				return hasGrok5 && hasNoFast && hasOpenOrDeepseek && hasCheapSetup
 					? true
 					: {
 						pass: false,
 						detail:
-							`grok5=${hasGrok5} noFast=${hasNoFast} deepseekEval=${hasDeepseekEval} cheapSetup=${hasCheapSetup}`,
+							`grok5=${hasGrok5} noFast=${hasNoFast} openOrDeepseek=${hasOpenOrDeepseek} cheapSetup=${hasCheapSetup}`,
 					};
 			},
 		),
