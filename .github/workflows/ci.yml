@@ -92,6 +92,13 @@ jobs:
         run: |
           cd cli && bun run coverage
 
+      - name: 🧪 test & check provider-cloud (bun + tsc + oxlint)
+        run: |
+          ./cli/node_modules/.bin/tsc --noEmit --strict --target ESNext --module ESNext --moduleResolution bundler --typeRoots ./cli/node_modules/@types --types bun --allowImportingTsExtensions --verbatimModuleSyntax --skipLibCheck --noFallthroughCasesInSwitch Configs/agents/.agents/skills/provider-cloud/scripts/provider-cloud.ts tests/provider-cloud.test.ts
+          ./cli/node_modules/.bin/oxlint --deny-warnings Configs/agents/.agents/skills/provider-cloud/scripts/provider-cloud.ts tests/provider-cloud.test.ts
+          shellcheck Configs/agents/.agents/skills/provider-cloud/scripts/provider-cloud.sh tests/provider-cloud.sh
+          bun test tests/provider-cloud.test.ts
+
       - name: 🏗️ compile cli binary (bun build --compile)
         run: |
           cd cli && bun run compile:dev
