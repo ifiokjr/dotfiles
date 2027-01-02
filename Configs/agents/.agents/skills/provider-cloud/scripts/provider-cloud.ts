@@ -297,11 +297,14 @@ export function validateModelPolicy(
 	taskClass: TaskClass,
 ): void {
 	const lower = model.toLowerCase();
+	const stripped = lower.includes("/")
+		? lower.slice(lower.indexOf("/") + 1)
+		: lower;
 	const dynamicBans = loadDynamicBansFromModelsToml();
 
 	if (
 		lower.includes("deepseek-v4-pro") ||
-		lower.startsWith("glm-") ||
+		lower.startsWith("zai-coding-plan/") ||
 		BUILTIN_BANNED_MODELS.includes(lower) ||
 		dynamicBans.some((ban) => ban === lower || ban.endsWith(`/${lower}`))
 	) {
@@ -321,19 +324,7 @@ export function validateModelPolicy(
 
 	switch (provider) {
 		case "agy": {
-			if (model === "gemini-4-neon") {
-				if (
-					effort === "xhigh" &&
-					taskClass !== "performance" &&
-					taskClass !== "security"
-				) {
-					throw new CliError(
-						`agy model 'gemini-4-neon' at --effort xhigh is reserved for performance and security audit work (--task-class performance|security); use low|medium|high for '${taskClass}' tasks`,
-					);
-				}
-				return;
-			}
-			if (model === "gemini-4-carbon") {
+			if (lower === "gemini-4-carbon") {
 				if (effort === "xhigh") {
 					throw new CliError(
 						`agy model 'gemini-4-carbon' caps at --effort high (got 'xhigh'); use low|medium|high`,
@@ -341,33 +332,25 @@ export function validateModelPolicy(
 				}
 				return;
 			}
-			if (model === "gemini-helium") {
-				if (effort === "xhigh") {
-					throw new CliError(
-						`agy model 'gemini-helium' allows --effort low|medium|high (got 'xhigh'); use gemini-4-neon for xhigh performance/security work`,
-					);
-				}
+			// Support Neon (xhigh preferred for perf/security, ungated for other work),
+			// Helium, and future non-banned first-party Gemini releases.
+			if (lower.startsWith("gemini-")) {
 				return;
 			}
 			throw new CliError(
-				`model '${model}' is not allowed for provider 'agy' (allowed: gemini-4-neon, gemini-4-carbon, gemini-helium)`,
+				`model '${model}' is not allowed for provider 'agy' (allowed: gemini-4-neon, gemini-4-carbon, gemini-helium, or future gemini-* releases)`,
 			);
 		}
 		case "codex": {
-			if (model !== "gpt-6.3-astra") {
+			if (lower !== "gpt-6.3-astra") {
 				throw new CliError(
 					`chatgpt/codex cloud requires model 'gpt-6.3-astra' (got '${model}')`,
-				);
-			}
-			if (effort === "xhigh") {
-				throw new CliError(
-					`codex effort 'xhigh' exceeds ceiling (allowed: low|medium|high)`,
 				);
 			}
 			return;
 		}
 		case "claude": {
-			if (model !== "claude-opus-5-6" && model !== "claude-sonnet-5-6") {
+			if (lower !== "claude-opus-5-6" && lower !== "claude-sonnet-5-6") {
 				throw new CliError(
 					`claude cloud prefers 'claude-opus-5-6' or 'claude-sonnet-5-6' depending on the task (got '${model}')`,
 				);
@@ -375,17 +358,12 @@ export function validateModelPolicy(
 			return;
 		}
 		case "grok": {
-			const isGrok5 = /^grok-?5(?:[-.]|$)/.test(lower);
-			const isDeepSeekFlash = /^deepseek-v4\.?1-flash(?:[-.]|$)/.test(lower);
-			if (isGrok5) return;
-			if (isDeepSeekFlash) {
-				if (taskClass !== "eval") {
-					throw new CliError(
-						`3rd-party DeepSeek model '${model}' on grok cloud is only allowed for mundane eval work (--task-class eval; got '${taskClass}')`,
-					);
-				}
-				return;
-			}
+			const isGrok5 = /^grok-?5(?:[-.]|$)/.test(stripped);
+			const isOpenWeight =
+				/^(?:deepseek-v4\.?1-flash|deepseek-v|deepseek-r|kimi-|qwen|llama|mistral|devstral|codestral|gemma|gpt-oss|minimax-|nemotron|phi-|glm-)/.test(
+					stripped,
+				);
+			if (isGrok5 || isOpenWeight) return;
 			if (GROK_SETUP_CHEAP_MODELS.has(lower)) {
 				if (taskClass !== "setup") {
 					throw new CliError(
@@ -395,7 +373,7 @@ export function validateModelPolicy(
 				return;
 			}
 			throw new CliError(
-				`model '${model}' is not allowed for grok cloud builds (only grok-5 for real builds; no fast models; no 3rd-party models except DeepSeek V4.1 Flash for --task-class eval and super cheap models for --task-class setup)`,
+				`model '${model}' is not allowed for grok cloud builds (only grok-5, open-weight models such as DeepSeek V4.1 Flash / Kimi / Qwen / Llama, or super cheap models for --task-class setup; no fast models or closed 3rd-party frontier models)`,
 			);
 		}
 	}

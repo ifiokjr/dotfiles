@@ -8,6 +8,7 @@
 
 import { Command } from "@jsr/cliffy__command";
 import { join } from "node:path";
+import { pickCloudCandidate } from "../lib/cloud_policy.ts";
 import {
 	printError,
 	printHeader,
@@ -146,6 +147,10 @@ export const modelsCommand = new Command()
 		new Command()
 			.description("Pick the best available model for a single routing tier")
 			.arguments("<tier:string>")
+			.option(
+				"--cloud",
+				"Resolve against provider-hosted cloud VM targets (cloud-codex, cloud-claude, cloud-agy)",
+			)
 			.option("--json", "Output machine-readable JSON")
 			.option(
 				"--caches-dir <dir:string>",
@@ -156,65 +161,117 @@ export const modelsCommand = new Command()
 				"Temporarily exclude a provider instance (repeatable)",
 				{ collect: true },
 			)
-			.action(async (opts: SharedModelOptions, tier: string) => {
-				const { config, snapshots } = await loadState(opts);
-				let resolution: ReturnType<typeof pickModelForTier>;
-				try {
-					resolution = pickModelForTier(
-						tier,
-						config,
-						snapshots,
-						opts.excludeProvider ?? [],
-					);
-				} catch (error) {
-					printError(error instanceof Error ? error.message : String(error));
-					process.exit(1);
-				}
+			.action(
+				async (
+					opts: SharedModelOptions & { cloud?: boolean },
+					tier: string,
+				) => {
+					const { config, snapshots } = await loadState(opts);
+					if (opts.cloud) {
+						let cloudRes: ReturnType<typeof pickCloudCandidate>;
+						try {
+							cloudRes = pickCloudCandidate(
+								tier,
+								snapshots,
+								opts.excludeProvider ?? [],
+							);
+						} catch (error) {
+							printError(
+								error instanceof Error ? error.message : String(error),
+							);
+							process.exit(1);
+						}
+						if (opts.json) {
+							console.log(JSON.stringify(cloudRes, null, 2));
+							if (!cloudRes.selected) process.exit(2);
+							return;
+						}
+						printHeader(`Cloud Tier: ${cloudRes.tier}`);
+						if (!cloudRes.selected) {
+							printError("No available cloud VM candidates in this tier");
+						} else {
+							const { candidate, health, reason } = cloudRes.selected;
+							console.log(
+								`Selected: ${candidate.acpProviderId} (${candidate.provider}) / ${candidate.model} (effort=${candidate.effort}, task_class=${candidate.taskClass})`,
+							);
+							console.log(`Health:   ${health} — ${reason}`);
+						}
+						console.log("");
+						console.log("Cloud chain:");
+						for (const [idx, entry] of cloudRes.evaluations.entries()) {
+							const marker = cloudRes.selected?.candidate === entry.candidate
+								? "→"
+								: " ";
+							console.log(
+								`  ${marker} ${
+									idx + 1
+								}. ${entry.candidate.acpProviderId} / ${entry.candidate.model} (effort=${entry.candidate.effort}) [${entry.health}: ${entry.reason}]`,
+							);
+						}
+						if (!cloudRes.selected) process.exit(2);
+						return;
+					}
 
-				if (opts.json) {
-					console.log(JSON.stringify(resolution, null, 2));
-					if (!resolution.selected) process.exit(2);
-					return;
-				}
+					let resolution: ReturnType<typeof pickModelForTier>;
+					try {
+						resolution = pickModelForTier(
+							tier,
+							config,
+							snapshots,
+							opts.excludeProvider ?? [],
+						);
+					} catch (error) {
+						printError(error instanceof Error ? error.message : String(error));
+						process.exit(1);
+					}
 
-				printHeader(`Tier: ${resolution.tier}`);
-				if (resolution.description) {
-					printInfo(resolution.description);
-				}
-				console.log("");
+					if (opts.json) {
+						console.log(JSON.stringify(resolution, null, 2));
+						if (!resolution.selected) process.exit(2);
+						return;
+					}
 
-				if (!resolution.selected) {
-					printError("No available candidates in this tier");
-				} else {
-					const { candidate, health, reason } = resolution.selected;
-					const optsText = formatCandidateOptions(candidate.options);
-					console.log(
-						`Selected: ${candidate.provider} / ${candidate.model} (${optsText})`,
-					);
-					console.log(`Health:   ${health} — ${reason}`);
-					if (resolution.usedLowFallback) {
-						printWarning(
-							"All healthy candidates are low or exhausted; using highest-priority low candidate.",
+					printHeader(`Tier: ${resolution.tier}`);
+					if (resolution.description) {
+						printInfo(resolution.description);
+					}
+					console.log("");
+
+					if (!resolution.selected) {
+						printError("No available candidates in this tier");
+					} else {
+						const { candidate, health, reason } = resolution.selected;
+						const optsText = formatCandidateOptions(candidate.options);
+						console.log(
+							`Selected: ${candidate.provider} / ${candidate.model} (${optsText})`,
+						);
+						console.log(`Health:   ${health} — ${reason}`);
+						if (resolution.usedLowFallback) {
+							printWarning(
+								"All healthy candidates are low or exhausted; using highest-priority low candidate.",
+							);
+						}
+					}
+
+					console.log("");
+					console.log("Chain:");
+					for (const [idx, entry] of resolution.evaluations.entries()) {
+						const marker = resolution.selected?.candidate === entry.candidate
+							? "→"
+							: " ";
+						const optsText = formatCandidateOptions(entry.candidate.options);
+						console.log(
+							`  ${marker} ${
+								idx + 1
+							}. ${entry.candidate.provider} / ${entry.candidate.model} (${optsText}) [${entry.health}: ${entry.reason}]`,
 						);
 					}
-				}
 
-				console.log("");
-				console.log("Chain:");
-				for (const [idx, entry] of resolution.evaluations.entries()) {
-					const marker = resolution.selected?.candidate === entry.candidate
-						? "→"
-						: " ";
-					const optsText = formatCandidateOptions(entry.candidate.options);
-					console.log(
-						`  ${marker} ${idx + 1}. ${entry.candidate.provider} / ${entry.candidate.model} (${optsText}) [${entry.health}: ${entry.reason}]`,
-					);
-				}
-
-				if (!resolution.selected) {
-					process.exit(2);
-				}
-			}),
+					if (!resolution.selected) {
+						process.exit(2);
+					}
+				},
+			),
 	)
 	.command(
 		"council",
@@ -251,7 +308,9 @@ export const modelsCommand = new Command()
 				for (const member of council.members) {
 					const optsText = formatCandidateOptions(member.candidate.options);
 					console.log(
-						`  ${member.candidate.provider.padEnd(13)} ${member.candidate.model} (${optsText}) — ${member.health}: ${member.reason}`,
+						`  ${
+							member.candidate.provider.padEnd(13)
+						} ${member.candidate.model} (${optsText}) — ${member.health}: ${member.reason}`,
 					);
 				}
 			}),
@@ -287,7 +346,9 @@ export const modelsCommand = new Command()
 						const optsText = formatCandidateOptions(candidate.options);
 						const note = candidate.note ? ` — ${candidate.note}` : "";
 						console.log(
-							`  ${idx + 1}. ${candidate.provider} / ${candidate.model} (${optsText})${note}`,
+							`  ${
+								idx + 1
+							}. ${candidate.provider} / ${candidate.model} (${optsText})${note}`,
 						);
 					}
 				}

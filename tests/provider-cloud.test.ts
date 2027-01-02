@@ -404,7 +404,7 @@ function runLauncher(
 }
 
 describe("provider-cloud unit gates", () => {
-	test("validates per-provider model policies including gemini-4-carbon", () => {
+	test("validates per-provider model policies including codex xhigh, agy carbon + future models, and grok open models", () => {
 		expect(() =>
 			validateModelPolicy("agy", "gemini-4-neon", "xhigh", "security")
 		).not.toThrow();
@@ -413,24 +413,25 @@ describe("provider-cloud unit gates", () => {
 		).not.toThrow();
 		expect(() =>
 			validateModelPolicy("agy", "gemini-4-neon", "xhigh", "general")
-		).toThrow(/reserved for performance and security/);
+		).not.toThrow();
 		expect(() =>
 			validateModelPolicy("agy", "gemini-4-carbon", "high", "security")
 		).not.toThrow();
 		expect(() =>
 			validateModelPolicy("agy", "gemini-4-carbon", "xhigh", "security")
 		).toThrow(/caps at --effort high/);
+		expect(() =>
+			validateModelPolicy("agy", "gemini-5-nova", "medium", "general")
+		).not.toThrow();
 		expect(() => validateModelPolicy("agy", "gemini-helium", "medium", "eval"))
 			.not.toThrow();
-		expect(() => validateModelPolicy("agy", "gemini-helium", "xhigh", "eval"))
-			.toThrow(/allows --effort low\|medium\|high/);
 
 		expect(() =>
 			validateModelPolicy("codex", "gpt-6.3-astra", "high", "general")
 		).not.toThrow();
 		expect(() =>
 			validateModelPolicy("codex", "gpt-6.3-astra", "xhigh", "general")
-		).toThrow(/exceeds ceiling/);
+		).not.toThrow();
 		expect(() =>
 			validateModelPolicy("codex", "gpt-6.1-terra", "high", "general")
 		).toThrow(/requires model 'gpt-6\.3-astra'/);
@@ -451,7 +452,12 @@ describe("provider-cloud unit gates", () => {
 		).not.toThrow();
 		expect(() =>
 			validateModelPolicy("grok", "deepseek-v4.1-flash", "low", "general")
-		).toThrow(/only allowed for mundane eval/);
+		).not.toThrow();
+		expect(() => validateModelPolicy("grok", "kimi-k3", "high", "general")).not
+			.toThrow();
+		expect(() =>
+			validateModelPolicy("grok", "claude-opus-5-6", "high", "general")
+		).toThrow(/not allowed for grok cloud builds/);
 		expect(() => validateModelPolicy("grok", "gpt-5.4-nano", "low", "setup"))
 			.not.toThrow();
 		expect(() => validateModelPolicy("grok", "gpt-5.4-nano", "low", "general"))

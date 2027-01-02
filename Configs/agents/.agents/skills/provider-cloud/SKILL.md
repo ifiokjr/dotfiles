@@ -21,14 +21,28 @@ When falling back to `agy01` or a mini on an otherwise portable task, explicitly
 
 ## Per-provider model & reasoning policy
 
-Every launch enforces these rules in `provider-cloud.sh` (`--task-class <general|performance|security|eval|setup>`, default `general`):
+Every launch enforces these rules in `dot cloud` and `provider-cloud.sh` (`--task-class <general|performance|security|eval|setup>`, default `general`):
 
 | Provider | Allowed cloud models | Reasoning / effort | Hard restrictions |
 | --- | --- | --- | --- |
-| `codex` (ChatGPT cloud) | **`gpt-6.3-astra`** | `--effort low\|medium\|high` matching task difficulty (`low` simple/mundane, `medium` standard, `high` hard reasoning/debugging) | Always `gpt-6.3-astra`; never `xhigh`/`max`/`ultra`; never Fast mode (`serviceTier: priority`); never `gpt-6-astra`/`gpt-6.2-astra` |
-| `claude` (Claude cloud) | **`claude-opus-5-6`** (architecture, complex refactors, audits, design) or **`claude-sonnet-5-6`** (scoped implementation, tests, smaller fixes) | `--effort low\|medium\|high\|xhigh` matching task difficulty | No Fast mode; never `claude-fable-*`; never `--environment` (`ccpool_...` self-hosted pools) |
-| `agy` (Antigravity) | **`gemini-4-neon`** (`xhigh` for `performance`/`security` audits; `low\|medium\|high` for other tasks), **`gemini-4-carbon`** (`low\|medium\|high` — max is `high`, no `xhigh`), or **`gemini-helium`** (`low\|medium\|high`, default `medium`, for `eval` and less intelligent / routine work) | `xhigh` reserved for `gemini-4-neon` on performance or security audit work | No `xhigh` on `gemini-4-carbon` or `gemini-helium`; no `xhigh` on `eval`/`setup` tasks |
-| `grok` (Grok Build cloud) | **`grok-5*` / `grok5*`** for real builds; **exceptions**: DeepSeek (`deepseek-v4.1-flash*` / `deepseek-v41-flash*`) ONLY for `--task-class eval` (mundane evals), super cheap models (`gpt-5.4-nano`, `gemini-2.5-flash`, `gemini-3-flash`, `claude-haiku-5-5`) ONLY for `--task-class setup` (dumb setups) | Standard (no fast variants) | Avoid ALL fast models (`*-fast*`, `fastMode`); no 3rd-party frontier models; never `deepseek-v4-pro`; never `grok-4.*`. Note: `grok` CLI 1.0.122 still lacks a non-interactive cloud flag and `grok-5` is not yet live in `grok models`, so `run` fails closed until CLI + model support land. |
+| `codex` (`cloud-codex`) | **`gpt-6.3-astra`** | `low\|medium\|high\|xhigh` matching task difficulty (`low` eval/simple, `medium` standard, `high` hard reasoning, `xhigh` deepest tasks) | Always `gpt-6.3-astra`; never Fast mode (`serviceTier: priority`); never `gpt-6-astra`/`gpt-6.2-astra` |
+| `claude` (`cloud-claude`) | **`claude-opus-5-6`** (architecture, complex refactors, audits, design) or **`claude-sonnet-5-6`** (scoped implementation, tests, smaller fixes) | `low\|medium\|high\|xhigh` matching task difficulty | No Fast mode; never `claude-fable-*`; never `--environment` (`ccpool_...` self-hosted pools) |
+| `agy` (`cloud-agy`) | **`gemini-4-neon`** (preferred at `xhigh` for `performance` & `security` audits; other levels usable for any work), **`gemini-4-carbon`** (`low\|medium\|high`, max `high`), **`gemini-helium`** (evals & less intelligent/routine work), plus **future non-banned `gemini-*` releases** | `low\|medium\|high\|xhigh` (no hard `xhigh` gate on Neon; `xhigh` defaults for Neon perf/security; Carbon caps at `high`) | No banned/fast models |
+| `grok` (`cloud-grok`) | **`grok-5*` / `grok5*`**, **open-weight models** (`deepseek-v4.1-flash*`, `kimi-*`, `qwen*`, `llama*`, `mistral*`, `gemma*`, etc.), and **super cheap models** (`gpt-5.4-nano`, `gemini-2.5-flash`, `gemini-3-flash`, `claude-haiku-5-5`) ONLY for `--task-class setup` | `low\|medium\|high\|xhigh` (no fast variants) | Avoid ALL fast models (`*-fast*`, `fastMode`); no closed 3rd-party frontier models; never `deepseek-v4-pro`; never `zai-coding-plan/*`; never `grok-4.*`. Note: `grok` CLI still lacks a non-interactive cloud launch flag, so `run` fails closed until CLI support lands. |
+
+## Native T3 ACP cloud providers (`dot cloud acp`)
+
+Prefer delegating directly to the self-owned T3 ACP providers registered via `dot cloud setup-t3` (`cloud-codex`, `cloud-claude`, `cloud-agy`) on `agy01`:
+- Pick dynamically with `dot models pick --cloud <tier>` (`performance`, `security`, `implement`, `judgment`, `review`, `design`, `eval`, `simple`, `setup`).
+- Call `delegate_task` with `target.environmentId` set to `agy01` and `target.providerInstanceId` set to `cloud-codex`, `cloud-claude`, or `cloud-agy`.
+- `dot cloud acp` automatically handles detached HEAD worktrees (ephemeral `t3-cloud/<run-id>` branch push & cleanup), Claude workspace-trust propagation from trusted parent repos, live Codex JSONL streaming, Claude CLI control RPC completion polling, and telemetry (`telemetry.jsonl`).
+
+## Post-acceptance auto-archiving
+
+Keep provider thread lists clean once the spawning agent verifies and accepts the cloud run's output:
+- **In ACP cloud threads:** send `/accept` or `/archive` (or set `auto_archive` to `eval` [default: auto-archives eval/setup runs on green completion] or `always`).
+- **From CLI:** `dot cloud accept <run-id>` or `dot cloud archive <run-id>`.
+- Archiving attempts the official provider CLI verb (`codex archive`, `agy conversations clean --yes`, Claude control RPC `archive_cloud_session`, `grok sessions delete`), deletes any temporary `t3-cloud/*` remote branch, reconciles state, hides the thread from active lists, and records `provider_archive_status` honestly (`archived` vs `unsupported_by_cli`).
 
 ## Verified CLI flags
 
